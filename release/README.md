@@ -34,8 +34,10 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
    Verification checks the release principal and namespace, source revision,
    lockfile hashes, expected filenames, SBOM identities, versions and bytes.
    Use only the listed files. On a disposable copy append one byte to the CLI,
-   rerun verify and require a checksum failure. Repeat with the package and
-   signature. Discard the copies. CI rehearses these failure modes with an
+   rerun verify and require a checksum failure. Repeat with the package.
+   On a fresh copy change the first base64 character after the SSH signature
+   header from `U` to `V` and require signature verification to fail. OpenSSH
+   can ignore bytes appended after the footer. Discard the copies. CI rehearses these failure modes with an
    isolated test key. The maintainer signature authenticates the inventory.
    Builder-issued SLSA provenance, reproducibility and publication remain open
    under T-24.
@@ -58,7 +60,7 @@ their location and launches the installed application. Close it to clean up.
 | Enter, Escape, Tab, Enter | Native picker cancels and reopens without losing the current view. |
 | Open history | 1,000 snapshots. Arrow keys move selection, counter and diff update. Record load and navigation times. |
 | Switch to partial | Included counter opens, outside.txt is unavailable. No stale full-repository content. |
-| Switch to readonly | History and public file open without writable repository access. |
+| Switch to readonly | Blocked until the candidate includes #400. History and public file must open without writable repository access. |
 | Switch to sealed | locked/note and its diff stay locked. The embargo branch exposes no private file, history or message. |
 
 Record tester, date, OS/WebKit versions, package and CLI digests, SSH signer

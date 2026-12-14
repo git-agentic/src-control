@@ -50,6 +50,12 @@ class Verification(unittest.TestCase):
                 artifact.write_bytes(original + b" ")
                 run("verify", failure="checksum mismatch")
                 artifact.write_bytes(original)
+            signature = root / "provenance.json.sig"
+            original = signature.read_bytes()
+            self.assertTrue(original.startswith(b"-----BEGIN SSH SIGNATURE-----\nU"))
+            signature.write_bytes(original.replace(b"\nU", b"\nV", 1))
+            run("verify", failure="ssh-keygen")
+            signature.write_bytes(original)
             path = root / "provenance.json"
             path.write_bytes(path.read_bytes() + b" ")
             run("verify", failure="ssh-keygen")
