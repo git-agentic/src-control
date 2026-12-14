@@ -18,8 +18,16 @@ or in-place downgrade is supported.
    backing stores together. Keep identities outside the checkout, backed up
    separately and securely. A clone omits local state. A partial repository
    also needs its promisor to recover omitted content.
-3. Rehearse on isolated copies with matching copies of remotes. Even opening
-   a repository can import signatures. Upgrade all clients and servers
+3. Rehearse in a disposable VM or separate filesystem namespace with only
+   copies of the checkouts, session directories and remotes accessible.
+   Workspace manifests contain absolute paths. Copying a checkout to a new
+   directory on the same host can leave refresh writing to the original
+   workspace and harvest deleting it. Map the original absolute paths to
+   the copies inside the isolated environment. Before running any session
+   command, verify that every workspace path in every manifest resolves to
+   the intended copy, including through symlinks. Stop if any path is missing
+   or points outside the copies. Even opening a repository can import signatures.
+4. Upgrade all clients and servers
    together, including the remote `sc` invoked by SSH. Wire v6 requires an
    exact match. Never mix writers across the #264 directory bucket locking
    change. Check tips, status, signatures, workspace edits and protected and
