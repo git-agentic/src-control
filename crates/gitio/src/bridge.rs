@@ -26,57 +26,52 @@ pub fn is_network_git_url(url: &str) -> bool {
     )
 }
 
-fn git_program() -> String {
-    std::env::var("SC_GIT").unwrap_or_else(|_| "git".to_string())
+fn git_command(dir: &Path, args: &[&str]) -> (String, Command) {
+    let prog = std::env::var("SC_GIT").unwrap_or_else(|_| "git".to_string());
+    let mut cmd = Command::new(&prog);
+    cmd.current_dir(dir).args(args);
+    (prog, cmd)
+}
+
+fn spawn_error(prog: &str, e: std::io::Error) -> anyhow::Error {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!(
+            "'{prog}' not found — network Git remotes require the git binary on PATH \
+             (or set SC_GIT to point at one)"
+        ),
+        _ => anyhow::anyhow!("spawning '{prog}': {e}"),
+    }
+}
+
+fn exit_error(prog: &str, args: &[&str], status: std::process::ExitStatus) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{prog} {} failed (exit {})",
+        args.join(" "),
+        status.code().unwrap_or(-1)
+    )
 }
 
 /// Spawn git with stderr inherited (auth prompts/errors reach the user
 /// verbatim). Non-zero exit or a missing binary become clear errors.
 fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let prog = git_program();
-    let status = Command::new(&prog)
-        .current_dir(dir)
-        .args(args)
+    let (prog, mut cmd) = git_command(dir, args);
+    let status = cmd
         .stdout(std::process::Stdio::null())
         .status()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => anyhow::anyhow!(
-                "'{prog}' not found — network Git remotes require the git binary on PATH \
-                 (or set SC_GIT to point at one)"
-            ),
-            _ => anyhow::anyhow!("spawning '{prog}': {e}"),
-        })?;
+        .map_err(|e| spawn_error(&prog, e))?;
     if !status.success() {
-        anyhow::bail!(
-            "{prog} {} failed (exit {})",
-            args.join(" "),
-            status.code().unwrap_or(-1)
-        );
+        return Err(exit_error(&prog, args, status));
     }
     Ok(())
 }
 
 /// As `run_git`, but captures stdout (for rev-parse / ls-remote parsing).
 fn run_git_capture(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let prog = git_program();
-    let out = Command::new(&prog)
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => anyhow::anyhow!(
-                "'{prog}' not found — network Git remotes require the git binary on PATH \
-                 (or set SC_GIT to point at one)"
-            ),
-            _ => anyhow::anyhow!("spawning '{prog}': {e}"),
-        })?;
+    let (prog, mut cmd) = git_command(dir, args);
+    let out = cmd.output().map_err(|e| spawn_error(&prog, e))?;
     if !out.status.success() {
         std::io::Write::write_all(&mut std::io::stderr(), &out.stderr).ok();
-        anyhow::bail!(
-            "{prog} {} failed (exit {})",
-            args.join(" "),
-            out.status.code().unwrap_or(-1)
-        );
+        return Err(exit_error(&prog, args, out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -307,20 +302,20 @@ mod tests {
         // restore. (Mirror the SC_SSH test idiom in crates/repo — check
         // sync.rs/wire tests for the exact pattern used there and reuse it.)
         std::env::set_var("SC_GIT", shim.to_str().unwrap());
-        let err = mirror_fetch(&root).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("exit"),
-            "shim exit must surface: {err:#}"
+        let args = &["ls-remote", "origin"];
+        let expected = format!("{} ls-remote origin failed (exit 7)", shim.display());
+        assert_eq!(run_git(&root, args).unwrap_err().to_string(), expected);
+        assert_eq!(
+            run_git_capture(&root, args).unwrap_err().to_string(),
+            expected
         );
 
         std::env::set_var("SC_GIT", root.join("no-such-binary").to_str().unwrap());
-        let err = mirror_fetch(&root).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("SC_GIT") || msg.contains("not found"),
-            "missing binary must be a clear error: {msg}"
-        );
+        let msg = run_git(&root, args).unwrap_err().to_string();
+        assert!(msg.contains("not found") && msg.contains("SC_GIT"), "{msg}");
+        assert_eq!(run_git_capture(&root, args).unwrap_err().to_string(), msg);
         std::env::remove_var("SC_GIT");
         std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 }
