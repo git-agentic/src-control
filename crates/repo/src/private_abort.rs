@@ -86,6 +86,7 @@ fn fixture(tag: &str, text: bool, bin: bool, view: bool) -> Fixture {
     put(&root, "a.txt", b"base\n");
     put(&root, "bin.dat", &[0, 0, 0]);
     put(&root, "src/lib.rs", b"base\n");
+    put(&root, "removed.txt", b"original\n");
     repo.commit("t", "base").unwrap();
     let (sk, _) = scl_crypto::generate_keypair();
     repo.branch_private("fix", &sk, &[], &[]).unwrap();
@@ -103,6 +104,7 @@ fn fixture(tag: &str, text: bool, bin: bool, view: bool) -> Fixture {
     repo.commit_private("alice", "private work", Some(&sk))
         .unwrap();
     repo.switch_with_identity("main", Some(&sk)).unwrap();
+    std::fs::remove_file(root.join("removed.txt")).unwrap();
     put(&root, "a.txt", b"public edit\n");
     put(&root, "bin.dat", BIN_PUBLIC);
     put(&root, "src/lib.rs", b"public\n");
@@ -149,11 +151,111 @@ fn abort_after_a_text_conflict_restores_the_private_tip() {
     assert_eq!(read(&f.root, "a.txt"), "private edit\n");
     assert_eq!(read(&f.root, "src/lib.rs"), "base\n");
     assert_eq!(read(&f.root, "p.txt"), "private only\n");
+    assert_eq!(read(&f.root, "removed.txt"), "original\n");
     assert!(!f.root.join("m.txt").exists(), "theirs' add survived abort");
     let s = f.repo.status_private(f.id()).unwrap();
     assert!(s.added.is_empty() && s.modified.is_empty() && s.deleted.is_empty());
     assert_opaque(&f.repo, b"private edit");
     f.finish();
+}
+
+#[test]
+fn private_stop_refuses_an_untracked_file_before_writing_conflicts() {
+    let f = fixture("occupied-add", true, false, false);
+    put(&f.root, "m.txt", b"mine\n");
+    let err = f
+        .repo
+        .merge_into_private("main", "alice", f.id())
+        .unwrap_err();
+    assert!(err.to_string().contains("m.txt"), "{err}");
+    assert_eq!(read(&f.root, "m.txt"), "mine\n");
+    assert_eq!(read(&f.root, "a.txt"), "private edit\n");
+    assert_eq!(read(&f.root, "removed.txt"), "original\n");
+    f.assert_no_state();
+    f.finish();
+}
+
+#[test]
+fn retry_recognizes_restored_files_and_checks_directory_contents() {
+    let f = fixture("directory", true, false, false);
+    f.repo.switch_with_identity("main", f.id()).unwrap();
+    put(&f.root, "removed.txt/child", b"new\n");
+    f.repo.commit("t", "replace file with directory").unwrap();
+    f.repo.switch_with_identity("fix", f.id()).unwrap();
+    assert!(matches!(
+        f.repo.merge_into_private("main", "alice", f.id()),
+        Err(Error::MergeConflicts(1))
+    ));
+    // Simulate a restore interrupted after its first write.
+    put(&f.root, "a.txt", b"private edit\n");
+    put(&f.root, "removed.txt/mine", b"mine\n");
+    assert!(f.repo.merge_abort_with_identity(f.id()).is_err());
+    assert_eq!(read(&f.root, "removed.txt/mine"), "mine\n");
+    assert_eq!(read(&f.root, "m.txt"), "public only\n");
+    std::fs::remove_file(f.root.join("removed.txt/mine")).unwrap();
+    // A previous attempt may already have unlinked the last child.
+    std::fs::remove_file(f.root.join("removed.txt/child")).unwrap();
+    let replacement = f.root.join("removed.txt/child");
+    std::fs::create_dir(&replacement).unwrap();
+    assert!(f.repo.merge_abort_with_identity(f.id()).is_err());
+    assert!(replacement.is_dir());
+    assert_eq!(read(&f.root, "m.txt"), "public only\n");
+    std::fs::remove_dir(replacement).unwrap();
+    f.repo.merge_abort_with_identity(f.id()).unwrap();
+    assert_eq!(read(&f.root, "removed.txt"), "original\n");
+    f.assert_no_state();
+    f.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_abort_keeps_a_mode_only_edit_to_an_addition() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("mode", true, false, false);
+    assert!(matches!(
+        f.repo.merge_into_private("main", "alice", f.id()),
+        Err(Error::MergeConflicts(1))
+    ));
+    let path = f.root.join("m.txt");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = f.repo.merge_abort_with_identity(f.id()).unwrap();
+    assert_eq!(report.kept, ["m.txt"]);
+    assert!(path.exists());
+    f.finish();
+}
+
+#[test]
+fn private_abort_refuses_changed_tracked_paths_before_writing_and_can_retry() {
+    for path in [
+        "a.txt",
+        "src/lib.rs",
+        "p.txt",
+        "removed.txt",
+        "bin.dat.theirs",
+    ] {
+        let f = fixture("changed", true, true, false);
+        assert!(matches!(
+            f.repo.merge_into_private("main", "alice", f.id()),
+            Err(Error::MergeConflicts(2))
+        ));
+        let stopped = std::fs::read(f.root.join(path)).ok();
+        assert_eq!(stopped.is_none(), path == "removed.txt");
+        put(&f.root, path, b"my resolution\n");
+        let err = f.repo.merge_abort_with_identity(f.id()).unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
+        assert_eq!(read(&f.root, path), "my resolution\n");
+        assert_eq!(read(&f.root, "m.txt"), "public only\n");
+        assert!(f.root.join("bin.dat.theirs").exists());
+        match stopped {
+            Some(bytes) => put(&f.root, path, &bytes),
+            None => std::fs::remove_file(f.root.join(path)).unwrap(),
+        }
+        f.repo.merge_abort_with_identity(f.id()).unwrap();
+        f.assert_no_state();
+        assert_eq!(read(&f.root, "removed.txt"), "original\n");
+        assert_opaque(&f.repo, b"my resolution");
+        f.finish();
+    }
 }
 
 #[test]
@@ -281,7 +383,9 @@ fn abort_under_a_sparse_spec_writes_nothing_outside_the_view() {
         Err(Error::MergeConflicts(1))
     ));
     assert!(read(&f.root, "src/lib.rs").contains("<<<<<<<"));
+    put(&f.root, "removed.txt", b"outside\n");
     f.repo.merge_abort_with_identity(f.id()).unwrap();
+    assert_eq!(read(&f.root, "removed.txt"), "outside\n");
     f.assert_no_state();
     assert_eq!(f.tip(), before);
     assert_eq!(read(&f.root, "src/lib.rs"), "private\n");
