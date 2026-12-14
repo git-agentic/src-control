@@ -1,21 +1,48 @@
 # src-control desktop development
 
-Phase 35 is a read-only Tauri v2 browser for native `.sc` repositories. The
+The desktop app is a Tauri v2 browser for native `.sc` repositories. The
 Rust backend calls the workspace crates directly; the TypeScript frontend uses
 only the five typed commands documented in
 [`docs/design/phase-35-desktop-app.md`](../../docs/design/phase-35-desktop-app.md).
 
 ## Prerequisites
 
-- Current stable Rust toolchain (`rustup update stable`)
-- Node.js with npm
+- Rust via rustup (the workspace pins 1.96.1)
+- Node.js 24 with npm, matching CI
 - Tauri v2 platform prerequisites. On macOS, install the Xcode command-line
   tools with `xcode-select --install`. Linux and Windows need the WebView and
-  build packages listed by the Tauri v2 prerequisites guide.
+  build packages listed in the [Tauri v2 prerequisites guide](https://v2.tauri.app/start/prerequisites/).
 
 ## Install and run
 
-From the repository root:
+A Git checkout of this project has no `.sc` directory. If you already have
+a native repository, use the folder containing its `.sc` directory. Otherwise,
+run these commands from the source root in a POSIX shell to create a separate
+sample repository with one snapshot. Save the printed path for the picker.
+
+```sh
+(
+  set -e
+  cargo build --locked --bin sc --target-dir target
+  sc="$PWD/target/debug/sc"
+  sample=$(mktemp -d)
+  cd "$sample"
+  "$sc" init
+  echo "Hello from src-control" > README.md
+  "$sc" commit -m "First snapshot"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -aw .
+  else
+    pwd -P
+  fi
+)
+```
+
+In Git Bash on Windows, the final command uses `cygpath` to print the native
+Windows path for the picker.
+
+Launch the native app from the source root. Opening a repository requires
+the native directory picker, which is unavailable in a standalone browser.
 
 ```sh
 cd apps/desktop
@@ -23,9 +50,10 @@ npm ci
 npm run tauri dev
 ```
 
-Choose this repository's root in the native directory picker. The app validates
-the `.sc` repository through `scl_repo::Repo::open`; it does not invoke `sc` or
-read a Git export.
+In the directory picker, choose the repository root (the printed path for
+the sample). Leave `.sc` inside that folder. For the sample, select `main`
+then “First snapshot” → “Files” → `README.md` to see the greeting. The app
+reads the repository through the Rust library without invoking `sc`.
 
 ## Checks and production build
 
@@ -34,7 +62,7 @@ cd apps/desktop
 npm run typecheck
 npm test
 npm run build
-npm run tauri build -- --bundles app  # macOS application bundle (validated in P35)
+npm run tauri build -- --bundles app  # macOS application bundle
 # npm run tauri build                 # platform's full configured bundle set
 
 cd ../..
@@ -42,13 +70,14 @@ cargo test -p scl-desktop
 cargo test --workspace
 ```
 
-On macOS, the un-signed development bundle is written under
+Track packaged application qualification in [#402](https://github.com/git-agentic/src-control/issues/402).
+On macOS, the unsigned development bundle is written under
 `target/release/bundle/macos/src-control.app`. Other platforms use Tauri's
 corresponding bundle directory.
 
 ## Security boundary
 
-The desktop slice is keyless. It loads public signer keys for verification, but
+The desktop app is keyless. It loads public signer keys for verification, but
 never loads identity files or sends private-key bytes over IPC. Protected blobs
 return a fieldless `protected_locked` state, private refs stop at public manifest
 metadata, and transcript bodies are not part of the read model. The WebView has
@@ -56,10 +85,9 @@ no filesystem or shell capability and all scripts are bundled.
 
 `@pierre/trees` and `@pierre/diffs` are public npm packages installed from the
 default npm registry and are presentation adapters only. `@pierre/trees` is
-exact-pinned to its current beta until the package publishes a stable release.
-Their input
-is mapped from local DTOs in `src/components/`, keeping both packages
-replaceable without changing the native read model.
+pinned to stable 1.2.0. Their input is mapped from local DTOs in
+`src/components/`, keeping both packages replaceable without changing the
+native read model.
 
 ## Screenshots
 
