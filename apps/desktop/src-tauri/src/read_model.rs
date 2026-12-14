@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use scl_core::{FileMode, Object, ObjectId, Snapshot, PROTECTED};
@@ -349,8 +349,9 @@ impl DesktopRepository {
                 .count();
             let trust = load_trust_map(repo.layout().dot_sc.join("recipients.toml").as_path())?;
             let node = snapshot_node(repo, id, snapshot.clone(), transcript_count, labels, &trust)?;
-            let tree = tree_view(repo, &snapshot)?;
-            let comparison = comparison_view(repo, id, &snapshot)?;
+            let entries = repo.files(snapshot.root)?;
+            let comparison = comparison_view(repo, id, &snapshot, &entries)?;
+            let tree = tree_view(repo, entries);
             Ok(SnapshotDetails {
                 snapshot: node,
                 tree,
@@ -366,8 +367,7 @@ impl DesktopRepository {
         Inspection::query(&self.root, |repo| {
             let id = Self::reachable_snapshot(repo, snapshot_id)?;
             let snapshot = repo.snapshot(&id)?;
-            let entries = repo.files(snapshot.root)?;
-            let entry = entries.get(path).ok_or_else(|| {
+            let entry = repo.file(snapshot.root, path)?.ok_or_else(|| {
                 ReadModelError::new(
                     "invalid_selection",
                     "file is not present in the selected snapshot",
@@ -375,7 +375,7 @@ impl DesktopRepository {
             })?;
             Ok(FileView {
                 path: path.to_string(),
-                content: content_view(repo, entry)?,
+                content: content_view(repo, &entry)?,
             })
         })
     }
@@ -390,20 +390,18 @@ impl DesktopRepository {
         Inspection::query(&self.root, |repo| {
             let id = Self::reachable_snapshot(repo, snapshot_id)?;
             let snapshot = repo.snapshot(&id)?;
-            let after = repo.files(snapshot.root)?;
-            let before = match snapshot.parents.first().copied() {
-                Some(parent) => repo.files(repo.snapshot(&parent)?.root)?,
-                None => Default::default(),
+            let new = repo.file(snapshot.root, path)?;
+            let old = match snapshot.parents.first() {
+                Some(parent) => repo.file(repo.snapshot(parent)?.root, path)?,
+                None => None,
             };
-            let old = before.get(path);
-            let new = after.get(path);
             if old == new {
                 return Err(ReadModelError::new(
                     "invalid_selection",
                     "file is not changed from the snapshot's first parent",
                 ));
             }
-            file_change_view(repo, path, old, new, true)
+            file_change_view(repo, path, old.as_ref(), new.as_ref(), true)
         })
     }
 
@@ -494,8 +492,7 @@ fn content_view(repo: &Inspection, entry: &FileEntry) -> Result<ContentView, Rea
     }
 }
 
-fn tree_view(repo: &Inspection, snapshot: &Snapshot) -> Result<Vec<TreeFileView>, ReadModelError> {
-    let entries = repo.files(snapshot.root)?;
+fn tree_view(repo: &Inspection, entries: BTreeMap<String, FileEntry>) -> Vec<TreeFileView> {
     entries
         .into_iter()
         .map(|(path, entry)| {
@@ -514,13 +511,13 @@ fn tree_view(repo: &Inspection, snapshot: &Snapshot) -> Result<Vec<TreeFileView>
                 .next()
                 .expect("a tree file path always has a final component")
                 .to_string();
-            Ok(TreeFileView {
+            TreeFileView {
                 path,
                 name,
                 mode: entry.1 .0,
                 content_state,
                 size: None,
-            })
+            }
         })
         .collect()
 }
@@ -529,29 +526,37 @@ fn comparison_view(
     repo: &Inspection,
     id: ObjectId,
     snapshot: &Snapshot,
+    after: &BTreeMap<String, FileEntry>,
 ) -> Result<ComparisonView, ReadModelError> {
-    let after = repo.files(snapshot.root)?;
     let parent_id = snapshot.parents.first().copied();
+    let mut comparison = ComparisonView {
+        snapshot_id: id.to_hex(),
+        parent_id: parent_id.map(|parent| parent.to_hex()),
+        changes: Vec::new(),
+    };
     let before = match parent_id {
-        Some(parent) => repo.files(repo.snapshot(&parent)?.root)?,
+        Some(parent) => {
+            let root = repo.snapshot(&parent)?.root;
+            if root == snapshot.root {
+                return Ok(comparison);
+            }
+            repo.files(root)?
+        }
         None => Default::default(),
     };
     let mut paths: std::collections::BTreeSet<&String> = before.keys().collect();
     paths.extend(after.keys());
-    let mut changes = Vec::new();
     for path in paths {
         let old = before.get(path);
         let new = after.get(path);
         if old == new {
             continue;
         }
-        changes.push(file_change_view(repo, path, old, new, false)?);
+        comparison
+            .changes
+            .push(file_change_view(repo, path, old, new, false)?);
     }
-    Ok(ComparisonView {
-        snapshot_id: id.to_hex(),
-        parent_id: parent_id.map(|parent| parent.to_hex()),
-        changes,
-    })
+    Ok(comparison)
 }
 
 fn file_change_view(
@@ -595,14 +600,7 @@ fn file_change_view(
 }
 
 fn validate_relative_path(path: &str) -> Result<(), ReadModelError> {
-    let valid = !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..");
-    if valid {
+    if !path.contains('\\') && scl_core::check_tree_path(path, cfg!(windows)).is_ok() {
         Ok(())
     } else {
         Err(ReadModelError::new(
@@ -1066,6 +1064,12 @@ mod tests {
                 .kind,
             "invalid_selection"
         );
+        for path in [".sc", "nested/.sc/index", "a\\b"] {
+            assert_eq!(
+                desktop.read_file(&tip.to_hex(), path).unwrap_err().kind,
+                "invalid_selection"
+            );
+        }
         let nul_error = desktop
             .read_file(&tip.to_hex(), "public\0.txt")
             .unwrap_err();
@@ -1075,6 +1079,104 @@ mod tests {
             "file path is not a canonical repository-relative path"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unchanged_root_keeps_parent_without_reopening_the_tree() {
+        let root = temp_root("same-root");
+        let repo = scl_repo::Repo::init(&root).unwrap();
+        std::fs::write(root.join("file"), "same").unwrap();
+        let parent = repo.commit("Ada", "base").unwrap();
+        let tip = repo.commit("Ada", "metadata only").unwrap();
+        drop(repo);
+        let (snapshot, entries) = Inspection::query(&root, |repo| {
+            let snapshot = repo.snapshot(&tip)?;
+            let entries = repo.files(snapshot.root)?;
+            Ok::<_, ReadModelError>((snapshot, entries))
+        })
+        .unwrap();
+        // Make a second traversal observable after materializing the current tree.
+        let repo = scl_repo::Repo::open(&root).unwrap();
+        repo.store().lock().unwrap().delete(&snapshot.root).unwrap();
+        drop(repo);
+        let summary = Inspection::query(&root, |repo| {
+            comparison_view(repo, tip, &snapshot, &entries)
+        })
+        .unwrap();
+        assert_eq!(summary.parent_id, Some(parent.to_hex()));
+        assert!(summary.changes.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_and_diff_skip_unrelated_tree_gaps_but_report_selected_gaps() {
+        let root = temp_root("tree-gap");
+        let repo = scl_repo::Repo::init(&root).unwrap();
+        for dir in ["selected", "missing"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("file"), dir).unwrap();
+        }
+        repo.commit("Ada", "base").unwrap();
+        std::fs::write(root.join("selected/file"), "new").unwrap();
+        let tip = repo.commit("Ada", "edit").unwrap();
+        {
+            let store = repo.store();
+            let mut store = store.lock().unwrap();
+            let snapshot = store.get_snapshot(&tip).unwrap();
+            let tree = store.get_tree(&snapshot.root).unwrap();
+            store.delete(&tree.get("missing").unwrap().id).unwrap();
+        }
+        drop(repo);
+        let desktop = DesktopRepository::open(&root).unwrap();
+        let id = tip.to_hex();
+        let file = desktop.read_file(&id, "selected/file").unwrap();
+        let diff = desktop.compare_first_parent(&id, "selected/file").unwrap();
+        assert_eq!(diff.kind, ChangeKind::Modified);
+        assert_eq!(diff.after, Some(file.content));
+        assert_eq!(
+            desktop.read_file(&id, "selected").unwrap_err().kind,
+            "invalid_selection"
+        );
+        assert_eq!(
+            desktop.read_file(&id, "missing/file").unwrap_err().kind,
+            "unavailable_object"
+        );
+        assert_eq!(
+            desktop
+                .compare_first_parent(&id, "missing/file")
+                .unwrap_err()
+                .kind,
+            "unavailable_object"
+        );
+        assert_eq!(
+            desktop.snapshot_details(&id).unwrap_err().kind,
+            "unavailable_object"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_only_change_matches_the_details_summary() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("mode-only");
+        let repo = scl_repo::Repo::init(&root).unwrap();
+        let path = root.join("script");
+        std::fs::write(&path, "same").unwrap();
+        repo.commit("Ada", "base").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id = repo.commit("Ada", "executable").unwrap().to_hex();
+        drop(repo);
+        let desktop = DesktopRepository::open(&root).unwrap();
+        let details = desktop.snapshot_details(&id).unwrap();
+        assert_eq!(details.tree[0].mode, FileMode::EXEC.0);
+        let diff = desktop.compare_first_parent(&id, "script").unwrap();
+        assert_eq!(diff.kind, ChangeKind::Modified);
+        assert_eq!(details.comparison.changes[0].kind, diff.kind);
+        assert_eq!(diff.before, diff.after);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //! lines and drop them on its next rewrite. `migrate_legacy` imports it once
 //! into the v2 file, re-verifying every entry.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use scl_core::{Object, ObjectId, SignatureObj};
 
@@ -637,13 +637,23 @@ impl Repo {
         Ok(id)
     }
 
+    /// Share a single index read across snapshot and transcript verification.
+    /// Start a new query after signing or changing the index.
+    pub fn signature_query(&self) -> SignatureQuery<'_> {
+        SignatureQuery {
+            repo: self,
+            lookup: SignatureLookup::default(),
+        }
+    }
+
     /// All indexed signatures for `snapshot`, loaded from the CAS.
     pub fn signatures_for(&self, snapshot: &ObjectId) -> Result<Vec<SignatureObj>> {
-        signatures_for(
-            self.layout(),
-            &mut self.store_arc().lock().unwrap(),
-            snapshot,
-        )
+        let store = self.store_arc();
+        let mut store = store.lock().unwrap();
+        let ids = read_index(self.layout())?
+            .into_iter()
+            .filter_map(|(target, id, _)| (target == *snapshot).then_some(id));
+        load_signatures(&mut store, ids)
     }
 
     /// Verification status of `snapshot` against `trusted` (signer pubkey
@@ -663,17 +673,84 @@ impl Repo {
     }
 }
 
-pub(crate) fn signatures_for(
-    layout: &Layout,
+/// A query reads the index on first use and loads only requested objects,
+/// in caller order. Empty histories do no signature I/O.
+pub struct SignatureQuery<'a> {
+    repo: &'a Repo,
+    lookup: SignatureLookup,
+}
+
+impl SignatureQuery<'_> {
+    fn signatures(&mut self, id: &ObjectId) -> Result<Vec<SignatureObj>> {
+        self.lookup.signatures_for(
+            self.repo.layout(),
+            &mut self.repo.store_arc().lock().unwrap(),
+            id,
+        )
+    }
+
+    /// Verify a snapshot using this query's index.
+    pub fn snapshot(
+        &mut self,
+        id: &ObjectId,
+        trust: &HashMap<[u8; 32], String>,
+    ) -> Result<SigStatus> {
+        Ok(status_from(
+            &self.signatures(id)?,
+            id,
+            trust,
+            scl_crypto::verify_snapshot_sig,
+        ))
+    }
+
+    /// Verify a transcript using the same index and its own signature domain.
+    pub fn transcript(
+        &mut self,
+        id: &ObjectId,
+        trust: &HashMap<[u8; 32], String>,
+    ) -> Result<SigStatus> {
+        Ok(status_from(
+            &self.signatures(id)?,
+            id,
+            trust,
+            scl_crypto::verify_transcript_sig,
+        ))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SignatureLookup {
+    by_target: Option<HashMap<ObjectId, Vec<ObjectId>>>,
+}
+
+impl SignatureLookup {
+    pub(crate) fn signatures_for(
+        &mut self,
+        layout: &Layout,
+        store: &mut scl_core::Store,
+        target: &ObjectId,
+    ) -> Result<Vec<SignatureObj>> {
+        let index = match &self.by_target {
+            Some(index) => index,
+            None => {
+                let mut index = HashMap::<_, Vec<_>>::new();
+                // Preserve file order for first-signer precedence and CAS errors.
+                for (target, sig, _) in read_index(layout)? {
+                    index.entry(target).or_default().push(sig);
+                }
+                self.by_target.insert(index)
+            }
+        };
+        load_signatures(store, index.get(target).into_iter().flatten().copied())
+    }
+}
+
+fn load_signatures(
     store: &mut scl_core::Store,
-    snapshot: &ObjectId,
+    ids: impl Iterator<Item = ObjectId>,
 ) -> Result<Vec<SignatureObj>> {
-    let entries = read_index(layout)?;
     let mut out = Vec::new();
-    for (snap, sig_id, _) in entries {
-        if snap != *snapshot {
-            continue;
-        }
+    for sig_id in ids {
         match store.get(&sig_id)? {
             Object::Signature(s) => out.push(s),
             _ => {
@@ -1129,6 +1206,61 @@ mod tests {
             }))
             .unwrap();
         (id, signer)
+    }
+
+    #[test]
+    fn query_keeps_index_order_and_loads_only_requested_signatures() -> Result<()> {
+        let root = tmp_root("query");
+        let repo = Repo::init(&root)?;
+        let good = ObjectId::of(b"good");
+        let invalid = ObjectId::of(b"invalid");
+        let broken = ObjectId::of(b"broken");
+        let unsigned = ObjectId::of(b"unsigned");
+        let (first, alice) = put_sig(&repo, good, false);
+        let (second, bob) = put_sig(&repo, good, false);
+        let (valid, signer) = put_sig(&repo, invalid, false);
+        let (bad, other) = put_sig(&repo, invalid, true);
+        write_index(
+            repo.layout(),
+            &[
+                (broken, broken, alice), // Missing object must not fail unrelated lookups.
+                (good, first, alice),
+                (invalid, valid, signer),
+                (good, second, bob),
+                (invalid, bad, other),
+            ],
+        )?;
+        let trust = HashMap::from([
+            (alice, "alice".into()),
+            (bob, "bob".into()),
+            (signer, "trusted".into()),
+        ]);
+        let mut query = repo.signature_query();
+        for id in [unsigned, good, invalid] {
+            assert_eq!(query.snapshot(&id, &trust)?, repo.sig_status(&id, &trust)?);
+        }
+        assert_eq!(
+            query.snapshot(&good, &trust)?,
+            SigStatus::Trusted("alice".into())
+        );
+        assert_eq!(query.snapshot(&invalid, &trust)?, SigStatus::Invalid);
+        // A second read would now see an empty index. Only a new query should.
+        write_index(repo.layout(), &[])?;
+        assert_eq!(
+            query.snapshot(&good, &HashMap::new())?,
+            SigStatus::Untrusted(alice)
+        );
+        assert!(
+            matches!(query.snapshot(&broken, &trust), Err(Error::Core(scl_core::Error::NotFound(id))) if id == broken)
+        );
+        assert_eq!(
+            repo.signature_query().snapshot(&good, &trust)?,
+            SigStatus::Unsigned
+        );
+        drop(repo);
+        std::fs::remove_dir_all(&root)?;
+        assert!(!root.exists());
+        Ok(())
     }
 
     #[test]
