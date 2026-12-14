@@ -1,17 +1,8 @@
 import { File, MultiFileDiff } from "@pierre/diffs/react";
 import type { FileChangeView, FileView } from "../model";
 
-interface FileSurfaceProps {
-  file?: FileView | null;
-  change?: FileChangeView | null;
-}
-
-export function FileSurface({ file, change }: FileSurfaceProps) {
-  if (change) return <ChangeSurface change={change} />;
-  if (!file) {
-    return <div className="empty-panel">Choose a public file to read it.</div>;
-  }
-  return <ContentState path={file.path} content={file.content} />;
+export function FileSurface({ value }: { value: FileView | FileChangeView }) {
+  return "content" in value ? <ContentState {...value} /> : <ChangeSurface change={value} />;
 }
 
 function ContentState({ path, content }: FileView) {
@@ -22,7 +13,6 @@ function ContentState({ path, content }: FileView) {
           file={{
             name: path,
             contents: content.text,
-            cacheKey: `${path}:${content.size}`,
           }}
           options={{ theme: { dark: "github-dark", light: "github-light" } }}
           disableWorkerPool
@@ -35,7 +25,7 @@ function ContentState({ path, content }: FileView) {
       <div className="locked-content" role="status">
         <span aria-hidden="true">◆</span>
         <strong>Protected content is locked</strong>
-        <p>Phase 35 does not load an identity or decrypt protected files.</p>
+        <p>The desktop app cannot decrypt protected files because it never loads your private key.</p>
       </div>
     );
   }
@@ -68,6 +58,7 @@ function ContentState({ path, content }: FileView) {
 
 function ChangeSurface({ change }: { change: FileChangeView }) {
   if (
+    change.kind === "protected" ||
     change.before?.state === "protected_locked" ||
     change.after?.state === "protected_locked"
   ) {
@@ -79,8 +70,16 @@ function ChangeSurface({ change }: { change: FileChangeView }) {
       </div>
     );
   }
-  const before = change.before?.state === "text" ? change.before.text : "";
-  const after = change.after?.state === "text" ? change.after.text : "";
+  const unavailable = [change.before, change.after].find(side => side?.state === "unavailable");
+  if (unavailable || (!change.before && change.kind !== "added") ||
+      (!change.after && change.kind !== "deleted")) {
+    return (
+      <div className="locked-content" role="status">
+        <strong>Change unavailable</strong>
+        <p>{unavailable?.reason ?? "Missing comparison content."}</p>
+      </div>
+    );
+  }
   if (
     (change.before && change.before.state !== "text") ||
     (change.after && change.after.state !== "text")
@@ -94,11 +93,18 @@ function ChangeSurface({ change }: { change: FileChangeView }) {
       </div>
     );
   }
+  const before = change.before?.text ?? "";
+  const after = change.after?.text ?? "";
+  if (before === after) {
+    return <div className="empty-panel" role="status">
+      {change.kind === "added" ? "Empty file added" : change.kind === "deleted" ? "Empty file deleted" : "No text changes"}
+    </div>;
+  }
   return (
     <div className="pierre-file-surface" data-pierre-diff>
       <MultiFileDiff
-        oldFile={{ name: change.path, contents: before, cacheKey: `${change.path}:before:${before.length}` }}
-        newFile={{ name: change.path, contents: after, cacheKey: `${change.path}:after:${after.length}` }}
+        oldFile={{ name: change.path, contents: before }}
+        newFile={{ name: change.path, contents: after }}
         options={{
           theme: { dark: "github-dark", light: "github-light" },
           diffStyle: "unified",

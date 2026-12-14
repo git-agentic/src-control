@@ -2657,34 +2657,10 @@ impl Repo {
         &self,
         tracked: &mut dyn FnMut(&str) -> bool,
     ) -> Result<()> {
-        let sidecars = self.recorded_sidecars()?;
-        if sidecars.is_empty() {
+        if self.active_conflict_op()?.is_none() {
             return Ok(());
         }
-        // Retire the whole record before unlinking anything, in one write: a
-        // crash then leaves harmless residue, never a record naming a path the
-        // user may recreate before the retry. A removal that fails puts the
-        // failed and unprocessed paths back so the retry can finish the job.
-        crate::conflict_plaintext::write_sidecars(&self.layout, &[])?;
-        let sidecars: Vec<String> = sidecars.into_iter().collect();
-        for (i, sidecar) in sidecars.iter().enumerate() {
-            if tracked(sidecar) {
-                continue;
-            }
-            let removed = worktree::safe_join(&self.layout.root, sidecar).and_then(|full| {
-                match std::fs::remove_file(full) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e.into()),
-                }
-            });
-            if let Err(e) = removed {
-                // Best effort: the removal error is the one worth reporting.
-                let _ = crate::conflict_plaintext::write_sidecars(&self.layout, &sidecars[i..]);
-                return Err(e);
-            }
-        }
-        Ok(())
+        crate::conflict_plaintext::sweep_sidecars(&self.layout, None, tracked)
     }
 
     /// Abandon an in-progress merge: restore the working tree to the current tip

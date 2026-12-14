@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import type { DesktopApi } from "./api";
 import { desktopApi } from "./api";
 import { FileSurface } from "./components/FileSurface";
@@ -16,7 +16,6 @@ import type {
 
 interface AppProps {
   api?: DesktopApi;
-  autoOpen?: boolean;
 }
 
 type InspectorTab = "details" | "files" | "changes";
@@ -36,127 +35,93 @@ function asError(error: unknown): ReadModelError {
   };
 }
 
-export function App({ api = desktopApi, autoOpen = false }: AppProps) {
+export function App({ api = desktopApi }: AppProps) {
   const [repository, setRepository] = useState<RepositoryOverview | null>(null);
   const [history, setHistory] = useState<HistoryView | null>(null);
+  const [selectedId, setSelectedId] = useState<string>();
   const [details, setDetails] = useState<SnapshotDetails | null>(null);
-  const [file, setFile] = useState<FileView | null>(null);
-  const [change, setChange] = useState<FileChangeView | null>(null);
   const [tab, setTab] = useState<InspectorTab>("details");
-  const [busy, setBusy] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const busy = reading || picking;
+  const pickerActive = useRef(false);
+  const openButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState<ReadModelError | null>(null);
   const requestSequence = useRef(0);
-  const contentSequence = useRef(0);
-  const didAutoOpen = useRef(false);
 
   const selectSnapshot = useCallback(
     async (snapshot: SnapshotNode) => {
       const request = ++requestSequence.current;
-      contentSequence.current += 1;
-      setBusy(true);
+      setSelectedId(snapshot.id);
+      setReading(true);
       setError(null);
-      setFile(null);
-      setChange(null);
+      setDetails(null);
       try {
         const selected = await api.snapshotDetails(snapshot.id);
         if (request === requestSequence.current) setDetails(selected);
       } catch (reason) {
         if (request === requestSequence.current) setError(asError(reason));
       } finally {
-        if (request === requestSequence.current) setBusy(false);
+        if (request === requestSequence.current) setReading(false);
       }
     },
     [api],
   );
 
-  const selectReference = useCallback(
-    async (reference: ReferenceView) => {
-      const request = ++requestSequence.current;
-      contentSequence.current += 1;
-      setBusy(true);
-      setError(null);
-      setDetails(null);
-      setFile(null);
-      setChange(null);
-      setTab("details");
-      try {
-        const selected = await api.selectReference(reference.id);
-        if (request !== requestSequence.current) return;
-        setHistory(selected);
-        const first = selected.snapshots[0];
-        if (first) await selectSnapshot(first);
-      } catch (reason) {
-        if (request === requestSequence.current) setError(asError(reason));
-      } finally {
-        if (request === requestSequence.current) setBusy(false);
-      }
-    },
-    [api, selectSnapshot],
-  );
-
-  const openRepository = useCallback(async () => {
+  async function selectReference(reference: ReferenceView) {
     const request = ++requestSequence.current;
-    contentSequence.current += 1;
-    setBusy(true);
+    setSelectedId(undefined);
+    setReading(true);
     setError(null);
+    setDetails(null);
+    setHistory(null);
+    setTab("details");
     try {
-      const selected = await api.chooseRepository();
-      if (!selected || request !== requestSequence.current) return;
-      setRepository(selected);
-      setHistory(null);
-      setDetails(null);
-      const initial =
-        selected.references.find((reference) => reference.current) ??
-        selected.references[0];
-      if (initial) await selectReference(initial);
+      const selected = await api.selectReference(reference.id);
+      if (request !== requestSequence.current) return;
+      setHistory(selected);
+      const first = selected.snapshots[0];
+      if (first) await selectSnapshot(first);
     } catch (reason) {
       if (request === requestSequence.current) setError(asError(reason));
     } finally {
-      if (request === requestSequence.current) setBusy(false);
+      if (request === requestSequence.current) setReading(false);
     }
-  }, [api, selectReference]);
+  }
 
-  useEffect(() => {
-    if (autoOpen && !didAutoOpen.current) {
-      didAutoOpen.current = true;
-      void openRepository();
+  async function openRepository() {
+    // A successful picker replaces native state. Never supersede its result
+    // with a navigation request, or start a second picker before it settles.
+    if (pickerActive.current) return;
+    pickerActive.current = true;
+    setPicking(true);
+    setError(null);
+    let selected: RepositoryOverview | null;
+    try {
+      selected = await api.chooseRepository();
+    } catch (reason) {
+      setError(asError(reason));
+      return;
+    } finally {
+      pickerActive.current = false;
+      setPicking(false);
+      openButton.current?.focus();
     }
-  }, [autoOpen, openRepository]);
+    if (!selected) return;
 
-  const readFile = useCallback(
-    async (path: string) => {
-      if (!details) return;
-      const request = ++contentSequence.current;
-      const snapshotId = details.snapshot.id;
-      setError(null);
-      setChange(null);
-      try {
-        const selected = await api.readFile(snapshotId, path);
-        if (request === contentSequence.current) setFile(selected);
-      } catch (reason) {
-        if (request === contentSequence.current) setError(asError(reason));
-      }
-    },
-    [api, details],
-  );
-
-  const readChange = useCallback(
-    async (summary: FileChangeView) => {
-      if (!details) return;
-      const request = ++contentSequence.current;
-      const snapshotId = details.snapshot.id;
-      setError(null);
-      setFile(null);
-      setChange(summary);
-      try {
-        const selected = await api.compareFirstParent(snapshotId, summary.path);
-        if (request === contentSequence.current) setChange(selected);
-      } catch (reason) {
-        if (request === contentSequence.current) setError(asError(reason));
-      }
-    },
-    [api, details],
-  );
+    requestSequence.current += 1;
+    setReading(false);
+    setError(null);
+    setRepository(selected);
+    setSelectedId(undefined);
+    setHistory(null);
+    setDetails(null);
+    setTab("details");
+    const initial =
+      selected.references.find((reference) => reference.current) ??
+      selected.references[0];
+    if (initial) await selectReference(initial);
+  }
 
   if (!repository) {
     return (
@@ -175,7 +140,7 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
               <span>{error.message}</span>
             </div>
           )}
-          <button className="primary-button" type="button" autoFocus disabled={busy} onClick={openRepository}>
+          <button className="primary-button" type="button" ref={openButton} autoFocus aria-disabled={picking} onClick={openRepository}>
             {busy ? "Opening…" : error ? "Choose another repository" : "Open Repository"}
           </button>
           <p className="privacy-note">Read-only · identities are never loaded</p>
@@ -194,10 +159,10 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
         </div>
         <div className="titlebar-actions">
           {busy && <span className="activity-label" role="status">Reading native objects…</span>}
-          <button className="quiet-button" type="button" onClick={openRepository}>Open…</button>
+          <button className="quiet-button" type="button" ref={openButton} aria-disabled={picking} onClick={openRepository}>Open…</button>
         </div>
       </header>
-      <div className="three-panel">
+      <div className="three-panel" inert={picking}>
         <aside className="reference-panel" aria-label="Repository references">
           <PanelHeading label="Branches" count={repository.references.length} />
           <ReferenceGroup label="Local" references={repository.references.filter((ref) => ref.kind === "local")} selectedId={history?.reference.id} onSelect={selectReference} />
@@ -216,7 +181,7 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
               )}
             </div>
           ) : history?.snapshots.length ? (
-            <SnapshotGraph snapshots={history.snapshots} selectedId={details?.snapshot.id} onSelect={selectSnapshot} />
+            <SnapshotGraph snapshots={history.snapshots} selectedId={selectedId} onSelect={selectSnapshot} />
           ) : history ? (
             <div className="empty-panel">No snapshots on this branch yet.</div>
           ) : busy ? (
@@ -233,19 +198,9 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
           <PanelHeading label="Inspector" />
           {details ? (
             <>
-              <InspectorTabs selected={tab} onSelect={(next) => { contentSequence.current += 1; setTab(next); setFile(null); setChange(null); }} />
-              {tab === "details" && <Metadata details={details} />}
-              {tab === "files" && (
-                <div className="browser-split">
-                  <div className="tree-pane"><RepositoryTree files={details.tree} onSelect={readFile} /></div>
-                  <div className="content-pane"><FileSurface file={file} /></div>
-                </div>
-              )}
-              {tab === "changes" && (
-                <div className="browser-split">
-                  <ChangeList changes={details.comparison.changes} selected={change} onSelect={readChange} />
-                  <div className="content-pane"><FileSurface change={change} /></div>
-                </div>
+              <InspectorTabs selected={tab} onSelect={setTab} />
+              {tab === "details" ? <Metadata details={details} /> : (
+                <PreviewBrowser key={`${details.snapshot.id}:${tab}`} api={api} details={details} tab={tab} />
               )}
             </>
           ) : history?.reference.access === "private_opaque" ? (
@@ -257,6 +212,62 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
       </div>
       {error && <div className="toast-error" role="alert">{error.message}</div>}
     </main>
+  );
+}
+
+type Preview =
+  | { state: "pending"; path: string }
+  | { state: "failed"; path: string; message: string }
+  | { state: "ready"; path: string; value: FileView | FileChangeView };
+
+// Each snapshot and tab owns its requests. Unmounting discards even late errors.
+function PreviewBrowser({ api, details, tab }: {
+  api: DesktopApi;
+  details: SnapshotDetails;
+  tab: "files" | "changes";
+}) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const sequence = useRef(0);
+  const snapshotId = details.snapshot.id;
+
+  async function select(path: string | null) {
+    const request = ++sequence.current;
+    if (path === null) {
+      setPreview(null);
+      return;
+    }
+    setPreview({ state: "pending", path });
+    try {
+      const value = tab === "files"
+        ? await api.readFile(snapshotId, path)
+        : await api.compareFirstParent(snapshotId, path);
+      if (request !== sequence.current) return;
+      if (value.path !== path) throw new Error("Preview unavailable for this path.");
+      setPreview({ state: "ready", path, value });
+    } catch (reason) {
+      if (request === sequence.current) {
+        setPreview({ state: "failed", path, message: asError(reason).message });
+      }
+    }
+  }
+
+  return (
+    <div className="browser-split">
+      {tab === "files" ? (
+        <div className="tree-pane"><RepositoryTree files={details.tree} onSelect={select} /></div>
+      ) : (
+        <ChangeList comparison={details.comparison} selected={preview?.path} onSelect={select} />
+      )}
+      <div className="content-pane">
+        {!preview ? (
+          <div className="empty-panel">{tab === "files" ? "Choose a public file to read it." : "Choose a change to compare."}</div>
+        ) : preview.state === "pending" ? (
+          <div className="empty-panel" role="status">Loading {preview.path}…</div>
+        ) : preview.state === "failed" ? (
+          <div className="empty-panel" role="alert">{preview.path} — {preview.message}</div>
+        ) : <FileSurface key={preview.path} value={preview.value} />}
+      </div>
+    </div>
   );
 }
 
@@ -279,14 +290,8 @@ function ReferenceGroup({ label, references, selectedId, onSelect }: { label: st
   );
 }
 
-function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: SnapshotNode[]; selectedId?: string; onSelect: (snapshot: SnapshotNode) => void }) {
-  const refs = useRef<Array<HTMLButtonElement | null>>([]);
-  const move = (index: number, direction: number) => {
-    const next = Math.max(0, Math.min(snapshots.length - 1, index + direction));
-    refs.current[next]?.focus();
-    const snapshot = snapshots[next];
-    if (snapshot) onSelect(snapshot);
-  };
+const SnapshotGraph = memo(function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: SnapshotNode[]; selectedId?: string; onSelect: (snapshot: SnapshotNode) => void }) {
+  const selectedIndex = snapshots.findIndex((snapshot) => snapshot.id === selectedId);
   return (
     <ol className="snapshot-list" role="listbox" aria-label="Native snapshot DAG">
       <DagEdges snapshots={snapshots} />
@@ -294,17 +299,26 @@ function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: Snapsho
         <li key={snapshot.id} className="snapshot-row" data-merge={snapshot.isMerge || undefined}>
           <span className="dag-rail" aria-hidden="true"><i /></span>
           <button
-            ref={(node) => { refs.current[index] = node; }}
+            tabIndex={index === Math.max(0, selectedIndex) ? 0 : -1}
             type="button"
             role="option"
             aria-selected={selectedId === snapshot.id}
             className="snapshot-option"
             onClick={() => onSelect(snapshot)}
             onKeyDown={(event) => {
-              if (event.key === "ArrowDown") { event.preventDefault(); move(index, 1); }
-              if (event.key === "ArrowUp") { event.preventDefault(); move(index, -1); }
-              if (event.key === "Home") { event.preventDefault(); move(index, -snapshots.length); }
-              if (event.key === "End") { event.preventDefault(); move(index, snapshots.length); }
+              let next: number;
+              switch (event.key) {
+                case "ArrowDown": next = index + 1; break;
+                case "ArrowUp": next = index - 1; break;
+                case "Home": next = 0; break;
+                case "End": next = snapshots.length - 1; break;
+                default: return;
+              }
+              event.preventDefault();
+              if (!snapshots[next] || next === index) return;
+              const list = event.currentTarget.closest("ol");
+              list?.querySelectorAll<HTMLButtonElement>(".snapshot-option")[next].focus();
+              onSelect(snapshots[next]);
             }}
           >
             <strong>{snapshot.message || "Untitled snapshot"}</strong>
@@ -316,29 +330,29 @@ function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: Snapsho
       ))}
     </ol>
   );
-}
+});
 
 function DagEdges({ snapshots }: { snapshots: SnapshotNode[] }) {
-  const rowHeight = 94;
-  const nodeY = (index: number) => index * rowHeight + 23;
   const indices = new Map(snapshots.map((snapshot, index) => [snapshot.id, index]));
-  const edges = snapshots.flatMap((snapshot, childIndex) =>
-    snapshot.parents.flatMap((parent, parentIndex) => {
-      const targetIndex = indices.get(parent);
-      if (targetIndex === undefined) return [];
-      const fromY = nodeY(childIndex);
-      const toY = nodeY(targetIndex);
-      const lane = parentIndex === 0 ? 16 : Math.min(42, 29 + parentIndex * 7);
-      const path = parentIndex === 0
-        ? `M 16 ${fromY} L 16 ${toY}`
-        : `M 16 ${fromY} C ${lane} ${fromY}, ${lane} ${fromY + 12}, ${lane} ${fromY + 20} L ${lane} ${toY - 12} C ${lane} ${toY - 4}, ${lane} ${toY}, 16 ${toY}`;
-      return [<path key={`${snapshot.id}:${parent}`} d={path} data-child={snapshot.id} data-parent={parent} />];
+  return snapshots.flatMap((snapshot, child) =>
+    snapshot.parents.map((parent, index) => {
+      const target = indices.get(parent);
+      if (target === undefined || target === child) return null;
+      // Span the rendered rows between node tops. A shared ancestor can
+      // precede its child in a depth-first history walk.
+      const start = Math.min(child, target) + 1;
+      const end = Math.max(child, target) + 1;
+      const lane = Math.min(42, 29 + index * 7);
+      const path = index === 0 && end - start === 1
+        ? "M16 0 V100"
+        : `M16 0 H${lane} V100 H16`;
+      return (
+        <svg key={`${snapshot.id}:${parent}`} className="dag-edges" aria-hidden="true"
+          style={{ gridRow: `${start} / ${end}` }} viewBox="0 0 48 100" preserveAspectRatio="none">
+          <path d={path} data-child={snapshot.id} data-parent={parent} />
+        </svg>
+      );
     }),
-  );
-  return (
-    <svg className="dag-edges" aria-hidden="true" viewBox={`0 0 48 ${Math.max(rowHeight, snapshots.length * rowHeight)}`} preserveAspectRatio="none">
-      {edges}
-    </svg>
   );
 }
 
@@ -387,15 +401,15 @@ function ProvenanceBadges({ snapshot, compact = false }: { snapshot: SnapshotNod
   );
 }
 
-function ChangeList({ changes, selected, onSelect }: { changes: FileChangeView[]; selected: FileChangeView | null; onSelect: (change: FileChangeView) => void }) {
+function ChangeList({ comparison, selected, onSelect }: { comparison: SnapshotDetails["comparison"]; selected?: string; onSelect: (path: string) => void }) {
   return (
     <div className="change-pane" aria-label="Changed files">
-      {changes.length ? changes.map((change) => (
-        <button type="button" key={change.path} data-selected={selected?.path === change.path || undefined} onClick={() => onSelect(change)}>
+      {comparison.changes.length ? comparison.changes.map((change) => (
+        <button type="button" key={change.path} data-selected={selected === change.path || undefined} onClick={() => onSelect(change.path)}>
           <span data-kind={change.kind}>{change.kind === "protected" ? "◆" : change.kind.slice(0, 1).toUpperCase()}</span>
           <span>{change.path}</span>
         </button>
-      )) : <div className="empty-panel">No changes from the first parent.</div>}
+      )) : <div className="empty-panel">{comparison.parentId ? "No changes from the first parent." : "This root snapshot contains no files."}</div>}
     </div>
   );
 }
@@ -406,12 +420,9 @@ function timestampDate(timestamp: number) {
   const date = new Date(timestamp * 1000);
   return Number.isFinite(date.getTime()) ? date : null;
 }
+const timestampFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 function formatTimestamp(timestamp: number) {
   const date = timestampDate(timestamp);
   if (!date) return "Invalid timestamp";
-  try {
-    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-  } catch {
-    return "Invalid timestamp";
-  }
+  return timestampFormatter.format(date);
 }

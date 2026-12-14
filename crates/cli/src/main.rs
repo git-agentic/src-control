@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use scl_core::{Backend, FileMode, SpillPolicy, Store, StoreConfig};
+use scl_repo::signatures::{PublicTrustConfig, SignerError, SignersSection};
 use scl_vfs::Repo;
 
 #[derive(Parser)]
@@ -1855,14 +1856,6 @@ struct RecipientsFile {
     signers: Option<SignersSection>,
 }
 
-/// The `[signers]` section: which `[signing]` names are trusted for
-/// signature verification.
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-struct SignersSection {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    trusted: Vec<String>,
-}
-
 /// The `[escrow]` section: historically a single `key = "scl-pk-…"`, now a
 /// `keys = […]` list. Both forms parse; writes always emit `keys` (P17).
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -1906,21 +1899,21 @@ fn load_trust_map(path: &std::path::Path) -> Result<std::collections::HashMap<[u
         Err(e) => return Err(e.into()),
     };
     let parsed: RecipientsFile = toml::from_str(&text)?;
-    let trusted_names = parsed.signers.map(|s| s.trusted).unwrap_or_default();
-    let mut out = std::collections::HashMap::new();
-    for name in trusted_names {
-        let key_str = parsed.signing.get(&name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "'{name}' is listed in [signers] trusted but has no [signing] entry in {}",
-                path.display()
-            )
-        })?;
-        let pk = scl_crypto::SigPublicKey::from_key_string(key_str).map_err(|_| {
-            anyhow::anyhow!("bad signing public key for '{name}' in {}", path.display())
-        })?;
-        out.insert(pk.to_bytes(), name);
+    PublicTrustConfig {
+        signing: parsed.signing,
+        signers: parsed.signers,
     }
-    Ok(out)
+    .trusted_keys()
+    .collect::<Result<_, _>>()
+    .map_err(|error| match error {
+        SignerError::Missing(name) => anyhow::anyhow!(
+            "'{name}' is listed in [signers] trusted but has no [signing] entry in {}",
+            path.display()
+        ),
+        SignerError::Invalid(name) => {
+            anyhow::anyhow!("bad signing public key for '{name}' in {}", path.display())
+        }
+    })
 }
 
 /// All configured escrow public keys (old `key` + new `keys`, deduped, in
@@ -2695,6 +2688,7 @@ struct TranscriptMarker {
 }
 
 fn transcript_markers(
+    signatures: &mut scl_repo::signatures::SignatureQuery<'_>,
     repo: &scl_repo::Repo,
     trust: &std::collections::HashMap<[u8; 32], String>,
 ) -> Result<std::collections::BTreeMap<scl_core::ObjectId, TranscriptMarker>> {
@@ -2709,7 +2703,7 @@ fn transcript_markers(
         let mut signed = !tids.is_empty();
         for tid in &tids {
             if matches!(
-                repo.transcript_sig_status(tid, trust)?,
+                signatures.transcript(tid, trust)?,
                 scl_repo::SigStatus::Unsigned
             ) {
                 signed = false;
@@ -2749,20 +2743,15 @@ fn run_log(json: bool, identity: Option<PathBuf>) -> Result<()> {
         repo.log()?
     };
     let trust = load_trust_map(&repo.layout().dot_sc.join("recipients.toml"))?;
-    // Pre-compute every commit's signature status up front, before any
-    // printing starts. `sig_status` does disk I/O against the signature
-    // index; interleaving it between per-commit `println!`s widens the
-    // window in which a downstream reader (e.g. `sc log | grep -q x` under
-    // `set -o pipefail`) can close its end of the pipe mid-loop. Batching the
-    // I/O here doesn't fully close that window (see `print_line` below for
-    // the general fix), but it does remove the regression's specific cause.
+    // Finish all fallible reads before printing, in history order.
+    let mut signatures = repo.signature_query();
     let statuses: Vec<_> = entries
         .iter()
-        .map(|(id, _)| repo.sig_status(id, &trust))
+        .map(|(id, _)| signatures.snapshot(id, &trust))
         .collect::<std::result::Result<_, _>>()?;
     // Same precompute discipline for transcript presence (P30) — one index
     // read for the whole history before any printing starts.
-    let markers = transcript_markers(&repo, &trust)?;
+    let markers = transcript_markers(&mut signatures, &repo, &trust)?;
     if json {
         let mut arr = Vec::with_capacity(entries.len());
         for ((id, snap), status) in entries.iter().zip(&statuses) {
@@ -3134,8 +3123,9 @@ fn run_verify(refname: Option<String>, require: bool) -> Result<()> {
     let history = history_all_parents(&repo, tip)?;
 
     let (mut trusted, mut untrusted, mut invalid, mut unsigned) = (0u32, 0u32, 0u32, 0u32);
+    let mut signatures = repo.signature_query();
     for id in &history {
-        let status = repo.sig_status(id, &trust)?;
+        let status = signatures.snapshot(id, &trust)?;
         let label = match &status {
             scl_repo::SigStatus::Trusted(name) => {
                 trusted += 1;
@@ -3259,9 +3249,10 @@ fn run_transcript(op: TranscriptOp) -> Result<()> {
                 }
             };
             let mut rows = Vec::new();
+            let mut signatures = repo.signature_query();
             for snap in &snapshots {
                 for (tid, t) in repo.transcripts_for(snap)? {
-                    let status = repo.transcript_sig_status(&tid, &trust)?;
+                    let status = signatures.transcript(&tid, &trust)?;
                     rows.push((*snap, tid, t.agent, status));
                 }
             }
@@ -5909,14 +5900,45 @@ mod tests {
         // A trusted name absent from [signing] is a clear config error, not a
         // silent no-op.
         std::fs::write(&path, "[signers]\ntrusted = [\"bob\"]\n").unwrap();
-        let err = load_trust_map(&path).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("bob") && msg.contains("signing"),
-            "error names the fix: {msg}"
+        assert_eq!(
+            load_trust_map(&path).unwrap_err().to_string(),
+            format!(
+                "'bob' is listed in [signers] trusted but has no [signing] entry in {}",
+                path.display()
+            )
         );
 
+        let public = alice_sig.to_key_string();
+        let config =
+            format!("[signing]\nalice = '{public}'\nalias = '{public}'\nbad = 'oops'\n[signers]\n");
+        std::fs::write(&path, format!("{config}trusted = ['alice', 'bad', 'bob']")).unwrap();
+        assert_eq!(
+            load_trust_map(&path).unwrap_err().to_string(),
+            format!("bad signing public key for 'bad' in {}", path.display())
+        );
+        std::fs::write(
+            &path,
+            format!("{config}trusted = ['alice', 'alice', 'alias']"),
+        )
+        .unwrap();
+        let map = load_trust_map(&path).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&alice_sig.to_bytes()], "alias");
+        write_escrow_keys(&path, Vec::new()).unwrap();
+        assert_eq!(load_trust_map(&path).unwrap(), map);
+
+        // CLI validates the entire file, including non-signing sections.
+        for malformed in [
+            "[signers",
+            "signers.trusted = [1]",
+            "recipients = 1",
+            "escrow.keys = 1",
+        ] {
+            std::fs::write(&path, malformed).unwrap();
+            assert!(load_trust_map(&path).unwrap_err().is::<toml::de::Error>());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

@@ -293,11 +293,11 @@ too, not just the src-control-side metadata.
   structure); or plaintext copied elsewhere by another authorized local tool.
   Phase 35 has no identity import or decryption path, so adding either requires
   a new threat-model review rather than widening these commands in place.
-- **"Read-only" means no refs, objects or working-tree files.** Each query
-  briefly takes the repository's single-writer lock, and opening the repository
-  can update derived indexes (`.sc/transcript-drops`, `.sc/transcript-pending`
-  when the trusted-signer set changed, and the one-time import into
-  `.sc/signatures.v2`), best effort; no key material is involved.
+- **Inspection writes no repository files**, including lock files and
+  derived indexes. Shared locks coordinate queries with current writers
+  (ADR-0045). This assumes a local filesystem with advisory locking and
+  excludes older writers and out-of-band edits. The adapter rechecks public
+  reachability per query and declines unresolved provenance.
 
 ## Signed commits & provenance (`sc commit --sign` / `sc verify`) — ADR-0032
 
@@ -1278,8 +1278,10 @@ unless said otherwise).
   of our own proxies are skipped, entries may carry a port (`ip:port`, `[v6]:port`), and the first entry that does not
   parse ends the walk on the last trusted hop instead of falling through to text the client chose
   (`limits::tests::forwarded_for_ports_are_parsed_and_junk_stops_the_walk`).
-- **Decided and unchanged.** Repository scopes are not required on `/user/repos` and `/orgs/{o}/repos` (Gitea's requirement is
-  unrecorded, see #316). Access tokens never expire and survive a password change (Gitea 1.22 parity); revoke tokens by hand.
+- **Decided and unchanged.** sc-forge requires no repository scope on `/user/repos` or `/orgs/{o}/repos`.
+  On `/user/repos`, Gitea 1.22.6 and 1.26.2 additionally require `read:repository` for GET and
+  `write:repository` for POST (scenario Y, #316). The organization route remains unverified.
+  Access tokens never expire and survive a password change (Gitea 1.22 parity). Revoke tokens by hand.
 - **Cache policy.** Everything served is authenticated, so nothing may be cached publicly: git's `public,
   max-age=31536000` on loose objects and packs is replaced with Gitea's private policy and its `Expires` dropped, and RPC
   results and 401s carry the same private policy (`authenticated_object_reads_are_never_publicly_cacheable`).
