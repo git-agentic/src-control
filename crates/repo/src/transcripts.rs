@@ -1138,6 +1138,12 @@ pub(crate) mod tests {
             repo.transcript_sig_status(&tid, &trusted).unwrap(),
             crate::signatures::SigStatus::Trusted("me".into())
         );
+        let mut query = repo.signature_query();
+        assert_eq!(query.snapshot(&tid, &trusted).unwrap(), SigStatus::Invalid);
+        assert_eq!(
+            query.transcript(&tid, &trusted).unwrap(),
+            SigStatus::Trusted("me".into())
+        );
 
         drop(repo);
         std::fs::remove_dir_all(&root).unwrap();

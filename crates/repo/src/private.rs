@@ -383,16 +383,14 @@ impl Repo {
         old_paths: &BTreeSet<String>,
         protection: &Protection,
         identity: &SecretKey,
-        restores: bool,
+        restored: Option<&BTreeSet<String>>,
     ) -> Result<Vec<String>> {
         let sparse = self.sparse_spec()?;
         let target = self.inner_tree_files(store, ctx, target_root)?;
-        // Before the first removal or write: nothing of the user's may be
-        // replaced (see `refuse_untracked_paths`).
-        self.refuse_untracked_paths(op, old_paths, target.keys())?;
-        // A restore (abort) re-lays the tree the stop started from: nothing is
-        // added, and `old_paths` is only what the stop wrote, in view.
-        if !restores {
+        // Abort already checked every in-view target against the replay,
+        // including empty directories left by an interrupted restore.
+        if restored.is_none() {
+            self.refuse_untracked_paths(op, old_paths, target.keys())?;
             self.refuse_untracked_out_of_view_paths(
                 op,
                 &sparse,
@@ -423,7 +421,7 @@ impl Repo {
         }
         let mut skipped = Vec::new();
         for (path, (blob_id, mode, perms)) in &target {
-            if !sparse.matches(path) {
+            if !sparse.matches(path) || restored.is_some_and(|done| done.contains(path)) {
                 continue;
             }
             let full = worktree::safe_join(&self.layout.root, path)?;
@@ -494,7 +492,7 @@ impl Repo {
                 old_paths,
                 &tip_snap.protection,
                 sk,
-                false,
+                None,
             )?
         };
         refs::write_head(&self.layout, name)?;
@@ -914,53 +912,120 @@ impl Repo {
             .expect("in_progress is true but MERGE_HEAD is absent");
         let sparse = self.sparse_spec()?;
         let plaintext = crate::conflict_plaintext::read(&self.layout)?;
-        let conflicted: BTreeSet<String> = crate::merge_state::read_conflicts(&self.layout)?
-            .into_iter()
-            .collect();
-
         let store_arc = self.vfs.store();
         let mut store = store_arc.lock().unwrap();
         let inner_tip = ctx.inner_tip()?;
         let ours = self.get_inner_snapshot(&mut store, &ctx, &inner_tip)?;
         let theirs = store.get_snapshot(&theirs_id)?;
         let prior = self.inner_tree_files(&mut store, &ctx, ours.root)?;
-        // The stop wrote files from theirs, in view only; those the restored
-        // tip does not track must go, but only the stop's own: a conflicted
-        // path or recorded plaintext, or a file that is still theirs' bytes.
-        // A stop keeps no decided root for a private branch (it would be
-        // unsealed), so a conflicted path cannot be compared by content.
-        // Anything else at such a path is the user's and is reported (#255).
-        let mut written: BTreeSet<String> = prior
+        // A private stop cannot persist a public decided root. Replay the same
+        // merge in RAM, including its markers, before touching the checkout.
+        let base = self
+            .merge_base_private(&mut store, &ctx, inner_tip, theirs_id)?
+            .ok_or(Error::NoCommonAncestor)?;
+        let base = self.get_inner_snapshot(&mut store, &ctx, &base)?;
+        let fm = self.private_three_way(&mut store, &ctx, &ours, &theirs, &base, identity)?;
+        let protection = Protection {
+            wrapped: fm.wrapped_carry,
+            ..Protection::default()
+        };
+        // A missing expected id means the stop removed or skipped the path.
+        let mut expected: BTreeMap<_, _> = prior
             .keys()
             .filter(|p| sparse.matches(p))
-            .cloned()
+            .map(|p| (p.clone(), None))
             .collect();
-        let mut kept = Vec::new();
-        for (p, (blob_id, _, perms)) in
-            worktree::tree_file_entries_with_perms(&mut store, theirs.root)?
-        {
-            if prior.contains_key(&p) || !sparse.matches(&p) {
-                continue;
-            }
-            let full = worktree::safe_join(&self.layout.root, &p)?;
-            // Not knowing what stands there must stop the abort before it
-            // clears the stop's records (decrypted text could linger).
-            let Some(meta) = worktree::lstat(&full)? else {
-                continue;
-            };
-            let recorded = plaintext.contains(&p);
-            // The stop wrote regular files: a symlink there is the user's.
-            let ours = meta.is_file()
-                && !worktree::under_symlink(&self.layout.root, &p)
-                && if perms & PROTECTED != 0 {
-                    recorded
-                } else {
-                    recorded || conflicted.contains(&p) || worktree::disk_is_blob(&full, &blob_id)
-                };
-            if ours {
-                written.insert(p);
+        for f in fm.files.into_iter().filter(|f| sparse.matches(&f.path)) {
+            let id = Object::blob_id_of_reader(f.bytes.as_slice())?;
+            let laid = if f.perms & PROTECTED == 0 || f.needs_encrypt {
+                Some(id)
+            } else if plaintext.contains(&f.path) {
+                let pt = crate::protect::decrypt_with(&f.bytes, &id, &[&protection], sk, &f.path)?;
+                Some(Object::blob_id_of_reader(pt.as_slice())?)
             } else {
-                kept.push(p);
+                // A different recipient might decrypt a file the stop skipped.
+                None
+            };
+            expected.insert(f.path, laid.map(|id| (id, f.mode)));
+        }
+        let sidecars: BTreeMap<_, _> = fm.sidecars.into_iter().collect();
+        let recorded = crate::conflict_plaintext::read_sidecars(&self.layout)?;
+        for path in &recorded {
+            let id = sidecars
+                .get(path)
+                .map(|bytes| Object::blob_id_of_reader(bytes.as_slice()))
+                .transpose()?;
+            expected.insert(path.clone(), id.map(|id| (id, FileMode::FILE)));
+        }
+
+        let mut written = BTreeSet::new();
+        let mut restored = BTreeSet::new();
+        let mut kept = Vec::new();
+        let root = &self.layout.root;
+        let mut directories = Vec::new();
+        for (path, laid) in &expected {
+            let full = worktree::safe_join(root, path)?;
+            if !worktree::under_symlink(root, path) {
+                let Some(meta) = worktree::lstat(&full)? else {
+                    continue;
+                };
+                if meta.is_dir() && prior.contains_key(path) {
+                    // Only a directory the stop populated may now be empty
+                    // because a previous attempt removed its last child.
+                    let prefix = format!("{path}/");
+                    if expected
+                        .range(prefix.clone()..)
+                        .take_while(|(p, _)| p.starts_with(&prefix))
+                        .any(|(_, file)| file.is_some())
+                    {
+                        directories.push((path, full));
+                        continue;
+                    }
+                }
+                let matches = |id, mode: FileMode| {
+                    worktree::disk_is_blob(&full, &id)
+                        && (!cfg!(unix)
+                            || (worktree::file_mode(&full).0 & 0o111 != 0) == (mode.0 & 0o111 != 0))
+                };
+                if laid.is_some_and(|(id, mode)| matches(id, mode)) {
+                    if !recorded.contains(path) {
+                        written.insert(path.clone());
+                    }
+                    continue;
+                }
+                // A failed abort may have restored this file already.
+                if let Some(&(id, mode, perms)) = prior.get(path) {
+                    let target = if perms & PROTECTED != 0 {
+                        let ct = self.inner_blob(&mut store, &ctx, &id)?;
+                        let pt =
+                            crate::protect::decrypt_with(&ct, &id, &[&ours.protection], sk, path)?;
+                        Object::blob_id_of_reader(pt.as_slice())?
+                    } else {
+                        id
+                    };
+                    if matches(target, mode) {
+                        written.insert(path.clone());
+                        restored.insert(path.clone());
+                        continue;
+                    }
+                }
+            }
+            if prior.contains_key(path) || recorded.contains(path) {
+                return Err(Error::InvalidArgument(format!(
+                    "merge --abort would discard changes at {path}; move it away, then retry"
+                )));
+            }
+            kept.push(path.clone());
+        }
+        for (path, full) in directories {
+            // Even an empty directory may be a replacement we promised to keep.
+            let prefix = format!("{path}/");
+            if kept.iter().any(|child| child.starts_with(&prefix))
+                || !worktree::dir_clearable(&full, path, &|child| written.contains(child))
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "merge --abort would discard files under {path}; move them away, then retry"
+                )));
             }
         }
         let skipped = self.materialize_private(
@@ -971,7 +1036,7 @@ impl Repo {
             &written,
             &ours.protection,
             sk,
-            true,
+            Some(&restored),
         )?;
         drop(store);
         // After the restore, so a failed restore leaves the sidecars to retry.
@@ -1444,7 +1509,7 @@ impl Repo {
                 &old_paths,
                 &theirs_snap.protection,
                 sk,
-                false,
+                None,
             )?;
             drop(store);
             refs::write_branch_tip(&self.layout, &head, &new_mid)?;
@@ -1510,6 +1575,13 @@ impl Repo {
             // Completion reads the working tree, where a file wins over the
             // merge's addition: refuse one in the way outside the view (#248).
             let merged_paths: BTreeSet<String> = fm.files.iter().map(|f| f.path.clone()).collect();
+            self.refuse_untracked_paths_in(
+                "merge",
+                &prior_paths,
+                merged_paths.iter(),
+                &sparse,
+                false,
+            )?;
             self.refuse_untracked_out_of_view_paths("merge", &sparse, &prior_paths, &merged_paths)?;
             // Carried protected ciphertext: decrypt for the resolver to see
             // (completion re-seals it as needed). One this recipient cannot
@@ -1571,7 +1643,6 @@ impl Repo {
             // A sidecar lands beside its conflicted file and is removed again
             // at completion or abort, so it must not stand on a file either
             // side tracks or on one the user owns (the public stop's rule).
-            let merged_paths: BTreeSet<String> = fm.files.iter().map(|f| f.path.clone()).collect();
             for (name, _) in &fm.sidecars {
                 if prior_paths.contains(name) || merged_paths.contains(name) {
                     return Err(Error::InvalidArgument(format!(
@@ -1726,7 +1797,7 @@ impl Repo {
             &old_paths,
             &merged_prot,
             sk,
-            false,
+            None,
         )?;
         drop(store);
         refs::write_branch_tip(&self.layout, &head, &new_mid)?;

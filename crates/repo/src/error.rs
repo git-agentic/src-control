@@ -8,8 +8,12 @@ pub enum Error {
     NotARepo,
     #[error("a repo already exists at {0}")]
     RepoExists(String),
-    #[error("repo is locked by another process (remove {0} if stale)")]
+    #[error("repo is busy (check {0} for a stale writer or retry after inspection)")]
     Locked(String),
+    #[error("repository inspection conflicts with a concurrent operation; retry")]
+    InspectionBusy,
+    #[error("signature migration or pending transcript decisions prevent accurate provenance")]
+    UnsupportedProvenance,
     /// The short index-update lock (`.sc/index.lock`) stayed busy past its wait.
     /// Never remove that file: it is an OS lock on a file that stays in place.
     #[error("the index update lock {0} stayed busy; retry (do not remove the file)")]

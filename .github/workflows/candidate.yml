@@ -1,0 +1,75 @@
+name: stage Linux candidates
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed full main commit SHA (must match dispatch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    env:
+      REVISION: ${{ inputs.revision }}
+    steps:
+      - name: Require an exact main dispatch
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$REVISION" = "$GITHUB_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@2fe4ca74464c5902a4f6e302d0a619b4ea911ccc # 1.96.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install native build and smoke dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth xdotool
+      - name: Build locked release binaries and production assets
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          cargo build --locked --release --bin sc
+          cd apps/desktop
+          npm ci
+          npm run tauri -- build --ci --bundles deb -- --locked
+          python3 ../../release/frontend.py
+          npm sbom --sbom-format cyclonedx --package-lock-only > desktop-frontend.cdx.json
+      - name: Stage exact artifacts and dependency inventories
+        run: |
+          target=x86_64-unknown-linux-gnu
+          cargo install cargo-cyclonedx --locked --version 0.5.9
+          cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target "$target"
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          mkdir candidate
+          cp target/release/sc "candidate/sc-$version-$target"
+          cp target/release/bundle/deb/*.deb "candidate/src-control_${version}_amd64.deb"
+          cp crates/cli/sc_bin.cdx.json candidate/sc.cdx.json
+          # Tauri patches the executable and adds a GStreamer plugin outside Cargo.
+          dpkg-deb -x candidate/*.deb payload
+          python3 release/desktop-sbom.py > candidate/desktop.cdx.json
+          cp apps/desktop/desktop-frontend.cdx.json candidate/frontend.cdx.json
+          python3 release/candidate.py stage candidate "$REVISION"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install and exercise both candidates
+        run: |
+          bash release/smoke-cli.sh candidate/sc-*-x86_64-unknown-linux-gnu "$VERSION"
+          test "$(dpkg-deb -f candidate/*.deb Version)" = "$VERSION"
+          test "$(dpkg-deb -f candidate/*.deb Architecture)" = amd64
+          sudo apt-get install -y ./candidate/*.deb
+          cmp payload/usr/bin/scl-desktop /usr/bin/scl-desktop
+          timeout 60s xvfb-run -a bash release/smoke-desktop.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-linux-amd64-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
