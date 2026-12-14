@@ -998,18 +998,59 @@ fn the_git_memory_limit_stops_a_push_whose_object_needs_more() {
         wait_for("cleanup", || s.app.life.registry.live() == 0);
         (ok, text, tip.starts_with(parent.trim()))
     };
-    let limited = Srv::start_transport(scl_forge::cgi::Cfg {
+    // A failed CGI stream can close before the client sees Git's sideband error.
+    // Capture Trace2 from receive-pack and its children on the server instead.
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let trace = Client::new("memlimit-trace");
+    let wrapper = trace.dir.join("wrapper");
+    symlink(
+        scl_forge::gitproc::find_git().unwrap(),
+        trace.dir.join("git"),
+    )
+    .unwrap();
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$CONTENT_TYPE" = application/x-git-receive-pack-request ]; then
+    export GIT_TRACE2_EVENT="$0.trace"
+    : > "$GIT_TRACE2_EVENT"
+fi
+exec "${0%/*}/git" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = |cfg| {
+        Srv::start_full(
+            Default::default(),
+            None,
+            None,
+            Some(cfg),
+            Extra {
+                git_bin: Some(wrapper.clone()),
+                ..Default::default()
+            },
+        )
+    };
+    let limited = start(scl_forge::cgi::Cfg {
         git_memory: 64 << 20,
         ..Default::default()
     });
     let (ok, text, unchanged) = push_big(&limited, "memlimit");
     assert!(!ok && unchanged, "the limit must stop the push: {text}");
+    let events = std::fs::read_to_string(trace.dir.join("wrapper.trace")).unwrap();
     assert!(
-        text.contains("Out of memory"),
-        "stopped by the limit: {text}"
+        events.lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["event"] == "error"
+                && event["msg"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("Out of memory"))
+        }),
+        "no server-side allocation failure: {text}"
     );
     // Control: the same push under the default limit lands.
-    let (ok, text, unchanged) = push_big(&Srv::start(), "memlimit-control");
+    let (ok, text, unchanged) = push_big(&start(Default::default()), "memlimit-control");
     assert!(ok && !unchanged, "{text}");
 }
 

@@ -9,6 +9,15 @@ mod spki;
 mod stream;
 mod trust;
 
+fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "ADR-0042 selects ring despite its lack of post-quantum support"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    std::sync::Arc::new(provider)
+}
+
 pub use identity::{load_or_mint, load_pem, ServerIdentity};
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub use spki::{fingerprint_hex, spki_der, spki_sha256};

@@ -99,7 +99,7 @@ impl std::fmt::Debug for TlsServerConfig {
 
 /// Build a reusable server TLS config from a minted/loaded identity.
 pub fn server_config(id: ServerIdentity) -> Result<TlsServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::ring_provider();
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Handshake(e.to_string()))?
@@ -236,7 +236,7 @@ pub fn client_connect(
     expected_pin: Option<[u8; 32]>,
     strict: bool,
 ) -> Result<(TlsClientStream, [u8; 32])> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::ring_provider();
     let algs = provider.signature_verification_algorithms;
     let verifier = Arc::new(PinVerifier {
         expected: expected_pin,
