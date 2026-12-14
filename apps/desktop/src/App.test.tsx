@@ -186,10 +186,13 @@ describe("desktop repository flow", () => {
     const parent = { ...snapshot, id: "b".repeat(64), message: "First parent", parents: [] };
     const mergeParent = { ...snapshot, id: "c".repeat(64), message: "Merge parent", parents: [parent.id, "missing"] };
     const merge = { ...snapshot, parents: [parent.id, mergeParent.id], isMerge: true };
+    const unrelated = Array.from({ length: 199 }, (_, i) => ({
+      ...parent, id: String(i).padStart(64, "0"), message: "Unrelated",
+    }));
     const desktop = api({
       selectReference: vi.fn().mockResolvedValue({
         reference: overview.references[0],
-        snapshots: [merge, parent, { ...parent, id: "d".repeat(64), message: "Unrelated" }, mergeParent],
+        snapshots: [merge, parent, ...unrelated, mergeParent],
       }),
     });
     const user = userEvent.setup();
@@ -201,11 +204,11 @@ describe("desktop repository flow", () => {
     const edges = Array.from(document.querySelectorAll<SVGPathElement>("path[data-parent]"));
     expect(edges.map((edge) => [edge.dataset.child, edge.dataset.parent, edge.ownerSVGElement?.style.gridRow])).toEqual([
       [merge.id, parent.id, "1 / 2"],
-      [merge.id, mergeParent.id, "1 / 4"],
-      [mergeParent.id, parent.id, "2 / 4"],
+      [merge.id, mergeParent.id, "1 / 202"],
+      [mergeParent.id, parent.id, "2 / 202"],
     ]);
     expect(edges[0]).toHaveAttribute("d", "M16 0 V100");
-    expect(edges[2].getAttribute("d")).toContain("Q29");
+    expect(edges[2]).toHaveAttribute("d", "M16 0 H29 V100 H16");
   });
 
   it("shows an explicit empty history instead of a permanent loading skeleton", async () => {

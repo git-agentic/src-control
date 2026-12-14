@@ -345,7 +345,7 @@ function DagEdges({ snapshots }: { snapshots: SnapshotNode[] }) {
       const lane = Math.min(42, 29 + index * 7);
       const path = index === 0 && end - start === 1
         ? "M16 0 V100"
-        : `M16 0 Q${lane} 0 ${lane} 10 V90 Q${lane} 100 16 100`;
+        : `M16 0 H${lane} V100 H16`;
       return (
         <svg key={`${snapshot.id}:${parent}`} className="dag-edges" aria-hidden="true"
           style={{ gridRow: `${start} / ${end}` }} viewBox="0 0 48 100" preserveAspectRatio="none">
