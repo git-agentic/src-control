@@ -143,12 +143,13 @@ describe("desktop repository flow", () => {
 
   it("keeps one history tab stop and moves focus with selection", async () => {
     const second = { ...snapshot, id: "c".repeat(64), message: "Earlier snapshot" };
+    const pending = deferred<SnapshotDetails>();
     const desktop = api({
       selectReference: vi.fn().mockResolvedValue({
         reference: overview.references[0],
         snapshots: [snapshot, second],
       }),
-      snapshotDetails: async (id) => ({ ...details, snapshot: id === second.id ? second : snapshot }),
+      snapshotDetails: async (id) => id === second.id ? pending.promise : details,
     });
     const user = userEvent.setup();
     render(<App api={desktop} />);
@@ -163,6 +164,12 @@ describe("desktop repository flow", () => {
     const earlier = screen.getByRole("option", { name: /earlier snapshot/i });
     expect(earlier).toHaveFocus();
     expect(earlier).toHaveAttribute("aria-selected", "true");
+    expect(earlier.tabIndex).toBe(0);
+    expect(current.tabIndex).toBe(-1);
+    await act(async () => pending.reject(new Error("details unavailable")));
+    expect(earlier).toHaveFocus();
+    expect(earlier).toHaveAttribute("aria-selected", "true");
+    expect(earlier.tabIndex).toBe(0);
     await user.keyboard("{ArrowUp}");
     expect(current).toHaveFocus();
     await user.keyboard("{End}");
@@ -182,7 +189,7 @@ describe("desktop repository flow", () => {
     const desktop = api({
       selectReference: vi.fn().mockResolvedValue({
         reference: overview.references[0],
-        snapshots: [merge, parent, mergeParent],
+        snapshots: [merge, parent, { ...parent, id: "d".repeat(64), message: "Unrelated" }, mergeParent],
       }),
     });
     const user = userEvent.setup();
@@ -194,9 +201,11 @@ describe("desktop repository flow", () => {
     const edges = Array.from(document.querySelectorAll<SVGPathElement>("path[data-parent]"));
     expect(edges.map((edge) => [edge.dataset.child, edge.dataset.parent, edge.ownerSVGElement?.style.gridRow])).toEqual([
       [merge.id, parent.id, "1 / 2"],
-      [merge.id, mergeParent.id, "1 / 3"],
-      [mergeParent.id, parent.id, "2 / 3"],
+      [merge.id, mergeParent.id, "1 / 4"],
+      [mergeParent.id, parent.id, "2 / 4"],
     ]);
+    expect(edges[0]).toHaveAttribute("d", "M16 0 V100");
+    expect(edges[2].getAttribute("d")).toContain("Q29");
   });
 
   it("shows an explicit empty history instead of a permanent loading skeleton", async () => {

@@ -38,6 +38,7 @@ function asError(error: unknown): ReadModelError {
 export function App({ api = desktopApi }: AppProps) {
   const [repository, setRepository] = useState<RepositoryOverview | null>(null);
   const [history, setHistory] = useState<HistoryView | null>(null);
+  const [selectedId, setSelectedId] = useState<string>();
   const [details, setDetails] = useState<SnapshotDetails | null>(null);
   const [tab, setTab] = useState<InspectorTab>("details");
   const [reading, setReading] = useState(false);
@@ -51,6 +52,7 @@ export function App({ api = desktopApi }: AppProps) {
   const selectSnapshot = useCallback(
     async (snapshot: SnapshotNode) => {
       const request = ++requestSequence.current;
+      setSelectedId(snapshot.id);
       setReading(true);
       setError(null);
       setDetails(null);
@@ -68,6 +70,7 @@ export function App({ api = desktopApi }: AppProps) {
 
   async function selectReference(reference: ReferenceView) {
     const request = ++requestSequence.current;
+    setSelectedId(undefined);
     setReading(true);
     setError(null);
     setDetails(null);
@@ -110,6 +113,7 @@ export function App({ api = desktopApi }: AppProps) {
     setReading(false);
     setError(null);
     setRepository(selected);
+    setSelectedId(undefined);
     setHistory(null);
     setDetails(null);
     setTab("details");
@@ -177,7 +181,7 @@ export function App({ api = desktopApi }: AppProps) {
               )}
             </div>
           ) : history?.snapshots.length ? (
-            <SnapshotGraph snapshots={history.snapshots} selectedId={details?.snapshot.id} onSelect={selectSnapshot} />
+            <SnapshotGraph snapshots={history.snapshots} selectedId={selectedId} onSelect={selectSnapshot} />
           ) : history ? (
             <div className="empty-panel">No snapshots on this branch yet.</div>
           ) : busy ? (
@@ -339,7 +343,7 @@ function DagEdges({ snapshots }: { snapshots: SnapshotNode[] }) {
       const start = Math.min(child, target) + 1;
       const end = Math.max(child, target) + 1;
       const lane = Math.min(42, 29 + index * 7);
-      const path = index === 0
+      const path = index === 0 && end - start === 1
         ? "M16 0 V100"
         : `M16 0 Q${lane} 0 ${lane} 10 V90 Q${lane} 100 16 100`;
       return (
