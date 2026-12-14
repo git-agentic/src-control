@@ -342,37 +342,15 @@ pub(crate) fn append_index(
     })
 }
 
-/// `[signing]` keys listed under `[signers] trusted` in `.sc/recipients.toml`:
-/// the same trust set `sc verify` uses. Unreadable or malformed config yields
-/// an empty set, so remote tombstones are ignored (fail-closed).
-fn trusted_signers(layout: &Layout) -> std::collections::HashMap<[u8; 32], String> {
-    #[derive(serde::Deserialize, Default)]
-    struct Signers {
-        #[serde(default)]
-        trusted: Vec<String>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct TrustFile {
-        #[serde(default)]
-        signing: std::collections::BTreeMap<String, String>,
-        #[serde(default)]
-        signers: Option<Signers>,
-    }
-    let parsed: TrustFile = std::fs::read_to_string(layout.dot_sc.join("recipients.toml"))
-        .ok()
-        .and_then(|t| toml::from_str(&t).ok())
-        .unwrap_or_default();
-    let mut out = std::collections::HashMap::new();
-    for name in parsed.signers.unwrap_or_default().trusted {
-        if let Some(pk) = parsed
-            .signing
-            .get(&name)
-            .and_then(|k| scl_crypto::SigPublicKey::from_key_string(k).ok())
-        {
-            out.insert(pk.to_bytes(), name);
-        }
-    }
-    out
+/// Unreadable or malformed files trust nobody. Within a well-formed file,
+/// an unknown name or invalid key does not discard other trusted signers.
+fn trusted_signers(layout: &Layout) -> Trusted {
+    let parsed: crate::signatures::PublicTrustConfig =
+        std::fs::read_to_string(layout.dot_sc.join("recipients.toml"))
+            .ok()
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default();
+    parsed.trusted_keys().flatten().collect()
 }
 
 /// The message a drop signature covers: a domain-separated digest of the
@@ -1138,6 +1116,12 @@ pub(crate) mod tests {
             repo.transcript_sig_status(&tid, &trusted).unwrap(),
             crate::signatures::SigStatus::Trusted("me".into())
         );
+        let mut query = repo.signature_query();
+        assert_eq!(query.snapshot(&tid, &trusted).unwrap(), SigStatus::Invalid);
+        assert_eq!(
+            query.transcript(&tid, &trusted).unwrap(),
+            SigStatus::Trusted("me".into())
+        );
 
         drop(repo);
         std::fs::remove_dir_all(&root).unwrap();
@@ -1543,7 +1527,31 @@ pub(crate) mod tests {
         gc_prune(repo.layout(), &mut reachable).unwrap();
         assert!(reachable.contains(&signed));
 
-        trust_signer(&repo, &owner);
+        let path = repo.layout().dot_sc.join("recipients.toml");
+        let key = owner.signing.as_ref().unwrap().public();
+        let public = key.to_key_string();
+        let config = format!(
+            "escrow = 1\n[signing]\nowner = '{public}'\nalias = '{public}'\nbad = 'oops'\n[signers]\n"
+        );
+        // A malformed document trusts nobody, even with a valid owner entry.
+        for trusted in ["[", "['owner', 1]", "['missing', 'bad']"] {
+            std::fs::write(&path, format!("{config}trusted = {trusted}")).unwrap();
+            assert!(trusted_signers(repo.layout()).is_empty());
+            assert_eq!(
+                reevaluate_pending(repo.layout(), &mut arc.lock().unwrap()).unwrap(),
+                0
+            );
+            assert_eq!(read_pending(repo.layout()).unwrap(), vec![signed]);
+        }
+        // Individual bad entries are skipped without losing valid ones.
+        std::fs::write(
+            &path,
+            format!("{config}trusted = ['missing', 'owner', 'bad', 'owner', 'alias']"),
+        )
+        .unwrap();
+        let trusted = trusted_signers(repo.layout());
+        assert_eq!(trusted.len(), 1);
+        assert_eq!(trusted[&key.to_bytes()], "alias");
         let mut store = arc.lock().unwrap();
         assert_eq!(reevaluate_pending(repo.layout(), &mut store).unwrap(), 1);
         assert_eq!(

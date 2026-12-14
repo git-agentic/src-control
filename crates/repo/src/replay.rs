@@ -4041,6 +4041,65 @@ mod tests {
         (root, repo)
     }
 
+    #[test]
+    fn interrupted_sidecar_cleanup_preserves_replacements_and_excludes_scratch() {
+        for op in ["merge", "pick", "rebase"] {
+            for after_unlink in [false, true] {
+                let (root, repo) = binary_conflict(&format!("interrupt-{op}-{after_unlink}"));
+                match op {
+                    "merge" => assert!(matches!(
+                        repo.merge("work", "me"),
+                        Err(Error::MergeConflicts(_))
+                    )),
+                    "pick" => assert!(matches!(
+                        repo.cherry_pick("work", "me", None, None),
+                        Err(Error::PickConflicts(_))
+                    )),
+                    _ => {
+                        repo.switch("work").unwrap();
+                        assert!(matches!(
+                            repo.rebase("main", "me", None).unwrap(),
+                            RebaseResult::Stopped { .. }
+                        ));
+                    }
+                }
+                let complete = |repo: &Repo| {
+                    if op == "rebase" {
+                        repo.rebase_continue("me", None).map(|_| ())
+                    } else {
+                        repo.commit("me", op).map(|_| ())
+                    }
+                };
+                let tip = repo.head_tip().unwrap();
+                let file = root.join("bin.dat.theirs");
+                std::fs::write(root.join("bin.dat"), b"resolved\n").unwrap();
+                crate::conflict_plaintext::INTERRUPT_AFTER_UNLINK.set(Some(after_unlink));
+                assert!(complete(&repo)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("interrupted sidecar cleanup"));
+                drop(repo);
+                assert_eq!(file.exists(), !after_unlink);
+                if after_unlink {
+                    std::fs::write(&file, b"mine").unwrap();
+                }
+                let bytes = std::fs::read(&file).unwrap();
+                let repo = Repo::open(&root).unwrap();
+                assert!(complete(&repo)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("bin.dat.theirs"));
+                assert_eq!(repo.head_tip().unwrap(), tip);
+                assert_eq!(std::fs::read(&file).unwrap(), bytes);
+                std::fs::remove_file(file).unwrap();
+                complete(&repo).unwrap();
+                assert!(!repo.tracked_paths().unwrap().contains("bin.dat.theirs"));
+                drop(repo);
+                remove_root(&root);
+            }
+        }
+    }
+
     /// Resolving by editing the file and leaving the sidecar on disk must not
     /// commit the sidecar, and the next commit must not take it either.
     #[test]
