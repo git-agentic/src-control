@@ -1,7 +1,7 @@
 //! Query-scoped access to an existing repository, without a writable store.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -14,6 +14,7 @@ use crate::{layout::Layout, lock::AdvisoryLock, signatures, Error, Result, SigSt
 pub struct Inspection {
     layout: Layout,
     store: RefCell<Store>,
+    missing: RefCell<HashSet<ObjectId>>,
 }
 
 impl Inspection {
@@ -34,12 +35,28 @@ impl Inspection {
         if layout.lock_path().try_exists().map_err(Error::from)? {
             return Err(Error::InspectionBusy.into());
         }
-        let store = Store::open_existing(layout.objects_dir(), crate::repo::default_budget())
-            .map_err(Error::from)?;
-        let result = read(&Self {
-            layout,
-            store: RefCell::new(store),
-        });
+        let result = (|| {
+            let store = Store::open_existing(layout.objects_dir(), crate::repo::default_budget())
+                .map_err(Error::from)?;
+            let inspection = Self {
+                layout,
+                store: RefCell::new(store),
+                missing: RefCell::default(),
+            };
+            let value = read(&inspection)?;
+            // Serve can add loose blobs before it locks the indexes. Reject
+            // a mixed result without holding up ingestion for the whole pack.
+            let store = inspection.store.into_inner();
+            if inspection
+                .missing
+                .into_inner()
+                .iter()
+                .any(|id| store.contains(id))
+            {
+                return Err(Error::InspectionBusy.into());
+            }
+            Ok(value)
+        })();
         // Neither lock file is ever removed. On older or unsigned repos
         // either can be absent. Its first creation proves a possible race,
         // even if the entire write finished during the callback.
@@ -68,12 +85,20 @@ impl Inspection {
 
     /// Check local availability without reading blob bytes.
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.store.borrow().contains(id)
+        let present = self.store.borrow().contains(id);
+        if !present {
+            self.missing.borrow_mut().insert(*id);
+        }
+        present
     }
 
     /// Size a blob before loading it for display.
     pub fn blob_size(&self, id: &ObjectId) -> scl_core::Result<usize> {
-        self.store.borrow().blob_size(id)
+        let size = self.store.borrow().blob_size(id);
+        if matches!(size, Err(scl_core::Error::NotFound(_))) {
+            self.missing.borrow_mut().insert(*id);
+        }
+        size
     }
 
     /// List file metadata without opening protected content.
@@ -128,6 +153,30 @@ mod tests {
     use super::*;
     use crate::{lock::with_index_lock, Repo};
     use std::fs;
+
+    #[test]
+    fn a_blob_published_during_a_partial_read_invalidates_the_result() -> Result<()> {
+        use crate::transport::{LocalTransport, Transport};
+        let root = std::env::temp_dir().join(format!("scl-inspect-fill-{}", std::process::id()));
+        let layout = Repo::init(&root)?.layout().clone();
+        with_index_lock(&layout, || Ok(()))?;
+        let remote = LocalTransport::open(&root)?;
+        let blob = Object::blob(b"arrived".to_vec());
+        let id = blob.id();
+        let result = Inspection::query(&root, |reader| -> Result<_> {
+            let first = reader.contains(&id);
+            // Ingest publishes loose objects before taking the index lock.
+            remote.put_object(&id, &blob.encode())?;
+            Ok((first, reader.contains(&id)))
+        });
+        assert!(matches!(result, Err(Error::InspectionBusy)), "{result:?}");
+        assert!(Inspection::query(&root, |reader| -> Result<_> {
+            Ok(reader.contains(&id))
+        })?);
+        fs::remove_dir_all(&root)?;
+        assert!(!root.exists());
+        Ok(())
+    }
 
     #[test]
     fn readers_overlap_and_exclude_writers_and_index_updates() -> Result<()> {
