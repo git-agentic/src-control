@@ -116,7 +116,7 @@ pub fn client_connect_ca(
     host: &str,
     trust: &CaTrust,
 ) -> Result<TlsClientStream> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::ring_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Handshake(e.to_string()))?
