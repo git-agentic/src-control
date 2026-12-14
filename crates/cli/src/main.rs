@@ -2695,6 +2695,7 @@ struct TranscriptMarker {
 }
 
 fn transcript_markers(
+    signatures: &mut scl_repo::signatures::SignatureQuery<'_>,
     repo: &scl_repo::Repo,
     trust: &std::collections::HashMap<[u8; 32], String>,
 ) -> Result<std::collections::BTreeMap<scl_core::ObjectId, TranscriptMarker>> {
@@ -2709,7 +2710,7 @@ fn transcript_markers(
         let mut signed = !tids.is_empty();
         for tid in &tids {
             if matches!(
-                repo.transcript_sig_status(tid, trust)?,
+                signatures.transcript(tid, trust)?,
                 scl_repo::SigStatus::Unsigned
             ) {
                 signed = false;
@@ -2749,20 +2750,15 @@ fn run_log(json: bool, identity: Option<PathBuf>) -> Result<()> {
         repo.log()?
     };
     let trust = load_trust_map(&repo.layout().dot_sc.join("recipients.toml"))?;
-    // Pre-compute every commit's signature status up front, before any
-    // printing starts. `sig_status` does disk I/O against the signature
-    // index; interleaving it between per-commit `println!`s widens the
-    // window in which a downstream reader (e.g. `sc log | grep -q x` under
-    // `set -o pipefail`) can close its end of the pipe mid-loop. Batching the
-    // I/O here doesn't fully close that window (see `print_line` below for
-    // the general fix), but it does remove the regression's specific cause.
+    // Finish all fallible reads before printing, in history order.
+    let mut signatures = repo.signature_query();
     let statuses: Vec<_> = entries
         .iter()
-        .map(|(id, _)| repo.sig_status(id, &trust))
+        .map(|(id, _)| signatures.snapshot(id, &trust))
         .collect::<std::result::Result<_, _>>()?;
     // Same precompute discipline for transcript presence (P30) — one index
     // read for the whole history before any printing starts.
-    let markers = transcript_markers(&repo, &trust)?;
+    let markers = transcript_markers(&mut signatures, &repo, &trust)?;
     if json {
         let mut arr = Vec::with_capacity(entries.len());
         for ((id, snap), status) in entries.iter().zip(&statuses) {
@@ -3134,8 +3130,9 @@ fn run_verify(refname: Option<String>, require: bool) -> Result<()> {
     let history = history_all_parents(&repo, tip)?;
 
     let (mut trusted, mut untrusted, mut invalid, mut unsigned) = (0u32, 0u32, 0u32, 0u32);
+    let mut signatures = repo.signature_query();
     for id in &history {
-        let status = repo.sig_status(id, &trust)?;
+        let status = signatures.snapshot(id, &trust)?;
         let label = match &status {
             scl_repo::SigStatus::Trusted(name) => {
                 trusted += 1;
@@ -3259,9 +3256,10 @@ fn run_transcript(op: TranscriptOp) -> Result<()> {
                 }
             };
             let mut rows = Vec::new();
+            let mut signatures = repo.signature_query();
             for snap in &snapshots {
                 for (tid, t) in repo.transcripts_for(snap)? {
-                    let status = repo.transcript_sig_status(&tid, &trust)?;
+                    let status = signatures.transcript(&tid, &trust)?;
                     rows.push((*snap, tid, t.agent, status));
                 }
             }
