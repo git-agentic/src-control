@@ -639,24 +639,11 @@ impl Repo {
 
     /// All indexed signatures for `snapshot`, loaded from the CAS.
     pub fn signatures_for(&self, snapshot: &ObjectId) -> Result<Vec<SignatureObj>> {
-        let entries = read_index(self.layout())?;
-        let arc = self.store_arc();
-        let mut store = arc.lock().unwrap();
-        let mut out = Vec::new();
-        for (snap, sig_id, _) in entries {
-            if snap != *snapshot {
-                continue;
-            }
-            match store.get(&sig_id)? {
-                Object::Signature(s) => out.push(s),
-                _ => {
-                    return Err(Error::InvalidArgument(format!(
-                        "signature index entry {sig_id} does not resolve to a signature object"
-                    )))
-                }
-            }
-        }
-        Ok(out)
+        signatures_for(
+            self.layout(),
+            &mut self.store_arc().lock().unwrap(),
+            snapshot,
+        )
     }
 
     /// Verification status of `snapshot` against `trusted` (signer pubkey
@@ -674,6 +661,29 @@ impl Repo {
             scl_crypto::verify_snapshot_sig,
         ))
     }
+}
+
+pub(crate) fn signatures_for(
+    layout: &Layout,
+    store: &mut scl_core::Store,
+    snapshot: &ObjectId,
+) -> Result<Vec<SignatureObj>> {
+    let entries = read_index(layout)?;
+    let mut out = Vec::new();
+    for (snap, sig_id, _) in entries {
+        if snap != *snapshot {
+            continue;
+        }
+        match store.get(&sig_id)? {
+            Object::Signature(s) => out.push(s),
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "signature index entry {sig_id} does not resolve to a signature object"
+                )))
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
