@@ -1063,7 +1063,8 @@ exchanges of Q.
 
 ### Post-F5 conformance follow-ups (#297)
 
-All 24 recorded scenarios are in the gate and `slice-pending.json` is empty. K#55-56 now compare
+At the end of F5 the gate covered all 24 scenarios A–X and `slice-pending.json` was empty.
+Scenario Y joined the gate under #316. K#55-56 now compare
 the complete org repository lists; only `X-Total-Count` differs deliberately: Gitea counts invisible
 repositories, while sc-forge counts only visible ones (the API's access-filtered-count test pins this).
 F's clean PR lifecycle pins `mergeable: true` on create, lists, head changes, close/reopen and edit;

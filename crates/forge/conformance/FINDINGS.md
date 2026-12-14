@@ -1,12 +1,15 @@
 # Findings from the Gitea recordings
 
-Recorded 2026-10-22 against `gitea/gitea:1.22.6-rootless` and `1.26.2-rootless` with
+Scenarios A–X were recorded 2026-10-22 against `gitea/gitea:1.22.6-rootless` and `1.26.2-rootless` with
 `REQUIRE_SIGNIN_VIEW=true`, `FORCE_PRIVATE=true`, Actions, SSH and registration off. Scenario
 letters match `fixtures/<version>/<letter>-*.json`. Every statement below was observed, not read
 from source. "Both" means both versions answered the same.
 
-Each version passes its own fixtures (24/24). Checking the 1.22.6 fixtures against 1.26.2 passes only 2/24;
+For A–X, each version passes its own fixtures (24/24). Checking the 1.22.6 fixtures against 1.26.2 passes only 2/24;
 every failure is a difference listed in the last table.
+
+Scenario Y was recorded separately on 2026-12-14. Each version passed a fresh replay
+of its own eight exchanges. The focused sc-forge replay passed with the two recorded departures.
 
 ## Headline answers
 
