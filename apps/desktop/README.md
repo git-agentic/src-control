@@ -30,9 +30,16 @@ sample repository with one snapshot. Save the printed path for the picker.
   "$sc" init
   echo "Hello from src-control" > README.md
   "$sc" commit -m "First snapshot"
-  pwd -P
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -aw .
+  else
+    pwd -P
+  fi
 )
 ```
+
+In Git Bash on Windows, the final command uses `cygpath` to print the native
+Windows path for the picker.
 
 Launch the native app from the source root. Opening a repository requires
 the native directory picker, which is unavailable in a standalone browser.
@@ -45,8 +52,8 @@ npm run tauri dev
 
 In the directory picker, choose the repository root (the printed path for
 the sample). Leave `.sc` inside that folder. For the sample, select `main`
-and open `README.md` in “First snapshot” to see the greeting. The app opens
-repositories through `scl_repo::Repo::open` without invoking `sc`.
+then “First snapshot” → “Files” → `README.md` to see the greeting. The app
+reads the repository through the Rust library without invoking `sc`.
 
 ## Checks and production build
 
