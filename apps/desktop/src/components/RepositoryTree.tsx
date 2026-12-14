@@ -4,12 +4,11 @@ import type { TreeFileView } from "../model";
 
 interface RepositoryTreeProps {
   files: TreeFileView[];
-  onSelect(path: string): void;
+  onSelect(path: string | null): void;
 }
 
 export function RepositoryTree({ files, onSelect }: RepositoryTreeProps) {
   const paths = useMemo(() => files.map((file) => file.path), [files]);
-  const filePaths = useMemo(() => new Set(paths), [paths]);
   const filesByPath = useMemo(
     () => new Map(files.map((file) => [file.path, file])),
     [files],
@@ -22,7 +21,7 @@ export function RepositoryTree({ files, onSelect }: RepositoryTreeProps) {
     density: "compact",
     onSelectionChange(selected) {
       const path = selected.at(-1);
-      if (path && filePaths.has(path)) onSelect(path);
+      onSelect(path && filesByPath.has(path) ? path : null);
     },
     renderRowDecoration({ item }) {
       const file = filesByPath.get(item.path);
