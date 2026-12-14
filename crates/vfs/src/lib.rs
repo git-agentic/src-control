@@ -361,6 +361,12 @@ enum Overlay {
     Removed,
 }
 
+// Keep base blobs lazy and dirty bytes in the overlay until commit.
+enum EffectiveFile<'a> {
+    Base(ObjectId, FileMode),
+    Written(&'a Arc<[u8]>, FileMode),
+}
+
 /// A mutable in-RAM view over an immutable base snapshot.
 pub struct Worktree {
     store: Arc<Mutex<Store>>,
@@ -395,9 +401,13 @@ impl Worktree {
         let id = self
             .resolve_base(&path)?
             .ok_or_else(|| Error::NotFound(path.clone()))?;
+        self.read_blob(id, &path)
+    }
+
+    fn read_blob(&self, id: ObjectId, path: &str) -> Result<Arc<[u8]>> {
         match self.store.lock().unwrap().get(&id)? {
             Object::Blob(b) => Ok(b),
-            _ => Err(Error::NotFound(path)),
+            _ => Err(Error::NotFound(path.to_owned())),
         }
     }
 
@@ -449,21 +459,25 @@ impl Worktree {
 
     /// The effective file set: base ∪ overlay-writes − overlay-removals.
     pub fn list(&self) -> Result<Vec<String>> {
-        let mut set: BTreeMap<String, ()> = BTreeMap::new();
-        for (p, _, _) in self.walk_base()? {
-            set.insert(p, ());
+        Ok(self.effective_files()?.into_keys().collect())
+    }
+
+    fn effective_files(&self) -> Result<BTreeMap<String, EffectiveFile<'_>>> {
+        let mut files = BTreeMap::new();
+        for (p, id, mode) in self.walk_base()? {
+            files.insert(p, EffectiveFile::Base(id, mode));
         }
         for (p, ov) in &self.overlay {
             match ov {
-                Overlay::Written(..) => {
-                    set.insert(p.clone(), ());
+                Overlay::Written(bytes, mode) => {
+                    files.insert(p.clone(), EffectiveFile::Written(bytes, *mode));
                 }
                 Overlay::Removed => {
-                    set.remove(p);
+                    files.remove(p);
                 }
             }
         }
-        Ok(set.into_keys().collect())
+        Ok(files)
     }
 
     /// Bytes of dirty overlay content held in this worktree (not counted against
@@ -521,31 +535,23 @@ impl Worktree {
     /// destination and is responsible for removing it.
     pub fn checkout(&self, dest: &Path) -> Result<usize> {
         // Refuse before the first write: a base tree may come from a peer.
-        let paths = self.list()?;
-        check_paths(paths.iter().map(String::as_str), cfg!(windows))?;
+        let files = self.effective_files()?;
+        check_paths(files.keys().map(String::as_str), cfg!(windows))?;
         std::fs::create_dir_all(dest)?;
-        let mut count = 0;
-        for path in paths {
-            let bytes = self.read(&path)?;
+        let count = files.len();
+        for (path, file) in files {
+            let (bytes, mode) = match file {
+                EffectiveFile::Base(id, mode) => (self.read_blob(id, &path)?, mode),
+                EffectiveFile::Written(bytes, mode) => (bytes.clone(), mode),
+            };
             let full = dest.join(&path);
             if let Some(parent) = full.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&full, &bytes[..])?;
-            apply_file_mode(&full, self.mode_of(&path))?;
-            count += 1;
+            apply_file_mode(&full, mode)?;
         }
         Ok(count)
-    }
-
-    fn mode_of(&self, path: &str) -> FileMode {
-        if let Some(Overlay::Written(_, m)) = self.overlay.get(path) {
-            return *m;
-        }
-        self.walk_base()
-            .ok()
-            .and_then(|v| v.into_iter().find(|(p, _, _)| p == path).map(|(_, _, m)| m))
-            .unwrap_or(FileMode::FILE)
     }
 
     // ---- base snapshot traversal -------------------------------------------
@@ -587,6 +593,14 @@ fn walk(
 ) -> Result<()> {
     let tree = store.get_tree(&tree_id)?;
     for e in tree.entries {
+        // Flattening must not turn a single malformed name into a valid path.
+        if e.name.contains('/') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "tree entry name contains a slash",
+            )
+            .into());
+        }
         let path = if prefix.is_empty() {
             e.name.clone()
         } else {
@@ -760,11 +774,25 @@ mod tests {
         let r = repo();
         let snap = seed(&r);
         let mut wt = r.fork(snap, "a").unwrap();
-        wt.write("new.txt", b"fresh".to_vec(), FileMode::FILE);
+        wt.write("src/new.txt", b"fresh", FileMode::FILE);
+        wt.write("README.md", b"edited", FileMode::FILE);
+        wt.remove("src/lib.rs");
+        let before = r.stats();
         let dest = std::env::temp_dir().join(format!("scl-co-{}", std::process::id()));
         let n = wt.checkout(&dest).unwrap();
-        assert_eq!(n, 4);
-        assert_eq!(std::fs::read(dest.join("new.txt")).unwrap(), b"fresh");
+        assert_eq!(n, 3);
+        assert_eq!(
+            wt.list().unwrap(),
+            ["README.md", "src/main.rs", "src/new.txt"]
+        );
+        assert_eq!(
+            std::fs::read(dest.join("src/main.rs")).unwrap(),
+            b"fn main() {}"
+        );
+        assert_eq!(std::fs::read(dest.join("src/new.txt")).unwrap(), b"fresh");
+        assert_eq!(std::fs::read(dest.join("README.md")).unwrap(), b"edited");
+        assert!(!dest.join("src/lib.rs").exists());
+        assert_eq!(r.stats(), before, "dirty files must stay out of the store");
         std::fs::remove_dir_all(&dest).unwrap();
         assert!(!dest.exists());
     }
@@ -784,7 +812,9 @@ mod tests {
                 "m",
             )
             .unwrap();
-        let wt = r.fork(snap, "a").unwrap();
+        let mut wt = r.fork(snap, "a").unwrap();
+        wt.write("plain.txt", b"now executable", FileMode::EXEC);
+        wt.write("sub/plain", b"plain", FileMode::FILE);
         let dest = std::env::temp_dir().join(format!("scl-co-exec-{}", std::process::id()));
         wt.checkout(&dest).unwrap();
         let mode = |p: &str| {
@@ -794,7 +824,8 @@ mod tests {
                 .mode()
         };
         assert_ne!(mode("run.sh") & 0o111, 0);
-        assert_eq!(mode("plain.txt") & 0o111, 0);
+        assert_ne!(mode("plain.txt") & 0o111, 0);
+        assert_eq!(mode("sub/plain") & 0o111, 0);
         std::fs::remove_dir_all(&dest).unwrap();
         assert!(!dest.exists());
     }
@@ -892,7 +923,18 @@ mod tests {
     }
 
     #[test]
-    fn checkout_of_a_planted_control_path_refuses_before_writing() {
+    fn checkout_rejects_malformed_entries_before_writing() {
+        assert!(matches!(
+            checkout_error(".sc"),
+            Error::Core(scl_core::Error::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            checkout_error("one/two"),
+            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    fn checkout_error(directory: &str) -> Error {
         let r = repo();
         let store = r.store();
         let snap = {
@@ -914,7 +956,7 @@ mod tests {
                 .unwrap();
             let root = s
                 .put(Object::Tree(Tree::new(vec![
-                    entry(".sc", EntryKind::Tree, sub),
+                    entry(directory, EntryKind::Tree, sub),
                     entry("a.txt", EntryKind::Blob, blob),
                 ])))
                 .unwrap();
@@ -929,14 +971,13 @@ mod tests {
             }))
             .unwrap()
         };
-        let wt = r.fork(snap, "evil").unwrap();
+        let mut wt = r.fork(snap, "evil").unwrap();
+        // Sort a valid file before the planted path to catch per-file validation.
+        wt.write("!first", b"safe", FileMode::FILE);
         let dest = std::env::temp_dir().join(format!("scl-planted-co-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
         let err = wt.checkout(&dest).unwrap_err();
-        assert!(
-            matches!(&err, Error::Core(scl_core::Error::UnsafePath { .. })),
-            "{err:?}"
-        );
         assert!(!dest.exists(), "nothing is written, not even the directory");
+        err
     }
 }

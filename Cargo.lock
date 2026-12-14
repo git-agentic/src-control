@@ -5370,7 +5370,6 @@ dependencies = [
  "scl-crypto",
  "scl-repo",
  "serde",
- "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

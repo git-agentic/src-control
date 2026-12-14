@@ -2489,6 +2489,20 @@ def sc_auth_forms(c):
     c.call("GET", "/users/alice/tokens", as_="alice-ro-as-password", volatile=["id", "name", "scopes"])
 
 
+@scenario("Y", "user-repos-scopes", base=False)
+def sc_user_repos_scopes(c):
+    # Keep the list identical on both servers until the final POST.
+    c.mk_user("scopeowner")
+    c.mk_token("scopeowner", "create", ["write:user", "write:repository"], "repo-creator", rec=True)
+    c.mk_token("scopeowner", "list", ["read:user", "read:repository"], "repo-lister", rec=True)
+    c.mk_token("scopeowner", "writer", ["write:user"], "user-writer", rec=True)
+    c.mk_token("scopeowner", "reader", ["read:user"], "user-reader", rec=True)
+    c.call("POST", "/user/repos", {"name": "owned", "private": True}, as_="repo-creator", expect=201)
+    c.call("GET", "/user/repos", as_="repo-lister", expect=200)
+    c.call("GET", "/user/repos", as_="user-reader")
+    c.call("POST", "/user/repos", {"name": "another", "private": True}, as_="user-writer")
+
+
 # @@SCENARIOS@@
 
 if __name__ == "__main__":
