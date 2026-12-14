@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { screen } from "@testing-library/react";
+import type { Root } from "react-dom/client";
 import type { DesktopApi } from "../api";
 import { App } from "../App";
 import type { RepositoryOverview, SnapshotDetails, SnapshotNode } from "../model";
@@ -80,30 +81,28 @@ const demoApi: DesktopApi = {
     const reference = overview.references.find((candidate) => candidate.id === referenceId)!;
     return { reference, snapshots: reference.access === "public" ? (reference.tip === tip ? [current, earlier, mergeSource] : [earlier]) : [] };
   },
-  snapshotDetails: async () => details,
+  snapshotDetails: async (id) => {
+    const snapshot = [current, earlier, mergeSource].find((node) => node.id === id)!;
+    return {
+      ...details,
+      snapshot,
+      comparison: { ...details.comparison, snapshotId: id, parentId: snapshot.parents[0] },
+    };
+  },
   readFile: async (_snapshotId, path) => ({ path, content: path === "config/release.env" ? { state: "protected_locked" } : { state: "text", text: "# src-control\n\nA native snapshot-and-tag version control system.\n", size: 65 } }),
   compareFirstParent: async (_snapshotId, path) => path === "config/release.env"
     ? { path, kind: "protected", after: { state: "protected_locked" } }
     : { path, kind: "modified", before: { state: "text", text: "export function App() {\n  return null;\n}\n", size: 43 }, after: { state: "text", text: "export function App() {\n  return <NativeBrowser />;\n}\n", size: 57 } },
 };
 
-export function DemoApp() {
-  useEffect(() => {
-    if (mode === "private") {
-      const timer = window.setTimeout(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".reference-row")).find((button) => button.textContent?.includes("embargo"))?.click(), 250);
-      return () => window.clearTimeout(timer);
-    }
-    if (mode === "locked") {
-      let changeTimer: number | undefined;
-      const timer = window.setTimeout(() => {
-        Array.from(document.querySelectorAll<HTMLButtonElement>("[role=tab]")).find((button) => button.textContent === "changes")?.click();
-        changeTimer = window.setTimeout(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".change-pane button")).find((button) => button.textContent?.includes("release.env"))?.click(), 100);
-      }, 250);
-      return () => {
-        window.clearTimeout(timer);
-        if (changeTimer !== undefined) window.clearTimeout(changeTimer);
-      };
-    }
-  }, []);
-  return <App api={demoApi} autoOpen />;
+// Drive the same controls as a user, waiting for each view to be ready.
+export async function renderDemo(root: Root) {
+  root.render(<App api={demoApi} />);
+  (await screen.findByRole("button", { name: "Open Repository" })).click();
+  if (mode === "private") {
+    (await screen.findByRole("button", { name: /embargo/ })).click();
+  } else if (mode === "locked") {
+    (await screen.findByRole("tab", { name: "changes" })).click();
+    (await screen.findByRole("button", { name: /release.env/ })).click();
+  }
 }

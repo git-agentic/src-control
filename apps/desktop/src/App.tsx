@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import type { DesktopApi } from "./api";
 import { desktopApi } from "./api";
 import { FileSurface } from "./components/FileSurface";
@@ -16,7 +16,6 @@ import type {
 
 interface AppProps {
   api?: DesktopApi;
-  autoOpen?: boolean;
 }
 
 type InspectorTab = "details" | "files" | "changes";
@@ -36,7 +35,7 @@ function asError(error: unknown): ReadModelError {
   };
 }
 
-export function App({ api = desktopApi, autoOpen = false }: AppProps) {
+export function App({ api = desktopApi }: AppProps) {
   const [repository, setRepository] = useState<RepositoryOverview | null>(null);
   const [history, setHistory] = useState<HistoryView | null>(null);
   const [details, setDetails] = useState<SnapshotDetails | null>(null);
@@ -48,7 +47,6 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
   const openButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState<ReadModelError | null>(null);
   const requestSequence = useRef(0);
-  const didAutoOpen = useRef(false);
 
   const selectSnapshot = useCallback(
     async (snapshot: SnapshotNode) => {
@@ -68,30 +66,27 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
     [api],
   );
 
-  const selectReference = useCallback(
-    async (reference: ReferenceView) => {
-      const request = ++requestSequence.current;
-      setReading(true);
-      setError(null);
-      setDetails(null);
-      setHistory(null);
-      setTab("details");
-      try {
-        const selected = await api.selectReference(reference.id);
-        if (request !== requestSequence.current) return;
-        setHistory(selected);
-        const first = selected.snapshots[0];
-        if (first) await selectSnapshot(first);
-      } catch (reason) {
-        if (request === requestSequence.current) setError(asError(reason));
-      } finally {
-        if (request === requestSequence.current) setReading(false);
-      }
-    },
-    [api, selectSnapshot],
-  );
+  async function selectReference(reference: ReferenceView) {
+    const request = ++requestSequence.current;
+    setReading(true);
+    setError(null);
+    setDetails(null);
+    setHistory(null);
+    setTab("details");
+    try {
+      const selected = await api.selectReference(reference.id);
+      if (request !== requestSequence.current) return;
+      setHistory(selected);
+      const first = selected.snapshots[0];
+      if (first) await selectSnapshot(first);
+    } catch (reason) {
+      if (request === requestSequence.current) setError(asError(reason));
+    } finally {
+      if (request === requestSequence.current) setReading(false);
+    }
+  }
 
-  const openRepository = useCallback(async () => {
+  async function openRepository() {
     // A successful picker replaces native state. Never supersede its result
     // with a navigation request, or start a second picker before it settles.
     if (pickerActive.current) return;
@@ -122,14 +117,7 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
       selected.references.find((reference) => reference.current) ??
       selected.references[0];
     if (initial) await selectReference(initial);
-  }, [api, selectReference]);
-
-  useEffect(() => {
-    if (autoOpen && !didAutoOpen.current) {
-      didAutoOpen.current = true;
-      void openRepository();
-    }
-  }, [autoOpen, openRepository]);
+  }
 
   if (!repository) {
     return (
@@ -298,14 +286,8 @@ function ReferenceGroup({ label, references, selectedId, onSelect }: { label: st
   );
 }
 
-function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: SnapshotNode[]; selectedId?: string; onSelect: (snapshot: SnapshotNode) => void }) {
-  const refs = useRef<Array<HTMLButtonElement | null>>([]);
-  const move = (index: number, direction: number) => {
-    const next = Math.max(0, Math.min(snapshots.length - 1, index + direction));
-    refs.current[next]?.focus();
-    const snapshot = snapshots[next];
-    if (snapshot) onSelect(snapshot);
-  };
+const SnapshotGraph = memo(function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: SnapshotNode[]; selectedId?: string; onSelect: (snapshot: SnapshotNode) => void }) {
+  const selectedIndex = snapshots.findIndex((snapshot) => snapshot.id === selectedId);
   return (
     <ol className="snapshot-list" role="listbox" aria-label="Native snapshot DAG">
       <DagEdges snapshots={snapshots} />
@@ -313,17 +295,26 @@ function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: Snapsho
         <li key={snapshot.id} className="snapshot-row" data-merge={snapshot.isMerge || undefined}>
           <span className="dag-rail" aria-hidden="true"><i /></span>
           <button
-            ref={(node) => { refs.current[index] = node; }}
+            tabIndex={index === Math.max(0, selectedIndex) ? 0 : -1}
             type="button"
             role="option"
             aria-selected={selectedId === snapshot.id}
             className="snapshot-option"
             onClick={() => onSelect(snapshot)}
             onKeyDown={(event) => {
-              if (event.key === "ArrowDown") { event.preventDefault(); move(index, 1); }
-              if (event.key === "ArrowUp") { event.preventDefault(); move(index, -1); }
-              if (event.key === "Home") { event.preventDefault(); move(index, -snapshots.length); }
-              if (event.key === "End") { event.preventDefault(); move(index, snapshots.length); }
+              let next: number;
+              switch (event.key) {
+                case "ArrowDown": next = index + 1; break;
+                case "ArrowUp": next = index - 1; break;
+                case "Home": next = 0; break;
+                case "End": next = snapshots.length - 1; break;
+                default: return;
+              }
+              event.preventDefault();
+              if (!snapshots[next] || next === index) return;
+              const list = event.currentTarget.closest("ol");
+              list?.querySelectorAll<HTMLButtonElement>(".snapshot-option")[next].focus();
+              onSelect(snapshots[next]);
             }}
           >
             <strong>{snapshot.message || "Untitled snapshot"}</strong>
@@ -335,29 +326,29 @@ function SnapshotGraph({ snapshots, selectedId, onSelect }: { snapshots: Snapsho
       ))}
     </ol>
   );
-}
+});
 
 function DagEdges({ snapshots }: { snapshots: SnapshotNode[] }) {
-  const rowHeight = 94;
-  const nodeY = (index: number) => index * rowHeight + 23;
   const indices = new Map(snapshots.map((snapshot, index) => [snapshot.id, index]));
-  const edges = snapshots.flatMap((snapshot, childIndex) =>
-    snapshot.parents.flatMap((parent, parentIndex) => {
-      const targetIndex = indices.get(parent);
-      if (targetIndex === undefined) return [];
-      const fromY = nodeY(childIndex);
-      const toY = nodeY(targetIndex);
-      const lane = parentIndex === 0 ? 16 : Math.min(42, 29 + parentIndex * 7);
-      const path = parentIndex === 0
-        ? `M 16 ${fromY} L 16 ${toY}`
-        : `M 16 ${fromY} C ${lane} ${fromY}, ${lane} ${fromY + 12}, ${lane} ${fromY + 20} L ${lane} ${toY - 12} C ${lane} ${toY - 4}, ${lane} ${toY}, 16 ${toY}`;
-      return [<path key={`${snapshot.id}:${parent}`} d={path} data-child={snapshot.id} data-parent={parent} />];
+  return snapshots.flatMap((snapshot, child) =>
+    snapshot.parents.map((parent, index) => {
+      const target = indices.get(parent);
+      if (target === undefined || target === child) return null;
+      // Span the rendered rows between node tops. A shared ancestor can
+      // precede its child in a depth-first history walk.
+      const start = Math.min(child, target) + 1;
+      const end = Math.max(child, target) + 1;
+      const lane = Math.min(42, 29 + index * 7);
+      const path = index === 0
+        ? "M16 0 V100"
+        : `M16 0 Q${lane} 0 ${lane} 10 V90 Q${lane} 100 16 100`;
+      return (
+        <svg key={`${snapshot.id}:${parent}`} className="dag-edges" aria-hidden="true"
+          style={{ gridRow: `${start} / ${end}` }} viewBox="0 0 48 100" preserveAspectRatio="none">
+          <path d={path} data-child={snapshot.id} data-parent={parent} />
+        </svg>
+      );
     }),
-  );
-  return (
-    <svg className="dag-edges" aria-hidden="true" viewBox={`0 0 48 ${Math.max(rowHeight, snapshots.length * rowHeight)}`} preserveAspectRatio="none">
-      {edges}
-    </svg>
   );
 }
 
@@ -425,12 +416,9 @@ function timestampDate(timestamp: number) {
   const date = new Date(timestamp * 1000);
   return Number.isFinite(date.getTime()) ? date : null;
 }
+const timestampFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 function formatTimestamp(timestamp: number) {
   const date = timestampDate(timestamp);
   if (!date) return "Invalid timestamp";
-  try {
-    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-  } catch {
-    return "Invalid timestamp";
-  }
+  return timestampFormatter.format(date);
 }

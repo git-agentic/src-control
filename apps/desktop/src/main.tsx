@@ -6,7 +6,7 @@ import "./styles/app.css";
 const root = createRoot(document.getElementById("root")!);
 
 if (import.meta.env.DEV && new URLSearchParams(location.search).has("demo")) {
-  void import("./test/DemoApp").then(({ DemoApp }) => root.render(<DemoApp />));
+  void import("./test/DemoApp").then(({ renderDemo }) => renderDemo(root));
 } else {
   root.render(<StrictMode><App /></StrictMode>);
 }

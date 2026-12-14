@@ -70,7 +70,7 @@ button:focus-visible, [tabindex]:focus-visible {
 .three-panel { min-height: 0; display: grid; grid-template-columns: minmax(210px, 19%) minmax(390px, 46%) minmax(300px, 35%); }
 .reference-panel, .history-panel, .detail-panel { min-width: 0; min-height: 0; overflow: auto; background: var(--panel); }
 .reference-panel, .history-panel { border-right: 1px solid var(--line); }
-.history-panel { background: var(--panel-muted); }
+.history-panel { scroll-padding-top: 42px; background: var(--panel-muted); }
 .panel-heading { height: 42px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 94%, transparent); backdrop-filter: blur(12px); }
 .panel-heading h2, .reference-group h3 { margin: 0; color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .075em; text-transform: uppercase; }
 .panel-heading span { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -87,22 +87,22 @@ button:focus-visible, [tabindex]:focus-visible {
 .opaque-state p { margin: 0; }
 .opaque-state small { display: block; margin-top: 16px; color: var(--muted); }
 .lock-icon { color: var(--accent); font-size: 26px; }
-.snapshot-list { position: relative; list-style: none; margin: 0; padding: 10px 10px 24px; }
+.snapshot-list { --node-y: 23px; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); list-style: none; margin: 10px 10px 24px; padding: 0; }
 .snapshot-row { min-height: 94px; display: grid; grid-template-columns: 48px minmax(0, 1fr); position: relative; }
-.dag-edges { position: absolute; z-index: 0; top: 10px; left: 10px; width: 48px; height: calc(100% - 34px); overflow: visible; pointer-events: none; }
+.dag-edges { position: absolute; z-index: 0; top: var(--node-y); left: 0; width: 48px; height: 100%; overflow: visible; pointer-events: none; }
 .dag-edges path { fill: none; stroke: var(--line-strong); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .snapshot-row[data-merge] .dag-rail i { background: #9b7650; box-shadow: 0 0 0 1px #9b7650; }
 .dag-rail { position: relative; display: block; }
-.dag-rail i { position: absolute; z-index: 1; top: 17px; left: 10px; width: 12px; height: 12px; border: 3px solid var(--panel-muted); border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.dag-rail i { position: absolute; z-index: 1; top: var(--node-y); transform: translateY(-50%); left: 10px; width: 12px; height: 12px; border: 3px solid var(--panel-muted); border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .snapshot-option { min-width: 0; margin: 3px 0 5px; padding: 10px 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; border: 1px solid transparent; border-radius: 9px; background: transparent; text-align: left; cursor: pointer; }
 .snapshot-option:hover { background: color-mix(in srgb, var(--panel) 68%, transparent); }
 .snapshot-option[aria-selected="true"] { border-color: var(--line-strong); background: var(--panel); box-shadow: 0 4px 16px rgba(20, 24, 21, .05); }
-.snapshot-option strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.snapshot-option strong { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .snapshot-option > span { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .snapshot-option > code { grid-column: 2; grid-row: 2; color: var(--muted); font-size: 10px; }
 .provenance-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 22px; }
 .provenance-badges.compact { grid-column: 1 / -1; margin: 3px 0 0; }
-.provenance-badges span { padding: 3px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); background: var(--panel-muted); font-size: 10px; }
+.provenance-badges span { overflow-wrap: anywhere; padding: 3px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); background: var(--panel-muted); font-size: 10px; }
 .provenance-badges span[data-status="trusted"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: var(--accent-soft); }
 .inspector-tabs { height: 40px; display: flex; align-items: end; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); }
 .inspector-tabs button { height: 39px; padding: 0 10px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); text-transform: capitalize; cursor: pointer; font-size: 12px; }
@@ -137,7 +137,7 @@ button:focus-visible, [tabindex]:focus-visible {
   .brand-mark { color: #15231f; background: #8fc2b2; }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 900px) {
   .three-panel { grid-template-columns: 190px minmax(360px, 1fr); grid-template-rows: minmax(360px, 55vh) minmax(420px, 1fr); overflow: auto; }
   .detail-panel { display: block; grid-column: 1 / -1; border-top: 1px solid var(--line); }
   .repository-path { display: none; }
