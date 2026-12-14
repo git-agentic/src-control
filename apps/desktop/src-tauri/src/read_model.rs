@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use scl_core::{FileMode, Object, ObjectId, Snapshot, PROTECTED};
+use scl_repo::signatures::{PublicTrustConfig, SignerError};
 use scl_repo::{layout::Layout, refs, Inspection, SigStatus};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// A display-safe error returned across the desktop read-model boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -723,20 +724,6 @@ fn snapshot_node(
     })
 }
 
-#[derive(Default, Deserialize)]
-struct PublicTrustConfig {
-    #[serde(default)]
-    signing: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    signers: TrustedSigners,
-}
-
-#[derive(Default, Deserialize)]
-struct TrustedSigners {
-    #[serde(default)]
-    trusted: Vec<String>,
-}
-
 /// Load only public signing keys and trust labels. The desktop adapter never
 /// parses an identity file and therefore cannot introduce private-key bytes
 /// into its process state or IPC responses.
@@ -757,23 +744,20 @@ fn load_trust_map(path: &Path) -> Result<HashMap<[u8; 32], String>, ReadModelErr
             "The public signer configuration is invalid.",
         )
     })?;
-    let mut trust = HashMap::new();
-    for name in config.signers.trusted {
-        let encoded = config.signing.get(&name).ok_or_else(|| {
-            ReadModelError::new(
-                "corrupt_repository",
-                format!("trusted signer '{name}' has no public signing key"),
-            )
-        })?;
-        let key = scl_crypto::SigPublicKey::from_key_string(encoded).map_err(|_| {
-            ReadModelError::new(
-                "corrupt_repository",
-                format!("trusted signer '{name}' has an invalid public signing key"),
-            )
-        })?;
-        trust.insert(key.to_bytes(), name);
-    }
-    Ok(trust)
+    config
+        .trusted_keys()
+        .collect::<Result<_, _>>()
+        .map_err(|error| {
+            let message = match error {
+                SignerError::Missing(name) => {
+                    format!("trusted signer '{name}' has no public signing key")
+                }
+                SignerError::Invalid(name) => {
+                    format!("trusted signer '{name}' has an invalid public signing key")
+                }
+            };
+            ReadModelError::new("corrupt_repository", message)
+        })
 }
 
 #[cfg(test)]
@@ -960,15 +944,24 @@ mod tests {
         let (_, identity) = scl_crypto::generate_identity_v2();
         let public = identity.signing.as_ref().unwrap().public().to_key_string();
         repo.sign_snapshot(tip, &identity).unwrap();
-        std::fs::write(
-            repo.layout().dot_sc.join("recipients.toml"),
-            format!("[signing]\nada = \"{public}\"\n\n[signers]\ntrusted = [\"ada\"]\n"),
-        )
-        .unwrap();
+        let path = repo.layout().dot_sc.join("recipients.toml");
         drop(identity);
         drop(repo);
 
         let desktop = DesktopRepository::open(&root).unwrap();
+        assert!(matches!(
+            desktop.select_reference("local:main").unwrap().snapshots[0].signature,
+            SignatureView::Untrusted { .. }
+        ));
+        // Only signer sections matter here. The last trusted alias wins.
+        let config = format!(
+            "recipients = 1\n[signing]\nalias = '{public}'\nada = '{public}'\nbad = 'oops'\n[signers]\n"
+        );
+        std::fs::write(
+            &path,
+            format!("{config}trusted = ['alias', 'alias', 'ada']"),
+        )
+        .unwrap();
         let history = desktop.select_reference("local:main").unwrap();
         assert_eq!(
             history.snapshots[0].signature,
@@ -977,7 +970,25 @@ mod tests {
             }
         );
 
-        std::fs::remove_dir_all(root).unwrap();
+        for (trusted, message) in [
+            (
+                "['ada', 'unknown', 'bad']",
+                "trusted signer 'unknown' has no public signing key",
+            ),
+            (
+                "['ada', 'bad']",
+                "trusted signer 'bad' has an invalid public signing key",
+            ),
+            ("['ada', 1]", "The public signer configuration is invalid."),
+        ] {
+            std::fs::write(&path, format!("{config}trusted = {trusted}")).unwrap();
+            assert_eq!(
+                desktop.select_reference("local:main").unwrap_err(),
+                ReadModelError::new("corrupt_repository", message)
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 
     #[test]

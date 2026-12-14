@@ -21,7 +21,7 @@
 //! lines and drop them on its next rewrite. `migrate_legacy` imports it once
 //! into the v2 file, re-verifying every entry.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use scl_core::{Object, ObjectId, SignatureObj};
 
@@ -29,6 +29,53 @@ use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::lock::with_index_lock;
 use crate::repo::Repo;
+
+/// Public signing sections of `.sc/recipients.toml`. Other sections are
+/// ignored here. The CLI validates those separately in its full file schema.
+#[derive(Default, serde::Deserialize)]
+pub struct PublicTrustConfig {
+    /// Public keys by configured name, including untrusted keys.
+    #[serde(default)]
+    pub signing: BTreeMap<String, String>,
+    /// Names selected for verification.
+    pub signers: Option<SignersSection>,
+}
+
+/// Keep an absent `[signers]` section distinct from an empty one on CLI rewrites.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SignersSection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted: Vec<String>,
+}
+
+/// A trusted name that cannot be resolved to a public key.
+#[derive(Debug)]
+pub enum SignerError {
+    Missing(String),
+    Invalid(String),
+}
+
+impl PublicTrustConfig {
+    /// Resolve only selected names in list order. Strict readers stop at the
+    /// first error, while transcript processing skips individual failures.
+    /// Collecting into a trust map keeps the last name for a repeated key.
+    pub fn trusted_keys(
+        self,
+    ) -> impl Iterator<Item = std::result::Result<([u8; 32], String), SignerError>> {
+        self.signers
+            .into_iter()
+            .flat_map(|s| s.trusted)
+            .map(move |name| {
+                let Some(encoded) = self.signing.get(&name) else {
+                    return Err(SignerError::Missing(name));
+                };
+                match scl_crypto::SigPublicKey::from_key_string(encoded) {
+                    Ok(key) => Ok((key.to_bytes(), name)),
+                    Err(_) => Err(SignerError::Invalid(name)),
+                }
+            })
+    }
+}
 
 /// Verification status of one snapshot's signatures against a trust map.
 ///

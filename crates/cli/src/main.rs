@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use scl_core::{Backend, FileMode, SpillPolicy, Store, StoreConfig};
+use scl_repo::signatures::{PublicTrustConfig, SignerError, SignersSection};
 use scl_vfs::Repo;
 
 #[derive(Parser)]
@@ -1855,14 +1856,6 @@ struct RecipientsFile {
     signers: Option<SignersSection>,
 }
 
-/// The `[signers]` section: which `[signing]` names are trusted for
-/// signature verification.
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-struct SignersSection {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    trusted: Vec<String>,
-}
-
 /// The `[escrow]` section: historically a single `key = "scl-pk-…"`, now a
 /// `keys = […]` list. Both forms parse; writes always emit `keys` (P17).
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -1906,21 +1899,21 @@ fn load_trust_map(path: &std::path::Path) -> Result<std::collections::HashMap<[u
         Err(e) => return Err(e.into()),
     };
     let parsed: RecipientsFile = toml::from_str(&text)?;
-    let trusted_names = parsed.signers.map(|s| s.trusted).unwrap_or_default();
-    let mut out = std::collections::HashMap::new();
-    for name in trusted_names {
-        let key_str = parsed.signing.get(&name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "'{name}' is listed in [signers] trusted but has no [signing] entry in {}",
-                path.display()
-            )
-        })?;
-        let pk = scl_crypto::SigPublicKey::from_key_string(key_str).map_err(|_| {
-            anyhow::anyhow!("bad signing public key for '{name}' in {}", path.display())
-        })?;
-        out.insert(pk.to_bytes(), name);
+    PublicTrustConfig {
+        signing: parsed.signing,
+        signers: parsed.signers,
     }
-    Ok(out)
+    .trusted_keys()
+    .collect::<Result<_, _>>()
+    .map_err(|error| match error {
+        SignerError::Missing(name) => anyhow::anyhow!(
+            "'{name}' is listed in [signers] trusted but has no [signing] entry in {}",
+            path.display()
+        ),
+        SignerError::Invalid(name) => {
+            anyhow::anyhow!("bad signing public key for '{name}' in {}", path.display())
+        }
+    })
 }
 
 /// All configured escrow public keys (old `key` + new `keys`, deduped, in
@@ -5907,14 +5900,45 @@ mod tests {
         // A trusted name absent from [signing] is a clear config error, not a
         // silent no-op.
         std::fs::write(&path, "[signers]\ntrusted = [\"bob\"]\n").unwrap();
-        let err = load_trust_map(&path).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("bob") && msg.contains("signing"),
-            "error names the fix: {msg}"
+        assert_eq!(
+            load_trust_map(&path).unwrap_err().to_string(),
+            format!(
+                "'bob' is listed in [signers] trusted but has no [signing] entry in {}",
+                path.display()
+            )
         );
 
+        let public = alice_sig.to_key_string();
+        let config =
+            format!("[signing]\nalice = '{public}'\nalias = '{public}'\nbad = 'oops'\n[signers]\n");
+        std::fs::write(&path, format!("{config}trusted = ['alice', 'bad', 'bob']")).unwrap();
+        assert_eq!(
+            load_trust_map(&path).unwrap_err().to_string(),
+            format!("bad signing public key for 'bad' in {}", path.display())
+        );
+        std::fs::write(
+            &path,
+            format!("{config}trusted = ['alice', 'alice', 'alias']"),
+        )
+        .unwrap();
+        let map = load_trust_map(&path).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&alice_sig.to_bytes()], "alias");
+        write_escrow_keys(&path, Vec::new()).unwrap();
+        assert_eq!(load_trust_map(&path).unwrap(), map);
+
+        // CLI validates the entire file, including non-signing sections.
+        for malformed in [
+            "[signers",
+            "signers.trusted = [1]",
+            "recipients = 1",
+            "escrow.keys = 1",
+        ] {
+            std::fs::write(&path, malformed).unwrap();
+            assert!(load_trust_map(&path).unwrap_err().is::<toml::de::Error>());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
