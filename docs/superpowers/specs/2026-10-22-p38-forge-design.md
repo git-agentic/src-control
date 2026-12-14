@@ -528,7 +528,7 @@ compare) ships with F4.
 ## Appendix A: recorded route inventory and decisions
 
 The fixtures record 108 distinct HTTP route shapes (method plus structurally
-templated path, across scenarios A to X; derive the list with
+templated path, across scenarios A to Y; derive the list with
 `python3 -I crates/forge/conformance/inventory.py crates/forge/conformance/fixtures/1.22.6`). The tiers above are what the two surveyed
 clients call. Every recorded route group has one decision, so no route is in the
 gate by accident:
@@ -753,8 +753,8 @@ the smart-HTTP transport, hooks, ref policy, admission control and threat-model 
 - **Rollout.** Migration 2 has no down path and an older `serve` refuses a newer schema, so
   rolling the binary back means restoring a pre-F2a `forge.db`; the next startup then moves
   every repository directory to `orphans/` (safe, and recoverable by restoring the database).
-  Not verified against Gitea's source: `/user/repos` is scoped `write:user`/`read:user` as
-  recorded (B#26, B#34); whether Gitea also requires a repository scope there is open.
+  sc-forge scopes `/user/repos` to `write:user` for POST and `read:user` for GET.
+  Gitea 1.22.6 and 1.26.2 also require the corresponding repository scope (scenario Y, #316).
 - **Conformance gate.** (F2a; superseded by the F2b gate below.) `forge-check.sh` replayed `A`, `B`, `C`, `L`, `N` and `R`,
   with `C` and `N` stopping at their first `git clone`.
 
@@ -805,7 +805,7 @@ F2b is the git half of F2 (plan: `docs/superpowers/plans/2026-10-23-p38-f2b-git-
   (C#30, K#34; Gitea declines in pre-receive), the default-branch delete message (J#62), protocol v2 advertisements have no
   `# service=` preamble (V#5), the unborn-default behaviour above (N). Gitea's behaviour that the tests cannot reproduce
   and sc-forge does not copy: moving HEAD to the first pushed branch.
-- **Conformance gate (current).** `forge-check.sh` replays all 24 scenarios (`A` through `X`).
+- **Conformance gate (current).** `forge-check.sh` replays all 25 scenarios (`A` through `Y`).
   `slice-pending.json` is empty; no exchanges are deferred. See "Post-F5 conformance follow-ups" below.
   A departed git step still has its command line compared; credentialed URLs compare equal under `http` and `https`.
 - **Differences from the plan.** Admission takes the per-repository slot first (the plan said global first, which lets a
@@ -857,7 +857,7 @@ write half (`POST`/`PUT`/`DELETE` contents) is F3b, below; F3a shipped them as 5
   routes.
 - **Conformance gate at F3a (historical).** `forge-check.sh` replayed `A B C D E J K L M N R V` (12 scenarios).
   `E` stopped at its first contents write, E#36 to #41 waited for F3b, and D's PR listing and B's status post waited
-  for F4. The current gate runs all 24 scenarios without pending exchanges; see "Post-F5 conformance follow-ups".
+  for F4. The current gate runs all 25 scenarios without pending exchanges; see "Post-F5 conformance follow-ups".
 
 ### F3b decisions (as built)
 

@@ -26,6 +26,7 @@
     "U-status-check-edges.json",
     "V-smart-http-bytes.json",
     "W-protected-contents.json",
-    "X-auth-forms.json"
+    "X-auth-forms.json",
+    "Y-user-repos-scopes.json"
   ]
 }

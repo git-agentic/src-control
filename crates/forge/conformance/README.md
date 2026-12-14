@@ -46,7 +46,7 @@ python3 -I run.py diff fixtures/1.22.6 fixtures/1.26.2   # offline version diff
 python3 -I run.py show fixtures/1.26.2 --only G --body    # what was recorded
 ```
 
-Against the in-tree server use `./forge-check.sh` (it replays all 24 scenarios; it bootstraps an empty data directory with the `admin` CLI,
+Against the in-tree server use `./forge-check.sh` (it replays all 25 scenarios and bootstraps an empty data directory with the `admin` CLI,
 starts `sc-forge serve` on a free loopback port, runs `check` with the departures and `slice-pending.json`, and
 stops the server; CI runs it). `slice-pending.json` is empty. K#55-56 compare their complete access-filtered
 bodies; departures exclude Gitea's `X-Total-Count`, which leaks invisible repositories. sc-forge's visible
@@ -246,6 +246,7 @@ order does not matter. Nothing else is sorted: array order is part of the contra
 | V | raw smart HTTP bytes and headers, gzip request body |
 | W | contents API and direct pushes on a protected branch with `enable_push:true`, with and without a required status check |
 | X | token, Bearer and Basic auth forms on API routes; site admin password; read-only token as Basic password |
+| Y | GET and POST /user/repos with user scopes alone and with matching repository scopes |
 
 ## Add a scenario
 

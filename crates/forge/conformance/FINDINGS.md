@@ -38,6 +38,13 @@ every failure is a difference listed in the last table.
 
 ## By scenario
 
+**Y (user repository scopes, #316)**
+- Gitea 1.22.6 and 1.26.2 return 403 for `GET /user/repos` with only `read:user`
+  and for `POST /user/repos` with only `write:user`. The errors name `read:repository`
+  and `write:repository`, respectively. Adding the corresponding repository scope
+  lets the owner list a private repository (200) and create one (201).
+- sc-forge accepts the user scopes alone. Y#6 and Y#7 pin those departures.
+
 **A to D (meta, users, repos, empty repo)**
 - No `WWW-Authenticate` on API 401s. `PATCH /admin/users/{u}` is 200. Token create returns
   `{id,name,sha1,token_last_eight,scopes}` (1.26.2 adds `created_at` and `last_used_at`).
