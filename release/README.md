@@ -44,10 +44,11 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
 
 ## Packaged application gate
 
-**Open blocker:** Under Xvfb the installed application opened the native picker
-and Escape dismissed it. Neither Enter nor Tab then Enter reopened it. CI
-checks first open and dismissal only. Require interactive confirmation of
-reopening before qualification.
+Use a candidate that includes the picker focus fix (#403) and read-only
+inspection (#400). CI checks first open and dismissal only. Verify reopening
+on the installed candidate, both from the welcome screen and with a snapshot
+selected. Escape should return focus to the Open button. Press Enter directly
+to reopen it. Tab moves focus away from that button.
 
 On a fresh target VM verify the original download again before executing
 anything. Install the exact verified deb with apt, install the matching CLI
@@ -57,10 +58,10 @@ their location and launches the installed application. Close it to clean up.
 
 | Interaction | Required observation |
 | --- | --- |
-| Enter, Escape, Tab, Enter | Native picker cancels and reopens without losing the current view. |
+| Enter, Escape, Enter | Native picker cancels and reopens. Cancel again and verify the selected snapshot and file are unchanged. |
 | Open history | 1,000 snapshots. Arrow keys move selection, counter and diff update. Record load and navigation times. |
 | Switch to partial | Included counter opens, outside.txt is unavailable. No stale full-repository content. |
-| Switch to readonly | Blocked until the candidate includes #400. History and public file must open without writable repository access. |
+| Switch to readonly | History and public file must open without writable repository access. |
 | Switch to sealed | locked/note and its diff stay locked. The embargo branch exposes no private file, history or message. |
 
 Record tester, date, OS/WebKit versions, package and CLI digests, SSH signer
