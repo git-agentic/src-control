@@ -102,3 +102,7 @@ repository content or identities:
 With `npm run dev` running, regenerate them from `?demo=main`, `?demo=locked`,
 and `?demo=private` at `http://127.0.0.1:1420/`. Demo fixtures are gated by
 `import.meta.env.DEV` and are removed from the production entry path.
+
+For the Linux x86-64 candidate, see the [packaged application
+checks](../../release/README.md). These include the native picker and a
+guided tour using disposable repositories created by the candidate CLI.

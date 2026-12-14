@@ -129,6 +129,14 @@ impl Store {
     pub fn open_persistent(objects_dir: impl Into<PathBuf>, budget_bytes: usize) -> Result<Self> {
         let dir = objects_dir.into();
         std::fs::create_dir_all(&dir)?;
+        Self::open_existing(dir, budget_bytes)
+    }
+
+    /// Open an existing persistent store without creating missing directories.
+    pub fn open_existing(dir: PathBuf, budget_bytes: usize) -> Result<Self> {
+        if !std::fs::metadata(&dir)?.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory).into());
+        }
         let mut store = Store::new(StoreConfig {
             budget_bytes,
             backend: Backend::Persistent(dir),

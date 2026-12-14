@@ -65,11 +65,19 @@ run on the same machine.
   cannot turn IPC into arbitrary filesystem or shell access.
 - Protected/private plaintext cannot enter frontend state in this phase.
 - Oversized public blobs remain native objects but do not enter frontend state.
-- Opening a query briefly acquires the repository's existing single-writer
-  lock; a future long-lived read handle needs its own concurrency ADR. That
-  open can also update the derived `.sc/transcript-drops` and
-  `.sc/transcript-pending` indexes (ADR-0038, #230), best effort; the app
-  still writes no refs, objects or working-tree files.
+- Each query runs inside `scl_repo::Inspection::query` (#400). Readers
+  share advisory locks on existing `.sc/inspection.lock` and `.sc/index.lock`
+  files. Writers take the former exclusively alongside the PID lock, and
+  derived index updates take the latter exclusively. Only writers create
+  these files. Neither file is removed. If an absent file appears during a
+  query, the adapter discards the result even if the writer already finished.
+  A conflicting lock or an existing PID file also returns `repository_busy`.
+  Use cooperating versions on a filesystem that supports advisory locking.
+  Older writers and direct filesystem edits cannot provide this guarantee.
+- Every query checks public reachability against current refs. History and
+  details return `unsupported_provenance` while a legacy signature index
+  awaits import or a transcript drop is pending. Other queries remain
+  available. Only writers perform maintenance.
 - Mutation and authorized decryption remain future slices with separate threat
   modeling.
 

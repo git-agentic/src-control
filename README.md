@@ -37,7 +37,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design,
 [docs/adr/](docs/adr/) for the architecture decision records (0001–0060) behind
 every phase, and [CLAUDE.md](CLAUDE.md) for project conventions and the
 per-phase capability map. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
-development workflow.
+development workflow. Before changing binaries, check the
+[tested upgrade paths and backup recovery procedure](docs/UPGRADES.md).
 
 > ⚠️ **Pre-1.0, not independently audited — don't trust production secrets to it
 > yet.** src-control implements real cryptography (committed-secret envelope

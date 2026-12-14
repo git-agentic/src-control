@@ -193,9 +193,10 @@ transport-adjacent. The rest, imperatively:
 - **The P35 desktop app is a keyless, read-only top-level adapter.** Its
   renderer has five typed repository commands, no general filesystem/shell
   capability, and no DTO field capable of carrying protected ciphertext or
-  identity material. Opening a repository can write the derived transcript-drop
-  indexes (`.sc/transcript-drops`, `.sc/transcript-pending`) when the trusted
-  signer set changed; no key material is involved (#230).
+  identity material. Use `Inspection::query` for every read (#400, ADR-0045).
+  Writers own signature migration and pending transcript decisions. Upgrade
+  concurrent writers together and never unlink `.sc/inspection.lock` or
+  `.sc/index.lock`.
 - **Partial clones refuse `sc export`, `sparse disable` and an empty `sparse set` (both are allowed on a size-only `AllPaths` clone, ADR-0055), on a non-lazy clone a `sparse set` outside the filter, `sc rewrap`,
   `sc grant`/`revoke`, creating, switching to or leaving a private branch, a merge, cherry-pick or rebase whose conflict lies outside the view (a `.theirs` sidecar sits beside its conflicted path, so it is in view whenever that path is; ADR-0049) (no ref, state or working-tree change; on every clone, a conflict stop that needs sealing outside the view is refused the same way), `sc push` to a git remote, and
   `sc fetch` from any native remote but the promisor origin.** `sc merge`, `sc cherry-pick` and `sc rebase` work, including conflicts inside the view (P37c). `sc ws` and `sc work` work too (ADR-0050): workspaces and agents see the clone's view only, and harvest lands through the same merge. `sc backfill --all`
@@ -380,7 +381,10 @@ transport-adjacent. The rest, imperatively:
   `.sc/CONFLICT_SIDECARS` like the public stop (completion leaves sidecars out of
   the sealed tree and removes them), and `merge --abort` needs `--identity` (a
   keyless or non-recipient abort refuses, leaving the stop intact) and restores
-  the private tip's checkout (#246).
+  the private tip's checkout (#246). Abort replays the merge in memory to
+  check ownership (#398). Move edited tracked files, recreated files and
+  changed sidecars aside before retrying. Edited additions stay on disk and
+  are reported. Use an identity that can read the stop's protected content.
   `sc branch revoke` rotates the KEK but a recipient who already fetched keeps
   the old manifest (rotation ≠ erasure). **Keep identity files outside the
   working tree** — a key committed under a private branch is sealed in and
@@ -431,6 +435,11 @@ transport-adjacent. The rest, imperatively:
   sidecars it wrote are listed apart in `.sc/CONFLICT_SIDECARS`; abort, `rebase
   --continue` and `sc resolve` remove only those, never a `.theirs` file the stop
   did not write; the completing commit leaves them out of the tree and removes them.
+  Cleanup records pending removals before unlinking (#399). After an interruption,
+  retry the same command. If it reports an ambiguous sidecar, move the named file
+  outside the checkout and retry, repeating for any others. Keep the saved files
+  until you have checked which are yours. Use this version throughout recovery,
+  since older versions can delete replacements. Leave the record intact.
   A stopped-op `sparse set` widen records the files it is writing in
   `.sc/sparse-widen` (local-only like the rest, removed with the spec write or
   the op); abort and completion delete what an interrupted widen laid outside
@@ -452,7 +461,10 @@ transport-adjacent. The rest, imperatively:
   directory onto an untracked or ignored one** (`refuse_untracked_overwrite`); move it
   away and retry. A directory holding only tracked files is not such a case: a file/directory change at one path crosses switch, undo, abort and `--continue`, and the emptied directories are cleared (#247). `materialize` checks every such directory before its first removal, so a refusal changes nothing and an abort stays retryable; a forward op also refuses a user's empty directory there (it cannot tell it from a husk), while `materialize` itself prunes empty ones. (On a case-insensitive checkout, replacing `foo/a` with a file `Foo` is refused: the check does not follow the case alias. Fail-closed.) On a sparse checkout the same holds for a path the result adds
   outside the view (a later commit would take the user's file instead, #248); there any directory at the path refuses, tracked contents or not.
-  Merging into an unborn branch and the conflict stop of a merge into a private branch are not guarded (except that a private stop refuses a `.theirs` sidecar that would land on an existing file, and every `materialize`, unborn merge included, refuses a path with a symlink among its parent directories).
+  A private conflict stop checks additions without allowing case aliases and
+  refuses occupied sidecar paths. Private abort checks even conflict files
+  and sidecars before writing (#398). Unborn merges still lack the addition
+  check. Every `materialize` refuses symlinks in parent directories.
 - **A snapshot never holds a path as both a file and a directory (#278).** The
   tree builders (`scl_vfs::Repo::build_root`, and `private::build_tree_objects` for private branches) refuse it with
   `FileDirCollision { file, child }` before writing any tree. It matters because

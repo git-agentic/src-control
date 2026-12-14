@@ -1822,5 +1822,36 @@
    }
   },
   "reason": "sc-forge answers a private organization the caller cannot see exactly like a missing one (404 GetOrgByName); Gitea's 'HasOrgOrUserVisible' tells the two apart [ignore_body: the recorded `errors` is null; `body` pins the missing-organization error shape and URL]"
+ },
+ {
+  "scenario": "Y",
+  "exchange": 6,
+  "kind": "http",
+  "match": "GET /api/v1/user/repos",
+  "expect": {
+   "status": 200,
+   "ignore_body": true,
+   "fields": {
+    "$len": 1,
+    "0.full_name": "scopeowner/owned",
+    "0.private": true
+   }
+  },
+  "reason": "sc-forge lists the owner's private repository with read:user alone. Gitea returns 403 without read:repository (#316)."
+ },
+ {
+  "scenario": "Y",
+  "exchange": 7,
+  "kind": "http",
+  "match": "POST /api/v1/user/repos",
+  "expect": {
+   "status": 201,
+   "ignore_body": true,
+   "fields": {
+    "full_name": "scopeowner/another",
+    "private": true
+   }
+  },
+  "reason": "sc-forge creates a private repository with write:user alone. Gitea returns 403 without write:repository (#316)."
  }
 ]
