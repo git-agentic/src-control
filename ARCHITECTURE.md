@@ -328,6 +328,9 @@ phases but the shape is stable:
 - `HEAD` — symbolic ref (`ref: refs/heads/<branch>`), updated atomically.
 - `lock` — exclusive lock file; acquired on `Repo::open`/`init`, removed on
   drop. Enforces the single-writer invariant.
+- `inspection.lock` — permanent advisory lock file created by writers.
+  Inspection shares it and `index.lock` when present, and rejects a result
+  if either missing file appeared during the query (ADR-0045).
 - `config` — remote definitions (`sc remote add`), TOML.
 - `recipients.toml` — `[recipients]` (name → `scl-pk-<hex>` encryption key),
   `[escrow]` break-glass keys (P11/P17), and `[signing]`/`[signers]` (P22).

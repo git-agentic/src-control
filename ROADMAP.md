@@ -860,10 +860,8 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   remote-tracking refs.
 - **User-file safety limits (ADR-0034 refinement 8, ADR-0044).** A file whose
   bytes equal the tracked or laid ones cannot be told from the stop's own
-  write, so it is removed. `merge --abort` of a private-branch merge, which
-  keeps no decided root, restores the tip over every path it tracks (a
-  post-stop edit of one, or a user file at a path the stop removed, is lost)
-  and treats a conflicted path as the stop's whatever its bytes. An abort with
+  write, so it is removed. Private abort replays the merge in memory (#398)
+  and can refuse if the identity cannot read the protected inputs. An abort with
   no decided root (residue) removes nothing and does not say so. Private forward operations (switch, fast-forward, clean merge)
   remove in-view paths on the dirty check alone, without a byte comparison.
 - **Network-Git same-remote edge cases** (ADR-0018's re-synthesis
@@ -884,14 +882,6 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 - **fd secret injection beyond `sc run` (ADR-0052 follow-on).** `sc run
   --secrets-fd N` shipped. Not built: the same mode for `sc ws run` and
   `sc work --with-secrets`, and a stdin variant.
-- **Completion can commit a leftover `.theirs` sidecar after a crash (known
-  limit).** A stopped merge/pick/rebase records the sidecars it wrote in
-  `.sc/CONFLICT_SIDECARS`, and the completing commit leaves them out of the tree
-  and unlinks them. The sweep retires the record before it unlinks, so a crash
-  between the two leaves the scratch file on disk with no record, and a retried
-  `sc commit` would commit it as ordinary content. The opposite order would
-  risk deleting a file the user recreated at that path; closing both needs a
-  journal.
 - **TLS session-resumption knobs (ADR-0042 follow-on).** Not evaluated; a later
   throughput pass if repeated short-lived connections to one host show
   handshake cost.
@@ -1015,10 +1005,6 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   under fleet-frequency pushes even with the checkpoint bound. An
   incremental refresh that picks up from the last-seen manifest/seq instead
   of rebuilding the whole index every time is deferred.
-- **Bucket-aware push negotiation (P36a follow-on).** Push negotiation today
-  issues a `has_object` round trip per object over S3; batching those probes
-  into one `refresh()` plus local index lookups (instead of one S3 round
-  trip per object) is deferred.
 - **`sc+git::` follow-ons (P39, ADR-0060).** Built: (1) `sc remote compact` on
   an `sc+git::` remote (ADR-0057 addendum). A Git repository gives only
   writer-controlled committer time, so the compactor keeps its own age source: a
@@ -1041,12 +1027,12 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   create-only lease per ref, never `+` or `--atomic`; one `ls-remote` per chunk
   of exact refs) carry the pack and idx and the pre-commit presence check, the
   view after a won manifest CAS is built from the manifest just written instead
-  of read back, and `has_object` trusts a 2 s memo of an empty remote instead of
-  probing once per object. Measured with a logging `SC_GIT` shim against a local
+  of read back, and push negotiation shares one refreshed index across all
+  object probes (#407). Measured with a logging `SC_GIT` shim against a local
   bare repository, one small commit through `sc push`: a first push 19 network
   git calls → 10, a second push 11 → 8 (the open-time manifest read included;
-  the three probes of an empty remote, at open, in `list_refs` and in
-  `update_ref`, remain because only `has_object` may use the memo). Not in scope:
+  the three probes of an empty remote are at open, in `push_inventory` and in
+  `update_ref`). Not in scope:
   `ref_guard::check_ref_move` still downloads the old tip's pack to compare kinds
   on every push after the first (bandwidth, not round trips; the idx carries no
   kind). (10) a group-leading supervisor for the serve-mode watchdog (unix:

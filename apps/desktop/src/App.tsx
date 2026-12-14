@@ -40,30 +40,29 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
   const [repository, setRepository] = useState<RepositoryOverview | null>(null);
   const [history, setHistory] = useState<HistoryView | null>(null);
   const [details, setDetails] = useState<SnapshotDetails | null>(null);
-  const [file, setFile] = useState<FileView | null>(null);
-  const [change, setChange] = useState<FileChangeView | null>(null);
   const [tab, setTab] = useState<InspectorTab>("details");
-  const [busy, setBusy] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const busy = reading || picking;
+  const pickerActive = useRef(false);
+  const openButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState<ReadModelError | null>(null);
   const requestSequence = useRef(0);
-  const contentSequence = useRef(0);
   const didAutoOpen = useRef(false);
 
   const selectSnapshot = useCallback(
     async (snapshot: SnapshotNode) => {
       const request = ++requestSequence.current;
-      contentSequence.current += 1;
-      setBusy(true);
+      setReading(true);
       setError(null);
-      setFile(null);
-      setChange(null);
+      setDetails(null);
       try {
         const selected = await api.snapshotDetails(snapshot.id);
         if (request === requestSequence.current) setDetails(selected);
       } catch (reason) {
         if (request === requestSequence.current) setError(asError(reason));
       } finally {
-        if (request === requestSequence.current) setBusy(false);
+        if (request === requestSequence.current) setReading(false);
       }
     },
     [api],
@@ -72,12 +71,10 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
   const selectReference = useCallback(
     async (reference: ReferenceView) => {
       const request = ++requestSequence.current;
-      contentSequence.current += 1;
-      setBusy(true);
+      setReading(true);
       setError(null);
       setDetails(null);
-      setFile(null);
-      setChange(null);
+      setHistory(null);
       setTab("details");
       try {
         const selected = await api.selectReference(reference.id);
@@ -88,32 +85,43 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
       } catch (reason) {
         if (request === requestSequence.current) setError(asError(reason));
       } finally {
-        if (request === requestSequence.current) setBusy(false);
+        if (request === requestSequence.current) setReading(false);
       }
     },
     [api, selectSnapshot],
   );
 
   const openRepository = useCallback(async () => {
-    const request = ++requestSequence.current;
-    contentSequence.current += 1;
-    setBusy(true);
+    // A successful picker replaces native state. Never supersede its result
+    // with a navigation request, or start a second picker before it settles.
+    if (pickerActive.current) return;
+    pickerActive.current = true;
+    setPicking(true);
     setError(null);
+    let selected: RepositoryOverview | null;
     try {
-      const selected = await api.chooseRepository();
-      if (!selected || request !== requestSequence.current) return;
-      setRepository(selected);
-      setHistory(null);
-      setDetails(null);
-      const initial =
-        selected.references.find((reference) => reference.current) ??
-        selected.references[0];
-      if (initial) await selectReference(initial);
+      selected = await api.chooseRepository();
     } catch (reason) {
-      if (request === requestSequence.current) setError(asError(reason));
+      setError(asError(reason));
+      return;
     } finally {
-      if (request === requestSequence.current) setBusy(false);
+      pickerActive.current = false;
+      setPicking(false);
+      openButton.current?.focus();
     }
+    if (!selected) return;
+
+    requestSequence.current += 1;
+    setReading(false);
+    setError(null);
+    setRepository(selected);
+    setHistory(null);
+    setDetails(null);
+    setTab("details");
+    const initial =
+      selected.references.find((reference) => reference.current) ??
+      selected.references[0];
+    if (initial) await selectReference(initial);
   }, [api, selectReference]);
 
   useEffect(() => {
@@ -122,41 +130,6 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
       void openRepository();
     }
   }, [autoOpen, openRepository]);
-
-  const readFile = useCallback(
-    async (path: string) => {
-      if (!details) return;
-      const request = ++contentSequence.current;
-      const snapshotId = details.snapshot.id;
-      setError(null);
-      setChange(null);
-      try {
-        const selected = await api.readFile(snapshotId, path);
-        if (request === contentSequence.current) setFile(selected);
-      } catch (reason) {
-        if (request === contentSequence.current) setError(asError(reason));
-      }
-    },
-    [api, details],
-  );
-
-  const readChange = useCallback(
-    async (summary: FileChangeView) => {
-      if (!details) return;
-      const request = ++contentSequence.current;
-      const snapshotId = details.snapshot.id;
-      setError(null);
-      setFile(null);
-      setChange(summary);
-      try {
-        const selected = await api.compareFirstParent(snapshotId, summary.path);
-        if (request === contentSequence.current) setChange(selected);
-      } catch (reason) {
-        if (request === contentSequence.current) setError(asError(reason));
-      }
-    },
-    [api, details],
-  );
 
   if (!repository) {
     return (
@@ -175,7 +148,7 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
               <span>{error.message}</span>
             </div>
           )}
-          <button className="primary-button" type="button" autoFocus disabled={busy} onClick={openRepository}>
+          <button className="primary-button" type="button" ref={openButton} autoFocus aria-disabled={picking} onClick={openRepository}>
             {busy ? "Opening…" : error ? "Choose another repository" : "Open Repository"}
           </button>
           <p className="privacy-note">Read-only · identities are never loaded</p>
@@ -194,10 +167,10 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
         </div>
         <div className="titlebar-actions">
           {busy && <span className="activity-label" role="status">Reading native objects…</span>}
-          <button className="quiet-button" type="button" onClick={openRepository}>Open…</button>
+          <button className="quiet-button" type="button" ref={openButton} aria-disabled={picking} onClick={openRepository}>Open…</button>
         </div>
       </header>
-      <div className="three-panel">
+      <div className="three-panel" inert={picking}>
         <aside className="reference-panel" aria-label="Repository references">
           <PanelHeading label="Branches" count={repository.references.length} />
           <ReferenceGroup label="Local" references={repository.references.filter((ref) => ref.kind === "local")} selectedId={history?.reference.id} onSelect={selectReference} />
@@ -233,19 +206,9 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
           <PanelHeading label="Inspector" />
           {details ? (
             <>
-              <InspectorTabs selected={tab} onSelect={(next) => { contentSequence.current += 1; setTab(next); setFile(null); setChange(null); }} />
-              {tab === "details" && <Metadata details={details} />}
-              {tab === "files" && (
-                <div className="browser-split">
-                  <div className="tree-pane"><RepositoryTree files={details.tree} onSelect={readFile} /></div>
-                  <div className="content-pane"><FileSurface file={file} /></div>
-                </div>
-              )}
-              {tab === "changes" && (
-                <div className="browser-split">
-                  <ChangeList changes={details.comparison.changes} selected={change} onSelect={readChange} />
-                  <div className="content-pane"><FileSurface change={change} /></div>
-                </div>
+              <InspectorTabs selected={tab} onSelect={setTab} />
+              {tab === "details" ? <Metadata details={details} /> : (
+                <PreviewBrowser key={`${details.snapshot.id}:${tab}`} api={api} details={details} tab={tab} />
               )}
             </>
           ) : history?.reference.access === "private_opaque" ? (
@@ -257,6 +220,62 @@ export function App({ api = desktopApi, autoOpen = false }: AppProps) {
       </div>
       {error && <div className="toast-error" role="alert">{error.message}</div>}
     </main>
+  );
+}
+
+type Preview =
+  | { state: "pending"; path: string }
+  | { state: "failed"; path: string; message: string }
+  | { state: "ready"; path: string; value: FileView | FileChangeView };
+
+// Each snapshot and tab owns its requests. Unmounting discards even late errors.
+function PreviewBrowser({ api, details, tab }: {
+  api: DesktopApi;
+  details: SnapshotDetails;
+  tab: "files" | "changes";
+}) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const sequence = useRef(0);
+  const snapshotId = details.snapshot.id;
+
+  async function select(path: string | null) {
+    const request = ++sequence.current;
+    if (path === null) {
+      setPreview(null);
+      return;
+    }
+    setPreview({ state: "pending", path });
+    try {
+      const value = tab === "files"
+        ? await api.readFile(snapshotId, path)
+        : await api.compareFirstParent(snapshotId, path);
+      if (request !== sequence.current) return;
+      if (value.path !== path) throw new Error("Preview unavailable for this path.");
+      setPreview({ state: "ready", path, value });
+    } catch (reason) {
+      if (request === sequence.current) {
+        setPreview({ state: "failed", path, message: asError(reason).message });
+      }
+    }
+  }
+
+  return (
+    <div className="browser-split">
+      {tab === "files" ? (
+        <div className="tree-pane"><RepositoryTree files={details.tree} onSelect={select} /></div>
+      ) : (
+        <ChangeList comparison={details.comparison} selected={preview?.path} onSelect={select} />
+      )}
+      <div className="content-pane">
+        {!preview ? (
+          <div className="empty-panel">{tab === "files" ? "Choose a public file to read it." : "Choose a change to compare."}</div>
+        ) : preview.state === "pending" ? (
+          <div className="empty-panel" role="status">Loading {preview.path}…</div>
+        ) : preview.state === "failed" ? (
+          <div className="empty-panel" role="alert">{preview.path} — {preview.message}</div>
+        ) : <FileSurface key={preview.path} value={preview.value} />}
+      </div>
+    </div>
   );
 }
 
@@ -387,15 +406,15 @@ function ProvenanceBadges({ snapshot, compact = false }: { snapshot: SnapshotNod
   );
 }
 
-function ChangeList({ changes, selected, onSelect }: { changes: FileChangeView[]; selected: FileChangeView | null; onSelect: (change: FileChangeView) => void }) {
+function ChangeList({ comparison, selected, onSelect }: { comparison: SnapshotDetails["comparison"]; selected?: string; onSelect: (path: string) => void }) {
   return (
     <div className="change-pane" aria-label="Changed files">
-      {changes.length ? changes.map((change) => (
-        <button type="button" key={change.path} data-selected={selected?.path === change.path || undefined} onClick={() => onSelect(change)}>
+      {comparison.changes.length ? comparison.changes.map((change) => (
+        <button type="button" key={change.path} data-selected={selected === change.path || undefined} onClick={() => onSelect(change.path)}>
           <span data-kind={change.kind}>{change.kind === "protected" ? "◆" : change.kind.slice(0, 1).toUpperCase()}</span>
           <span>{change.path}</span>
         </button>
-      )) : <div className="empty-panel">No changes from the first parent.</div>}
+      )) : <div className="empty-panel">{comparison.parentId ? "No changes from the first parent." : "This root snapshot contains no files."}</div>}
     </div>
   );
 }
