@@ -2981,14 +2981,20 @@ mod tests {
         let root = tmp_repo("tls-opening"); // reuse the file's existing repo-fixture helper
         let (addr, spki) = spawn_tls_server(&root);
 
+        // Send the same complete opening on both connections. Formatting it
+        // directly onto the socket lets TLS reject the first fragment while
+        // the plaintext client is still writing the remaining headers.
+        let mut opening = Vec::new();
+        write_client_opening(&mut opening, "127.0.0.1", "/", None).unwrap();
+
         // A TLS client (raw tlsio, pinned) gets a 200 through the TLS channel.
         let tcp = std::net::TcpStream::connect(&addr).unwrap();
         let (stream, seen) =
             scl_tlsio::client_connect(tcp, "127.0.0.1", Some(spki), false).unwrap();
         assert_eq!(seen, spki);
         let (r, mut w) = stream.split();
-        write_client_opening(&mut w, "127.0.0.1", "/", None).unwrap();
         use std::io::Write as _;
+        w.write_all(&opening).unwrap();
         w.flush().unwrap();
         let mut br = std::io::BufReader::new(r);
         assert_eq!(read_status(&mut br).unwrap(), 200);
@@ -2999,7 +3005,7 @@ mod tests {
         plain
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        write_client_opening(&mut plain, "127.0.0.1", "/", None).unwrap();
+        plain.write_all(&opening).unwrap();
         let mut resp = Vec::new();
         use std::io::Read as _;
         let _ = plain.read_to_end(&mut resp);
