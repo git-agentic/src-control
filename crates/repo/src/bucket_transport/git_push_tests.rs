@@ -131,18 +131,15 @@ fn history(tag: &str, n: usize) -> Vec<(ObjectId, Objects)> {
 
 /// Exactly what `Repo::push` does against a transport: read the refs, probe
 /// each object, send the missing ones as one pack, move the ref.
-fn push(t: &BucketTransport, tip: ObjectId, objects: &Objects) -> Result<()> {
-    let expected = t
-        .list_refs()?
-        .into_iter()
-        .find(|(b, _)| b == "main")
-        .map(|(_, id)| id);
+fn push(t: &mut BucketTransport, tip: ObjectId, objects: &Objects) -> Result<()> {
+    let (expected, has_object) = t.push_inventory("main")?;
     let mut missing = Vec::new();
     for (id, bytes) in objects {
-        if !t.has_object(id)? {
+        if !has_object(id)? {
             missing.push((*id, bytes.clone()));
         }
     }
+    drop(has_object);
     if !missing.is_empty() {
         let (pack, _) = scl_core::pack::build_pack(&missing)?;
         t.put_pack(&mut Cursor::new(pack))?;
@@ -162,14 +159,122 @@ fn cleanup(root: &std::path::Path) {
 }
 
 #[test]
+fn push_manifest_reads_are_independent_of_object_count() {
+    let root = bucket_root("inventory");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let repo = Repo::init(&src).unwrap();
+    for i in 0..64 {
+        std::fs::write(src.join(format!("f{i}")), format!("content {i}")).unwrap();
+    }
+    let tip = repo.commit("t", "many files").unwrap();
+    let (_, identity) = scl_crypto::generate_identity_v2();
+    let sig = repo.sign_snapshot(tip, &identity).unwrap();
+    let tid = repo
+        .attach_transcript(tip, "agent", "session", b"body", &[identity.enc.public()])
+        .unwrap();
+    let tsig = repo.sign_transcript(tid, &identity).unwrap();
+    let bucket = root.join("bucket");
+    let send = |branch, tip| {
+        let (c, calls) = Counting::over(&bucket);
+        let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+        repo.push_to(&mut t, branch, tip, false).unwrap();
+        let view = t.view.borrow();
+        let view = view.as_ref().unwrap();
+        assert_eq!(view.refs[branch], tip);
+        for id in [sig, tid, tsig] {
+            assert!(view.index.contains_key(&id));
+        }
+        eprintln!(
+            "{branch} objects={} manifest={} total={} uploads={}",
+            view.index.len(),
+            calls.count("get:manifest"),
+            calls.count(""),
+            calls.count("put_new_batch")
+        );
+        (calls.count("get:manifest"), calls.count("put_new_batch"))
+    };
+    let first = send("main", tip);
+    let same = send("main", tip);
+    let alias = send("alias", tip);
+    std::fs::write(src.join("f0"), "changed").unwrap();
+    let delta = send("main", repo.commit("t", "edit").unwrap());
+    assert_eq!(first, (3, 1));
+    assert_eq!(same, (2, 0));
+    assert_eq!(alias, (3, 0));
+    assert_eq!(delta, (3, 1));
+    drop(repo);
+    cleanup(&root);
+}
+
+#[test]
+fn push_inventory_refreshes_once_and_a_racing_update_still_wins() {
+    let root = bucket_root("race-inventory");
+    let (c, calls) = Counting::over(&root);
+    let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+    let mut rival =
+        BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
+    let h = history("race-inventory", 2);
+    push(&mut rival, h[0].0, &h[0].1).unwrap();
+    let (old, has_object) = t.push_inventory("main").unwrap();
+    assert_eq!(old, Some(h[0].0));
+    assert!(has_object(&h[0].0).unwrap());
+    push(&mut rival, h[1].0, &h[1].1).unwrap();
+    assert!(!has_object(&h[1].0).unwrap());
+    drop(has_object);
+    assert_eq!(calls.count("get:manifest"), 2);
+    assert!(matches!(
+        t.update_ref("main", &h[0].0, old.as_ref()),
+        Err(Error::NonFastForward)
+    ));
+    assert_eq!(t.list_refs().unwrap(), vec![("main".into(), h[1].0)]);
+    drop((t, rival));
+    cleanup(&root);
+}
+
+#[test]
+fn partial_push_checks_gaps_before_upload_and_accepts_a_mirror() {
+    let root = bucket_root("gap-inventory");
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("in")).unwrap();
+    std::fs::create_dir_all(src.join("out")).unwrap();
+    let full = Repo::init(&src).unwrap();
+    std::fs::write(src.join("in/a"), "one").unwrap();
+    std::fs::write(src.join("out/b"), "hidden").unwrap();
+    let base = full.commit("t", "base").unwrap();
+    let partial = Repo::clone_url_filtered(
+        src.to_str().unwrap(),
+        root.join("partial"),
+        Some(&["in/".into()]),
+    )
+    .unwrap();
+    std::fs::write(root.join("partial/in/a"), "two").unwrap();
+    let tip = partial.commit("t", "edit").unwrap();
+    let (c, calls) = Counting::over(&root.join("bucket"));
+    let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+    assert!(matches!(
+        partial.push_to(&mut t, "main", tip, false),
+        Err(Error::PushGap { .. })
+    ));
+    assert_eq!(calls.count("put"), 0);
+    full.push_to(&mut t, "main", base, false).unwrap();
+    let before = calls.count("get:manifest");
+    partial.push_to(&mut t, "main", tip, false).unwrap();
+    assert_eq!(calls.count("get:manifest") - before, 2);
+    assert_eq!(t.list_refs().unwrap(), vec![("main".into(), tip)]);
+    drop((full, partial, t));
+    cleanup(&root);
+}
+
+#[test]
 fn a_first_push_costs_one_batch_per_step_and_probes_the_empty_remote_per_reader_not_per_object() {
     let root = bucket_root("first");
     let (c, calls) = Counting::over(&root);
-    let t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+    let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
     let h = history("first", 1);
     let (tip, objects) = &h[0];
     assert!(objects.len() >= 3, "a commit, a tree and a blob at least");
-    push(&t, *tip, objects).unwrap();
+    push(&mut t, *tip, objects).unwrap();
     // pack + idx in one batch; the pre-commit check is one call over both keys
     assert_eq!(calls.count("put_new_batch"), 1);
     assert_eq!(calls.count("put_new_batch:2"), 1);
@@ -177,8 +282,8 @@ fn a_first_push_costs_one_batch_per_step_and_probes_the_empty_remote_per_reader_
     assert_eq!(calls.count("exists_batch"), 1);
     assert_eq!(calls.count("exists_batch:2"), 1);
     assert_eq!(calls.count("exists:"), 0);
-    // the manifest is read at open, by list_refs and by update_ref; the
-    // per-object probes after list_refs and the read after the won CAS add none
+    // the manifest is read at open, by push_inventory and by update_ref; the
+    // per-object probes in that inventory and the read after the won CAS add none
     assert_eq!(calls.count("get:manifest"), 3);
     // and the push is on the remote
     let r = BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
@@ -191,11 +296,11 @@ fn a_first_push_costs_one_batch_per_step_and_probes_the_empty_remote_per_reader_
 fn a_second_push_on_the_same_transport_succeeds_on_the_view_the_first_installed() {
     let root = bucket_root("second");
     let (c, calls) = Counting::over(&root);
-    let t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+    let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
     let h = history("second", 2);
     let (tip1, objects1) = &h[0];
     let (tip2, objects2) = &h[1];
-    push(&t, *tip1, objects1).unwrap();
+    push(&mut t, *tip1, objects1).unwrap();
     let after_first = calls.count("get:manifest");
     // the view is the one the commit produced: the tag is the bucket's
     let tag = |t: &BucketTransport| t.view.borrow().as_ref().map(|v| v.tag.clone());
@@ -234,10 +339,10 @@ fn if_the_view_cannot_be_built_from_the_manifest_just_written_it_is_read_back() 
     let root = bucket_root("fallback");
     let (c, calls) = Counting::over(&root);
     c.fail_log_read_after_cas.store(true, Ordering::SeqCst);
-    let t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+    let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
     let h = history("fallback", 1);
     let (tip, objects) = &h[0];
-    push(&t, *tip, objects).unwrap();
+    push(&mut t, *tip, objects).unwrap();
     // the commit landed, the first build failed, the re-read built the view
     assert_eq!(calls.count("get:manifest"), 4);
     assert_eq!(t.view.borrow().as_ref().map(|v| v.refs.len()), Some(1));
@@ -258,9 +363,9 @@ fn a_pack_that_is_already_in_the_bucket_is_still_a_successful_upload() {
     ))
     .unwrap();
     let (c, calls) = Counting::over(&root);
-    let t = BucketTransport::from_bucket(Box::new(c)).unwrap();
+    let mut t = BucketTransport::from_bucket(Box::new(c)).unwrap();
     // the objects are not on the chain yet, so the push sends them again
-    push(&t, *tip, objects).unwrap();
+    push(&mut t, *tip, objects).unwrap();
     assert_eq!(calls.count("put_new_batch:2"), 1);
     assert_eq!(t.list_refs().unwrap(), vec![("main".to_string(), *tip)]);
     drop((a, t));
@@ -326,8 +431,8 @@ fn empty_then_published(
     let (c, calls) = Counting::over(&root);
     let t1 = BucketTransport::from_bucket(Box::new(c)).unwrap();
     let h = history(tag, 1);
-    let t2 = BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
-    push(&t2, h[0].0, &h[0].1).unwrap();
+    let mut t2 = BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
+    push(&mut t2, h[0].0, &h[0].1).unwrap();
     (root, t1, calls, h[0].0, h[0].1[0].0)
 }
 
@@ -401,10 +506,10 @@ fn the_empty_memo_is_cleared_by_any_other_read_and_by_a_won_cas() {
 
     // a won CAS clears it too
     let root = bucket_root("memo-cas");
-    let t = BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
+    let mut t = BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
     assert!(t.absent_at.get().is_some());
     let h = history("memo-cas", 1);
-    push(&t, h[0].0, &h[0].1).unwrap();
+    push(&mut t, h[0].0, &h[0].1).unwrap();
     assert!(t.absent_at.get().is_none());
     drop(t);
     cleanup(&root);
@@ -478,8 +583,8 @@ mod carrier {
         fn push(&self, tip: ObjectId, objects: &Objects) -> Vec<String> {
             let before = self.network_calls().len();
             let b = GitBucket::open_with_program(&self.url, &self.shim).unwrap();
-            let t = BucketTransport::build(Box::new(b), true).unwrap();
-            push(&t, tip, objects).unwrap();
+            let mut t = BucketTransport::build(Box::new(b), true).unwrap();
+            push(&mut t, tip, objects).unwrap();
             drop(t);
             self.network_calls().split_off(before)
         }
@@ -503,7 +608,7 @@ mod carrier {
         let second = c.push(h[1].0, &h[1].1);
         // Each probe of the still-empty remote is a failed fetch plus the
         // ls-remote that tells "absent" from "failed": the read at open,
-        // list_refs and update_ref (the per-object probes are free). Then the
+        // push_inventory and update_ref (the per-object probes are free). Then the
         // pack and idx in one push, the log entry, one existence check of pack
         // and idx, the manifest. Before this change the same push cost 19.
         assert_eq!(

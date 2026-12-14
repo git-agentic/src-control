@@ -698,18 +698,23 @@ impl Repo {
                 }
             }
         }
-        let transport = open_transport(url)?;
+        let mut transport = open_transport(url)?;
         let local_tip = tip.ok_or(Error::Unborn)?;
+        self.push_to(&mut *transport, &branch, local_tip, no_transcripts)
+    }
 
+    pub(crate) fn push_to(
+        &self,
+        transport: &mut dyn Transport,
+        branch: &str,
+        local_tip: ObjectId,
+        no_transcripts: bool,
+    ) -> Result<ObjectId> {
         // Fast-forward check against the remote's current tip for this branch.
         // The tip we checked against is remembered and passed to `update_ref`,
         // which revalidates it under the remote's lock (compare-and-swap) — so
         // a push racing us fails there instead of being silently clobbered.
-        let expected_old = transport
-            .list_refs()?
-            .into_iter()
-            .find(|(b, _)| *b == branch)
-            .map(|(_, tip)| tip);
+        let (expected_old, has_object) = transport.push_inventory(branch)?;
         if let Some(remote_tip) = expected_old {
             if remote_tip == local_tip {
                 // Already up to date: skip all remote I/O (no transfer, no ref write).
@@ -754,7 +759,7 @@ impl Repo {
             let reachable = if partial {
                 let r = reachable::reachable_objects_partial(&mut store, &[local_tip])?;
                 for (gap, referrer) in &r.gaps {
-                    if !transport.has_object(gap)? {
+                    if !has_object(gap)? {
                         return Err(Error::PushGap {
                             id: *gap,
                             referrer: *referrer,
@@ -792,10 +797,11 @@ impl Repo {
             let sig_ids = crate::signatures::indexed_signature_ids_for(&self.layout, &sig_targets)?;
             let mut send_ids: Vec<ObjectId> = Vec::new();
             for id in reachable.into_iter().chain(sig_ids).chain(transcript_ids) {
-                if !transport.has_object(&id)? {
+                if !has_object(&id)? {
                     send_ids.push(id);
                 }
             }
+            drop(has_object);
             if !send_ids.is_empty() {
                 let guard =
                     crate::transport::write_ids_to_temp_pack(&self.layout, &mut store, &send_ids)?;
@@ -803,7 +809,7 @@ impl Repo {
                 transport.put_pack(&mut f)?;
             }
         }
-        transport.update_ref(&branch, &local_tip, expected_old.as_ref())?;
+        transport.update_ref(branch, &local_tip, expected_old.as_ref())?;
         Ok(local_tip)
     }
 }

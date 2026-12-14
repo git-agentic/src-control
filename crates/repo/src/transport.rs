@@ -12,6 +12,9 @@ use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::lock::RepoLock;
 
+/// Membership check scoped to one push, released before transfer or ref update.
+pub type ObjectProbe<'a> = Box<dyn Fn(&ObjectId) -> Result<bool> + 'a>;
+
 /// A remote repo we can list refs on and exchange content-addressed objects with.
 pub trait Transport {
     /// `(branch, tip)` for every `refs/heads/*` on the remote.
@@ -20,6 +23,16 @@ pub trait Transport {
     fn head_branch(&self) -> Result<String>;
     /// True if the remote already holds an object with this id.
     fn has_object(&self, id: &ObjectId) -> Result<bool>;
+    /// Return the expected old tip and a probe for gaps and outgoing objects.
+    /// Indexed transports can answer both from one view.
+    fn push_inventory(&mut self, branch: &str) -> Result<(Option<ObjectId>, ObjectProbe<'_>)> {
+        let tip = self
+            .list_refs()?
+            .into_iter()
+            .find(|(b, _)| b == branch)
+            .map(|(_, id)| id);
+        Ok((tip, Box::new(|id| self.has_object(id))))
+    }
     /// Raw canonical `encode()` bytes of an object.
     fn get_object(&self, id: &ObjectId) -> Result<Vec<u8>>;
     /// Write raw `encode()` bytes; verifies `ObjectId::of(bytes) == id`.
