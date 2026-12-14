@@ -593,6 +593,14 @@ fn walk(
 ) -> Result<()> {
     let tree = store.get_tree(&tree_id)?;
     for e in tree.entries {
+        // Flattening must not turn a single malformed name into a valid path.
+        if e.name.contains('/') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "tree entry name contains a slash",
+            )
+            .into());
+        }
         let path = if prefix.is_empty() {
             e.name.clone()
         } else {
@@ -915,7 +923,18 @@ mod tests {
     }
 
     #[test]
-    fn checkout_of_a_planted_control_path_refuses_before_writing() {
+    fn checkout_rejects_malformed_entries_before_writing() {
+        assert!(matches!(
+            checkout_error(".sc"),
+            Error::Core(scl_core::Error::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            checkout_error("one/two"),
+            Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    fn checkout_error(directory: &str) -> Error {
         let r = repo();
         let store = r.store();
         let snap = {
@@ -937,7 +956,7 @@ mod tests {
                 .unwrap();
             let root = s
                 .put(Object::Tree(Tree::new(vec![
-                    entry(".sc", EntryKind::Tree, sub),
+                    entry(directory, EntryKind::Tree, sub),
                     entry("a.txt", EntryKind::Blob, blob),
                 ])))
                 .unwrap();
@@ -958,10 +977,7 @@ mod tests {
         let dest = std::env::temp_dir().join(format!("scl-planted-co-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
         let err = wt.checkout(&dest).unwrap_err();
-        assert!(
-            matches!(&err, Error::Core(scl_core::Error::UnsafePath { .. })),
-            "{err:?}"
-        );
         assert!(!dest.exists(), "nothing is written, not even the directory");
+        err
     }
 }
