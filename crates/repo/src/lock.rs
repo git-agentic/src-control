@@ -5,6 +5,16 @@ use std::path::PathBuf;
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 
+/// Release advisory locks even when another thread has forked and its
+/// child still holds a duplicate descriptor until exec.
+pub(crate) struct AdvisoryLock(pub(crate) std::fs::File);
+
+impl Drop for AdvisoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// RAII guard; removes the lock file on drop.
 ///
 /// The lock file records the holder's PID. `acquire` breaks a lock whose
@@ -14,12 +24,29 @@ use crate::layout::Layout;
 /// conservatively respected — the `Locked` error names the file to remove.
 pub struct RepoLock {
     path: PathBuf,
+    _inspection: AdvisoryLock,
 }
 
 impl RepoLock {
     /// Acquire the lock, or `Error::Locked` if held by a live process.
     pub fn acquire(layout: &Layout) -> Result<RepoLock> {
         let path = layout.lock_path();
+        // Keep the PID protocol for older writers. Readers need a stable
+        // inode across writer lifetimes, even on a read-only mount.
+        let inspection = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(layout.dot_sc.join("inspection.lock"))?;
+        match inspection.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::Locked(path.display().to_string()))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let inspection = AdvisoryLock(inspection);
         // Two attempts: the second runs only after breaking a stale lock. If
         // another process wins the re-create race, we report Locked normally.
         for attempt in 0..2 {
@@ -33,7 +60,10 @@ impl RepoLock {
                     // Best-effort: the lock works even if the PID write fails;
                     // it only degrades staleness detection for the next holder.
                     let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(RepoLock { path });
+                    return Ok(RepoLock {
+                        path,
+                        _inspection: inspection,
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if attempt == 0 && holder_is_dead(&path) {
@@ -204,6 +234,18 @@ mod tests {
         std::fs::write(layout.lock_path(), "").unwrap();
         assert!(matches!(RepoLock::acquire(&layout), Err(Error::Locked(_))));
         std::fs::remove_dir_all(&layout.root).unwrap();
+    }
+
+    #[test]
+    fn writer_release_is_immediate_with_an_inherited_descriptor() {
+        let layout = tmp_layout("inherited");
+        let lock = RepoLock::acquire(&layout).unwrap();
+        let inherited = lock._inspection.0.try_clone().unwrap();
+        drop(lock);
+        drop(RepoLock::acquire(&layout).unwrap());
+        drop(inherited);
+        std::fs::remove_dir_all(&layout.root).unwrap();
+        assert!(!layout.root.exists());
     }
 
     #[test]

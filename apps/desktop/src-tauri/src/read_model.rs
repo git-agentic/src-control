@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
 
 use scl_core::{FileMode, Object, ObjectId, Snapshot, PROTECTED};
-use scl_repo::{refs, Repo, SigStatus};
+use scl_repo::{layout::Layout, refs, Inspection, SigStatus};
 use serde::{Deserialize, Serialize};
 
 /// A display-safe error returned across the desktop read-model boundary.
@@ -23,11 +22,14 @@ impl ReadModelError {
             message: message.into(),
         }
     }
+}
 
-    fn from_repo(error: scl_repo::Error) -> Self {
+impl From<scl_repo::Error> for ReadModelError {
+    fn from(error: scl_repo::Error) -> Self {
         let kind = match &error {
             scl_repo::Error::NotARepo => "not_a_repository",
-            scl_repo::Error::Locked(_) => "repository_busy",
+            scl_repo::Error::UnsupportedProvenance => "unsupported_provenance",
+            scl_repo::Error::InspectionBusy | scl_repo::Error::Locked(_) => "repository_busy",
             scl_repo::Error::CorruptObject(_)
             | scl_repo::Error::BadRef(_)
             | scl_repo::Error::Core(scl_core::Error::Malformed(_))
@@ -38,7 +40,12 @@ impl ReadModelError {
         };
         let message = match kind {
             "not_a_repository" => "The selected directory is not a src-control repository.",
-            "repository_busy" => "The repository is busy in another src-control process.",
+            "unsupported_provenance" => {
+                "Signature migration or pending transcript decisions prevent accurate provenance."
+            }
+            "repository_busy" => {
+                "The repository is busy. Retry after the current operation finishes."
+            }
             "corrupt_repository" => "The repository contains invalid or corrupt native data.",
             "unavailable_object" => "A required object is unavailable in this repository.",
             _ => "The repository could not be read.",
@@ -216,27 +223,28 @@ pub struct SnapshotDetails {
 #[derive(Clone, Debug)]
 pub struct DesktopRepository {
     root: PathBuf,
-    /// Public snapshots already exposed by a selected history. Clones share
-    /// this session cache so subsequent file and diff reads stay O(1) without
-    /// weakening the public-reachability check.
-    reachable: Arc<RwLock<HashSet<ObjectId>>>,
+}
+
+impl From<scl_core::Error> for ReadModelError {
+    fn from(error: scl_core::Error) -> Self {
+        scl_repo::Error::from(error).into()
+    }
 }
 
 impl DesktopRepository {
     /// Validate and remember an existing native `.sc` repository.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ReadModelError> {
-        let repo = Repo::open(path).map_err(ReadModelError::from_repo)?;
-        let root = repo.layout().root.canonicalize().map_err(|_error| {
-            ReadModelError::new(
-                "repository_error",
-                "The repository path could not be resolved.",
-            )
-        })?;
-        drop(repo);
-        Ok(Self {
-            root,
-            reachable: Arc::new(RwLock::new(HashSet::new())),
-        })
+        let root = Layout::discover(path)?
+            .root
+            .canonicalize()
+            .map_err(|_error| {
+                ReadModelError::new(
+                    "repository_error",
+                    "The repository path could not be resolved.",
+                )
+            })?;
+        Inspection::query(&root, |_| Ok::<_, scl_repo::Error>(()))?;
+        Ok(Self { root })
     }
 
     /// Canonical repository root retained in backend state.
@@ -246,126 +254,108 @@ impl DesktopRepository {
 
     /// List local and remote-tracking refs without opening any private branch.
     pub fn overview(&self) -> Result<RepositoryOverview, ReadModelError> {
-        let repo = self.repo()?;
-        let current_branch =
-            refs::current_branch(repo.layout()).map_err(ReadModelError::from_repo)?;
-        let references = collect_references(&repo, &current_branch)?;
-        let name = self
-            .root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.root.display().to_string());
-        Ok(RepositoryOverview {
-            root: self.root.display().to_string(),
-            name,
-            current_branch,
-            references,
+        Inspection::query(&self.root, |repo| {
+            let current_branch = refs::current_branch(repo.layout())?;
+            let references = collect_references(repo, &current_branch)?;
+            let name = self
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.root.display().to_string());
+            Ok(RepositoryOverview {
+                root: self.root.display().to_string(),
+                name,
+                current_branch,
+                references,
+            })
         })
     }
 
     /// Walk all parents of a selected public ref, preserving merge topology.
     pub fn select_reference(&self, reference_id: &str) -> Result<HistoryView, ReadModelError> {
-        let repo = self.repo()?;
-        let current = refs::current_branch(repo.layout()).map_err(ReadModelError::from_repo)?;
-        let references = collect_references(&repo, &current)?;
-        let reference = references
-            .iter()
-            .find(|reference| reference.id == reference_id)
-            .cloned()
-            .ok_or_else(|| {
+        Inspection::query(&self.root, |repo| {
+            let current = refs::current_branch(repo.layout())?;
+            let references = collect_references(repo, &current)?;
+            let reference = references
+                .iter()
+                .find(|reference| reference.id == reference_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ReadModelError::new(
+                        "invalid_selection",
+                        "reference is not present in the selected repository",
+                    )
+                })?;
+            if reference.access == ReferenceAccess::PrivateOpaque {
+                return Ok(HistoryView {
+                    reference,
+                    snapshots: Vec::new(),
+                });
+            }
+
+            let tip = reference.tip.parse::<ObjectId>().map_err(|_| {
                 ReadModelError::new(
-                    "invalid_selection",
-                    "reference is not present in the selected repository",
+                    "corrupt_repository",
+                    "selected reference has an invalid object id",
                 )
             })?;
-        if reference.access == ReferenceAccess::PrivateOpaque {
-            return Ok(HistoryView {
+            let labels = labels_by_tip(&references);
+            let trust = load_trust_map(repo.layout().dot_sc.join("recipients.toml").as_path())?;
+            let transcript_index = repo.transcripts()?;
+            let mut transcript_counts: HashMap<ObjectId, usize> = HashMap::new();
+            for (snapshot, _) in transcript_index {
+                *transcript_counts.entry(snapshot).or_default() += 1;
+            }
+
+            let mut snapshots = Vec::new();
+            let mut stack = vec![tip];
+            let mut seen = HashSet::new();
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let snapshot = repo.snapshot(&id)?;
+                for parent in snapshot.parents.iter().rev() {
+                    stack.push(*parent);
+                }
+                snapshots.push(snapshot_node(
+                    repo,
+                    id,
+                    snapshot,
+                    transcript_counts.get(&id).copied().unwrap_or(0),
+                    labels.get(&id).cloned().unwrap_or_default(),
+                    &trust,
+                )?);
+            }
+            Ok(HistoryView {
                 reference,
-                snapshots: Vec::new(),
-            });
-        }
-
-        let tip = reference.tip.parse::<ObjectId>().map_err(|_| {
-            ReadModelError::new(
-                "corrupt_repository",
-                "selected reference has an invalid object id",
-            )
-        })?;
-        let labels = labels_by_tip(&references);
-        let trust = load_trust_map(repo.layout().dot_sc.join("recipients.toml").as_path())?;
-        let transcript_index =
-            scl_repo::transcripts::load(repo.layout()).map_err(ReadModelError::from_repo)?;
-        let mut transcript_counts: HashMap<ObjectId, usize> = HashMap::new();
-        for (snapshot, _) in transcript_index {
-            *transcript_counts.entry(snapshot).or_default() += 1;
-        }
-
-        let mut snapshots = Vec::new();
-        let mut stack = vec![tip];
-        let mut seen = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let snapshot = get_snapshot(&repo, &id)?;
-            for parent in snapshot.parents.iter().rev() {
-                stack.push(*parent);
-            }
-            snapshots.push(snapshot_node(
-                &repo,
-                id,
-                snapshot,
-                transcript_counts.get(&id).copied().unwrap_or(0),
-                labels.get(&id).cloned().unwrap_or_default(),
-                &trust,
-            )?);
-        }
-        self.reachable
-            .write()
-            .map_err(|_| {
-                ReadModelError::new(
-                    "repository_error",
-                    "repository session state is unavailable",
-                )
-            })?
-            .extend(seen);
-        Ok(HistoryView {
-            reference,
-            snapshots,
+                snapshots,
+            })
         })
     }
 
     /// Metadata, public tree, and first-parent change summary for a reachable
     /// public snapshot.
     pub fn snapshot_details(&self, snapshot_id: &str) -> Result<SnapshotDetails, ReadModelError> {
-        let repo = self.repo()?;
-        let id = self.reachable_snapshot(&repo, snapshot_id)?;
-        let snapshot = get_snapshot(&repo, &id)?;
-        let references = collect_references(
-            &repo,
-            &refs::current_branch(repo.layout()).map_err(ReadModelError::from_repo)?,
-        )?;
-        let labels = labels_by_tip(&references).remove(&id).unwrap_or_default();
-        let transcript_count = scl_repo::transcripts::load(repo.layout())
-            .map_err(ReadModelError::from_repo)?
-            .into_iter()
-            .filter(|(attached, _)| *attached == id)
-            .count();
-        let trust = load_trust_map(repo.layout().dot_sc.join("recipients.toml").as_path())?;
-        let node = snapshot_node(
-            &repo,
-            id,
-            snapshot.clone(),
-            transcript_count,
-            labels,
-            &trust,
-        )?;
-        let tree = tree_view(&repo, &snapshot)?;
-        let comparison = comparison_view(&repo, id, &snapshot)?;
-        Ok(SnapshotDetails {
-            snapshot: node,
-            tree,
-            comparison,
+        Inspection::query(&self.root, |repo| {
+            let id = Self::reachable_snapshot(repo, snapshot_id)?;
+            let snapshot = repo.snapshot(&id)?;
+            let references = collect_references(repo, &refs::current_branch(repo.layout())?)?;
+            let labels = labels_by_tip(&references).remove(&id).unwrap_or_default();
+            let transcript_count = repo
+                .transcripts()?
+                .into_iter()
+                .filter(|(attached, _)| *attached == id)
+                .count();
+            let trust = load_trust_map(repo.layout().dot_sc.join("recipients.toml").as_path())?;
+            let node = snapshot_node(repo, id, snapshot.clone(), transcript_count, labels, &trust)?;
+            let tree = tree_view(repo, &snapshot)?;
+            let comparison = comparison_view(repo, id, &snapshot)?;
+            Ok(SnapshotDetails {
+                snapshot: node,
+                tree,
+                comparison,
+            })
         })
     }
 
@@ -373,19 +363,20 @@ impl DesktopRepository {
     /// loading their blob bytes from the store.
     pub fn read_file(&self, snapshot_id: &str, path: &str) -> Result<FileView, ReadModelError> {
         validate_relative_path(path)?;
-        let repo = self.repo()?;
-        let id = self.reachable_snapshot(&repo, snapshot_id)?;
-        let snapshot = get_snapshot(&repo, &id)?;
-        let entries = file_entries(&repo, snapshot.root)?;
-        let entry = entries.get(path).ok_or_else(|| {
-            ReadModelError::new(
-                "invalid_selection",
-                "file is not present in the selected snapshot",
-            )
-        })?;
-        Ok(FileView {
-            path: path.to_string(),
-            content: content_view(&repo, entry)?,
+        Inspection::query(&self.root, |repo| {
+            let id = Self::reachable_snapshot(repo, snapshot_id)?;
+            let snapshot = repo.snapshot(&id)?;
+            let entries = repo.files(snapshot.root)?;
+            let entry = entries.get(path).ok_or_else(|| {
+                ReadModelError::new(
+                    "invalid_selection",
+                    "file is not present in the selected snapshot",
+                )
+            })?;
+            Ok(FileView {
+                path: path.to_string(),
+                content: content_view(repo, entry)?,
+            })
         })
     }
 
@@ -396,47 +387,34 @@ impl DesktopRepository {
         path: &str,
     ) -> Result<FileChangeView, ReadModelError> {
         validate_relative_path(path)?;
-        let repo = self.repo()?;
-        let id = self.reachable_snapshot(&repo, snapshot_id)?;
-        let snapshot = get_snapshot(&repo, &id)?;
-        let after = file_entries(&repo, snapshot.root)?;
-        let before = match snapshot.parents.first().copied() {
-            Some(parent) => file_entries(&repo, get_snapshot(&repo, &parent)?.root)?,
-            None => Default::default(),
-        };
-        let old = before.get(path);
-        let new = after.get(path);
-        if old == new {
-            return Err(ReadModelError::new(
-                "invalid_selection",
-                "file is not changed from the snapshot's first parent",
-            ));
-        }
-        file_change_view(&repo, path, old, new, true)
+        Inspection::query(&self.root, |repo| {
+            let id = Self::reachable_snapshot(repo, snapshot_id)?;
+            let snapshot = repo.snapshot(&id)?;
+            let after = repo.files(snapshot.root)?;
+            let before = match snapshot.parents.first().copied() {
+                Some(parent) => repo.files(repo.snapshot(&parent)?.root)?,
+                None => Default::default(),
+            };
+            let old = before.get(path);
+            let new = after.get(path);
+            if old == new {
+                return Err(ReadModelError::new(
+                    "invalid_selection",
+                    "file is not changed from the snapshot's first parent",
+                ));
+            }
+            file_change_view(repo, path, old, new, true)
+        })
     }
 
     fn reachable_snapshot(
-        &self,
-        repo: &Repo,
+        repo: &Inspection,
         snapshot_id: &str,
     ) -> Result<ObjectId, ReadModelError> {
         let wanted = snapshot_id.parse::<ObjectId>().map_err(|_| {
             ReadModelError::new("invalid_selection", "snapshot id is not a native object id")
         })?;
-        if self
-            .reachable
-            .read()
-            .map_err(|_| {
-                ReadModelError::new(
-                    "repository_error",
-                    "repository session state is unavailable",
-                )
-            })?
-            .contains(&wanted)
-        {
-            return Ok(wanted);
-        }
-        let current = refs::current_branch(repo.layout()).map_err(ReadModelError::from_repo)?;
+        let current = refs::current_branch(repo.layout())?;
         let references = collect_references(repo, &current)?;
         let mut stack = Vec::new();
         for reference in references
@@ -453,54 +431,25 @@ impl DesktopRepository {
                 continue;
             }
             if id == wanted {
-                self.reachable
-                    .write()
-                    .map_err(|_| {
-                        ReadModelError::new(
-                            "repository_error",
-                            "repository session state is unavailable",
-                        )
-                    })?
-                    .extend(seen);
                 return Ok(id);
             }
-            stack.extend(get_snapshot(repo, &id)?.parents);
+            stack.extend(repo.snapshot(&id)?.parents);
         }
         Err(ReadModelError::new(
             "invalid_selection",
             "snapshot is not reachable from a public reference in the selected repository",
         ))
     }
-
-    fn repo(&self) -> Result<Repo, ReadModelError> {
-        Repo::open(&self.root).map_err(ReadModelError::from_repo)
-    }
 }
 
 type FileEntry = (ObjectId, FileMode, u8);
 
-fn file_entries(
-    repo: &Repo,
-    root: ObjectId,
-) -> Result<std::collections::BTreeMap<String, FileEntry>, ReadModelError> {
-    let store = repo.store();
-    let mut store = store.lock().map_err(|_| {
-        ReadModelError::new("repository_error", "repository object cache is unavailable")
-    })?;
-    scl_repo::worktree::tree_file_entries_with_perms(&mut store, root)
-        .map_err(ReadModelError::from_repo)
-}
-
-fn content_view(repo: &Repo, entry: &FileEntry) -> Result<ContentView, ReadModelError> {
+fn content_view(repo: &Inspection, entry: &FileEntry) -> Result<ContentView, ReadModelError> {
     let (id, _, perms) = entry;
     if perms & PROTECTED != 0 {
         return Ok(ContentView::ProtectedLocked);
     }
-    let store = repo.store();
-    let mut store = store.lock().map_err(|_| {
-        ReadModelError::new("repository_error", "repository object cache is unavailable")
-    })?;
-    let size = match store.blob_size(id) {
+    let size = match repo.blob_size(id) {
         Ok(size) => size,
         Err(scl_core::Error::NotFound(_)) => {
             return Ok(ContentView::Unavailable {
@@ -513,13 +462,13 @@ fn content_view(repo: &Repo, entry: &FileEntry) -> Result<ContentView, ReadModel
                 format!("file object {id} is not a blob"),
             ));
         }
-        Err(error) => return Err(ReadModelError::from_repo(error.into())),
+        Err(error) => return Err(error.into()),
     };
     const MAX_RENDER_BYTES: usize = 4 * 1024 * 1024;
     if size > MAX_RENDER_BYTES {
         return Ok(ContentView::TooLarge { size });
     }
-    let object = store.get(id);
+    let object = repo.get(id);
     let bytes = match object {
         Ok(Object::Blob(bytes)) => bytes,
         Ok(_) => {
@@ -533,7 +482,7 @@ fn content_view(repo: &Repo, entry: &FileEntry) -> Result<ContentView, ReadModel
                 reason: "This object is not available in the partial repository.".into(),
             })
         }
-        Err(error) => return Err(ReadModelError::from_repo(error.into())),
+        Err(error) => return Err(error.into()),
     };
     debug_assert_eq!(bytes.len(), size);
     if bytes.contains(&0) {
@@ -545,12 +494,8 @@ fn content_view(repo: &Repo, entry: &FileEntry) -> Result<ContentView, ReadModel
     }
 }
 
-fn tree_view(repo: &Repo, snapshot: &Snapshot) -> Result<Vec<TreeFileView>, ReadModelError> {
-    let entries = file_entries(repo, snapshot.root)?;
-    let store = repo.store();
-    let store = store.lock().map_err(|_| {
-        ReadModelError::new("repository_error", "repository object cache is unavailable")
-    })?;
+fn tree_view(repo: &Inspection, snapshot: &Snapshot) -> Result<Vec<TreeFileView>, ReadModelError> {
+    let entries = repo.files(snapshot.root)?;
     entries
         .into_iter()
         .map(|(path, entry)| {
@@ -559,7 +504,7 @@ fn tree_view(repo: &Repo, snapshot: &Snapshot) -> Result<Vec<TreeFileView>, Read
             // loaded by this adapter.
             let content_state = if entry.2 & PROTECTED != 0 {
                 ContentState::ProtectedLocked
-            } else if !store.contains(&entry.0) {
+            } else if !repo.contains(&entry.0) {
                 ContentState::Unavailable
             } else {
                 ContentState::PublicAvailable
@@ -581,14 +526,14 @@ fn tree_view(repo: &Repo, snapshot: &Snapshot) -> Result<Vec<TreeFileView>, Read
 }
 
 fn comparison_view(
-    repo: &Repo,
+    repo: &Inspection,
     id: ObjectId,
     snapshot: &Snapshot,
 ) -> Result<ComparisonView, ReadModelError> {
-    let after = file_entries(repo, snapshot.root)?;
+    let after = repo.files(snapshot.root)?;
     let parent_id = snapshot.parents.first().copied();
     let before = match parent_id {
-        Some(parent) => file_entries(repo, get_snapshot(repo, &parent)?.root)?,
+        Some(parent) => repo.files(repo.snapshot(&parent)?.root)?,
         None => Default::default(),
     };
     let mut paths: std::collections::BTreeSet<&String> = before.keys().collect();
@@ -610,7 +555,7 @@ fn comparison_view(
 }
 
 fn file_change_view(
-    repo: &Repo,
+    repo: &Inspection,
     path: &str,
     old: Option<&FileEntry>,
     new: Option<&FileEntry>,
@@ -667,9 +612,12 @@ fn validate_relative_path(path: &str) -> Result<(), ReadModelError> {
     }
 }
 
-fn collect_references(repo: &Repo, current: &str) -> Result<Vec<ReferenceView>, ReadModelError> {
+fn collect_references(
+    repo: &Inspection,
+    current: &str,
+) -> Result<Vec<ReferenceView>, ReadModelError> {
     let mut references = Vec::new();
-    for (name, tip) in refs::list_heads(repo.layout()).map_err(ReadModelError::from_repo)? {
+    for (name, tip) in refs::list_heads(repo.layout())? {
         references.push(reference_view(
             repo,
             format!("local:{name}"),
@@ -679,9 +627,7 @@ fn collect_references(repo: &Repo, current: &str) -> Result<Vec<ReferenceView>, 
             tip,
         )?);
     }
-    for (remote, branch, tip) in
-        refs::list_remote_tips(repo.layout()).map_err(ReadModelError::from_repo)?
-    {
+    for (remote, branch, tip) in refs::list_remote_tips(repo.layout())? {
         let name = format!("{remote}/{branch}");
         references.push(reference_view(
             repo,
@@ -700,21 +646,14 @@ fn collect_references(repo: &Repo, current: &str) -> Result<Vec<ReferenceView>, 
 }
 
 fn reference_view(
-    repo: &Repo,
+    repo: &Inspection,
     id: String,
     name: String,
     kind: &str,
     current: bool,
     tip: ObjectId,
 ) -> Result<ReferenceView, ReadModelError> {
-    let object = repo
-        .store()
-        .lock()
-        .map_err(|_| {
-            ReadModelError::new("repository_error", "repository object cache is unavailable")
-        })?
-        .get(&tip)
-        .map_err(|error| ReadModelError::from_repo(error.into()))?;
+    let object = repo.get(&tip)?;
     let (access, opaque) = match object {
         Object::Manifest(manifest) => (
             ReferenceAccess::PrivateOpaque,
@@ -743,16 +682,6 @@ fn reference_view(
     })
 }
 
-fn get_snapshot(repo: &Repo, id: &ObjectId) -> Result<Snapshot, ReadModelError> {
-    repo.store()
-        .lock()
-        .map_err(|_| {
-            ReadModelError::new("repository_error", "repository object cache is unavailable")
-        })?
-        .get_snapshot(id)
-        .map_err(|error| ReadModelError::from_repo(error.into()))
-}
-
 fn labels_by_tip(references: &[ReferenceView]) -> HashMap<ObjectId, Vec<String>> {
     let mut labels: HashMap<ObjectId, Vec<String>> = HashMap::new();
     for reference in references
@@ -767,17 +696,14 @@ fn labels_by_tip(references: &[ReferenceView]) -> HashMap<ObjectId, Vec<String>>
 }
 
 fn snapshot_node(
-    repo: &Repo,
+    repo: &Inspection,
     id: ObjectId,
     snapshot: Snapshot,
     transcript_count: usize,
     labels: Vec<String>,
     trust: &HashMap<[u8; 32], String>,
 ) -> Result<SnapshotNode, ReadModelError> {
-    let signature = match repo
-        .sig_status(&id, trust)
-        .map_err(ReadModelError::from_repo)?
-    {
+    let signature = match repo.sig_status(&id, trust)? {
         SigStatus::Trusted(signer) => SignatureView::Trusted { signer },
         SigStatus::Untrusted(signer) => SignatureView::Untrusted {
             signer: signer.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -865,6 +791,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspection_on_read_only_storage_leaves_every_entry_untouched() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn contents(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            let mut entries = std::collections::BTreeMap::new();
+            if path.is_dir() {
+                entries.insert(path.to_owned(), Vec::new());
+                for child in fs::read_dir(path).unwrap() {
+                    entries.extend(contents(&child.unwrap().path()));
+                }
+            } else {
+                entries.insert(path.to_owned(), fs::read(path).unwrap());
+            }
+            entries
+        }
+
+        let root = temp_root("readonly");
+        let repo = scl_repo::Repo::init(&root).unwrap();
+        fs::write(root.join("a"), "one").unwrap();
+        repo.commit("Ada", "base").unwrap();
+        fs::write(root.join("a"), "two").unwrap();
+        let tip = repo.commit("Ada", "edit").unwrap();
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let sig = repo.sign_snapshot(tip, &identity).unwrap();
+        let layout = repo.layout().clone();
+        drop(repo);
+        let id = tip.to_hex();
+        for state in ["current", "legacy", "pending"] {
+            if state == "legacy" {
+                fs::remove_file(layout.signatures_path()).unwrap();
+                fs::write(layout.signatures_legacy_path(), format!("{id} {sig}\n")).unwrap();
+            } else if state == "pending" {
+                let writer = scl_repo::Repo::open(&root).unwrap();
+                let body = writer
+                    .attach_transcript(tip, "agent", "session", b"sealed", &[identity.enc.public()])
+                    .unwrap();
+                writer
+                    .drop_transcript(&body.to_hex(), Some(&identity))
+                    .unwrap();
+                // Model a signed drop received before its signer was trusted.
+                let drops = fs::read_to_string(layout.transcript_drops_path()).unwrap();
+                let tomb = drops.split_whitespace().nth(1).unwrap();
+                fs::remove_file(layout.transcript_drops_path()).unwrap();
+                fs::write(layout.transcript_pending_path(), format!("{tomb}\n")).unwrap();
+                fs::write(layout.transcript_pending_trust_path(), "old 0").unwrap();
+                let public = identity.signing.as_ref().unwrap().public().to_key_string();
+                fs::write(
+                    layout.dot_sc.join("recipients.toml"),
+                    format!("[signing]\nada = \"{public}\"\n[signers]\ntrusted = [\"ada\"]\n"),
+                )
+                .unwrap();
+            }
+            let before = contents(&root);
+            for path in before.keys() {
+                fs::set_permissions(
+                    path,
+                    fs::Permissions::from_mode(if path.is_dir() { 0o555 } else { 0o444 }),
+                )
+                .unwrap();
+            }
+            let desktop = DesktopRepository::open(&root).unwrap();
+            assert_eq!(desktop.overview().unwrap().references[0].tip, id);
+            let history = desktop.select_reference("local:main");
+            let details = desktop.snapshot_details(&id);
+            if state == "current" {
+                assert!(matches!(
+                    history.unwrap().snapshots[0].signature,
+                    SignatureView::Untrusted { .. }
+                ));
+                assert_eq!(details.unwrap().snapshot.id, id);
+            } else {
+                assert_eq!(history.unwrap_err().kind, "unsupported_provenance");
+                assert_eq!(details.unwrap_err().kind, "unsupported_provenance");
+            }
+            desktop.read_file(&id, "a").unwrap();
+            desktop.compare_first_parent(&id, "a").unwrap();
+            assert_eq!(contents(&root), before);
+            for path in before.keys() {
+                fs::set_permissions(
+                    path,
+                    fs::Permissions::from_mode(if path.is_dir() { 0o755 } else { 0o644 }),
+                )
+                .unwrap();
+            }
+            // A writable mount must not turn browsing into maintenance either.
+            if state != "current" {
+                assert_eq!(
+                    desktop.select_reference("local:main").unwrap_err().kind,
+                    "unsupported_provenance"
+                );
+                assert_eq!(contents(&root), before);
+            }
+        }
+        drop(scl_repo::Repo::open(&root).unwrap());
+        assert!(!layout.transcript_pending_path().exists());
+        assert!(layout.transcript_drops_path().exists());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn inspection_rechecks_public_reachability_after_a_writer_moves_the_tip() {
+        let root = temp_root("moved");
+        let repo = scl_repo::Repo::init(&root).unwrap();
+        std::fs::write(root.join("a"), "base").unwrap();
+        let base = repo.commit("Ada", "base").unwrap();
+        std::fs::write(root.join("a"), "edit").unwrap();
+        let id = repo.commit("Ada", "edit").unwrap().to_hex();
+        drop(repo);
+        let desktop = DesktopRepository::open(&root).unwrap();
+        desktop.select_reference("local:main").unwrap();
+        let writer = scl_repo::Repo::open(&root).unwrap();
+        assert_eq!(desktop.overview().unwrap_err().kind, "repository_busy");
+        refs::write_branch_tip(writer.layout(), "main", &base).unwrap();
+        drop(writer);
+        assert_eq!(
+            desktop.snapshot_details(&id).unwrap_err().kind,
+            "invalid_selection"
+        );
+        assert_eq!(
+            desktop.read_file(&id, "a").unwrap_err().kind,
+            "invalid_selection"
+        );
+        assert_eq!(
+            desktop.compare_first_parent(&id, "a").unwrap_err().kind,
+            "invalid_selection"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 
     #[test]
