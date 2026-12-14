@@ -81,6 +81,7 @@ def commit(work, value):
 
 
 def inspect(data, version):
+    assert (data / "hooks/pre-receive").is_symlink()
     with contextlib.closing(sqlite3.connect(f"{data.as_uri()}/forge.db?mode=ro", uri=True)) as db:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
@@ -109,7 +110,7 @@ def verify(port, label, tip):
 
 def restore(label, backup, binary, version, tip, refs):
     start = time.monotonic()
-    data = shutil.copytree(backup, root / label)
+    data = shutil.copytree(backup, destination / label, symlinks=True)
     assert inspect(data, version) == refs
     with serve(binary, data) as port:
         ready = time.monotonic()
@@ -132,11 +133,13 @@ def restore(label, backup, binary, version, tip, refs):
 
 
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) != 3:
-        sys.exit("usage: python3 recovery.py SCHEMA_5_BINARY SCHEMA_6_BINARY (no -O)")
-    old, current = (Path(arg).resolve() for arg in sys.argv[1:])
-    with tempfile.TemporaryDirectory() as tmp:
+    if not __debug__ or len(sys.argv) != 4:
+        sys.exit("usage: python3 recovery.py SCHEMA_5_BINARY SCHEMA_6_BINARY RESTORE_PARENT (no -O)")
+    old, current, parent = (Path(arg).resolve() for arg in sys.argv[1:])
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=parent) as dest:
         root = Path(tmp).resolve()
+        destination = Path(dest)
+        assert root.stat().st_dev != destination.stat().st_dev, "use a separate restore filesystem"
         source = root / "source"
         user = ["--data-dir", source, "--username", "siteadmin"]
         run(old, "admin", "user", "create", *user, "--password", secrets.token_hex(24),
@@ -168,7 +171,7 @@ if __name__ == "__main__":
         assert refs == {"refs/heads/main": base, "refs/tags/v1": base,
                         "refs/forge/pull/1/head": retained}, refs
         print(refs)
-        backup = shutil.copytree(source, root / "pre-upgrade")
+        backup = shutil.copytree(source, root / "pre-upgrade", symlinks=True)
         with serve(current, source) as port:
             # The first restart adds a retention ref for the stored PR base.
             migrated = inspect(source, 6)
@@ -179,11 +182,11 @@ if __name__ == "__main__":
         upgraded_refs = inspect(source, 6)
         assert upgraded_refs == {**migrated, "refs/heads/main": upgraded}, upgraded_refs
         print(upgraded_refs)
-        snapshot = shutil.copytree(source, root / "post-upgrade")
+        snapshot = shutil.copytree(source, root / "post-upgrade", symlinks=True)
         shutil.rmtree(source)
         restored = restore("current", snapshot, current, 6, upgraded, upgraded_refs)
         refusal = subprocess.run(serve_args(old, restored), capture_output=True, timeout=15)
         assert refusal.returncode != 0 and b"schema 6 is newer than this binary's 5" in refusal.stderr
         restore("rollback", backup, old, 5, base, refs)
-    assert not root.exists()
+    assert not root.exists() and not destination.exists()
     print("recovery rehearsal passed, fixture removed")

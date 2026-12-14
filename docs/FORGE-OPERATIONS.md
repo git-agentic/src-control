@@ -128,7 +128,8 @@ behaves like any killed git process (the transfer fails, the next maintenance pa
 1. Block new traffic and admin writes, send SIGTERM and wait for a clean exit. Keep all writers stopped through the copy.
    Record the binary revision, schema (`PRAGMA user_version`) and each bare repository's `git show-ref` output.
 2. Copy the **whole** data directory as one generation, including `forge.db`, any SQLite WAL and sidecars, and
-   `repos/<id>.git` with hidden refs. Preserve ownership and permissions. Protect the backup like the original data.
+   `repos/<id>.git` with hidden refs. Preserve ownership, permissions and symlinks, including `hooks/pre-receive`.
+   Protect the backup like the original data.
    A Git mirror alone misses private retention refs and database metadata.
 3. Restore that generation to an empty volume writable by the service user. Keep the backup untouched. Before startup,
    compare the refs and schema, run SQLite `PRAGMA integrity_check` (expect `ok`) and `PRAGMA foreign_key_check`
@@ -156,19 +157,24 @@ locked workspace and the old vendored patch. Run the following in a disposable d
 ```sh
 (cd old && cargo build --locked -p scl-forge && cp target/debug/sc-forge ../old-forge)
 (cd current && cargo build --locked -p scl-forge && cp target/debug/sc-forge ../current-forge)
-TMPDIR="$PWD" python3 current/crates/forge/tests/recovery.py ./old-forge ./current-forge
+cp current/crates/forge/tests/recovery.py .
+printf '%s\n' 'FROM ubuntu:26.04' 'RUN apt-get update -qq && apt-get install -y --no-install-recommends git python3' |
+  docker build -t sc-forge-rehearsal -
+docker run --rm --network none --tmpfs /tmp:exec --volume /restore \
+  --volume "$PWD:/fixture:ro" -w /fixture sc-forge-rehearsal \
+  python3 -I recovery.py ./old-forge ./current-forge /restore
 ```
 
-The script used loopback servers and one private repo. It pushed `main` and tag `v1` at `ac5d3355d502`, opened PR #1
-and deleted its topic branch. The stopped schema 5 copy retained `refs/forge/pull/1/head` at `bda7a4d177ac`.
+The script used loopback servers and one private repo. It pushed `main` and tag `v1` at `8c4e59b92226`, opened PR #1
+and deleted its topic branch. The stopped schema 5 copy retained `refs/forge/pull/1/head` at `f6e9c2175f90`.
 Starting schema 6 on the original populated directory added `repos.pull_floor = 0` and reconciled the PR base ref
-at `ac5d3355d502`. A push moved only `main` to `363af6c37a19`. The script stopped the server, copied the entire
+at `8c4e59b92226`. A push moved only `main` to `14545d24544a`. The script stopped the server, copied the entire
 directory again and removed the original before either restore.
 
 | Generation restored | Healthy | Push confirmed by ls-remote | Restart and fresh clone verified |
 |---|---:|---:|---:|
-| Schema 6 with upgraded main | 0.307 s | 0.896 s | 1.388 s |
-| Pre-upgrade schema 5 with original main | 0.248 s | 0.776 s | 1.238 s |
+| Schema 6 with upgraded main | 0.094 s | 0.462 s | 0.728 s |
+| Pre-upgrade schema 5 with original main | 0.122 s | 0.502 s | 0.749 s |
 
 Both passed the database, Git integrity and exact ref checks above. The original token worked, repository ID, privacy,
 default branch, closed PR title and head SHA matched, and the retained commit still held its distinct file.
@@ -176,6 +182,7 @@ Both startups kept or reconstructed the PR base ref. Each second clone read the 
 The schema 5 server explicitly refused the restored schema 6 directory before recovery from the earlier copy.
 
 Times are cumulative from starting each local directory copy, including preflight checks, excluding initial backup,
-provisioning and traffic cutover. These were fresh directories on one ext4 filesystem. This single small run covers
-clean shutdown only. It establishes no production recovery objective, snapshot or power-loss guarantee, container
-volume or cross-host recovery, or consumer deployment acceptance (#316/F6).
+provisioning and traffic cutover. The source and backups lived on tmpfs. The two restores used distinct empty
+directories on a fresh anonymous Docker volume. The script checks that the source and restore filesystems differ.
+This single small run covers clean shutdown only. It establishes no production recovery objective, snapshot or
+power-loss guarantee, cross-host recovery or consumer deployment acceptance (#316/F6).
