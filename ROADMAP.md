@@ -882,14 +882,6 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 - **fd secret injection beyond `sc run` (ADR-0052 follow-on).** `sc run
   --secrets-fd N` shipped. Not built: the same mode for `sc ws run` and
   `sc work --with-secrets`, and a stdin variant.
-- **Completion can commit a leftover `.theirs` sidecar after a crash (known
-  limit).** A stopped merge/pick/rebase records the sidecars it wrote in
-  `.sc/CONFLICT_SIDECARS`, and the completing commit leaves them out of the tree
-  and unlinks them. The sweep retires the record before it unlinks, so a crash
-  between the two leaves the scratch file on disk with no record, and a retried
-  `sc commit` would commit it as ordinary content. The opposite order would
-  risk deleting a file the user recreated at that path; closing both needs a
-  journal.
 - **TLS session-resumption knobs (ADR-0042 follow-on).** Not evaluated; a later
   throughput pass if repeated short-lived connections to one host show
   handshake cost.

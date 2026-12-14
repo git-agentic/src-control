@@ -434,6 +434,11 @@ transport-adjacent. The rest, imperatively:
   sidecars it wrote are listed apart in `.sc/CONFLICT_SIDECARS`; abort, `rebase
   --continue` and `sc resolve` remove only those, never a `.theirs` file the stop
   did not write; the completing commit leaves them out of the tree and removes them.
+  Cleanup records pending removals before unlinking (#399). After an interruption,
+  retry the same command. If it reports an ambiguous sidecar, move the named file
+  outside the checkout and retry, repeating for any others. Keep the saved files
+  until you have checked which are yours. Use this version throughout recovery,
+  since older versions can delete replacements. Leave the record intact.
   A stopped-op `sparse set` widen records the files it is writing in
   `.sc/sparse-widen` (local-only like the rest, removed with the spec write or
   the op); abort and completion delete what an interrupted widen laid outside
