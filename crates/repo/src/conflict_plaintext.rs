@@ -101,6 +101,27 @@ pub(crate) fn read_sidecars(layout: &Layout) -> Result<BTreeSet<String>> {
         .collect())
 }
 
+// A crash must not bring back a scratch file after its record is retired.
+// If its parent disappeared too, sync the nearest surviving directory.
+fn sync_removal(full: &std::path::Path) -> Result<()> {
+    for dir in full.ancestors().skip(1) {
+        if crate::worktree::lstat(dir)?.is_some_and(|meta| meta.is_dir()) {
+            return Ok(scl_core::fsutil::fsync_dir(dir)?);
+        }
+    }
+    Err(std::io::Error::other("missing sidecar parent").into())
+}
+
+fn sidecar_file(layout: &Layout, rel: &str) -> Result<std::path::PathBuf> {
+    let full = crate::worktree::safe_join(&layout.root, rel)?;
+    if crate::worktree::under_symlink(&layout.root, rel) {
+        return Err(crate::Error::InvalidArgument(format!(
+            "blocked sidecar parent for {rel}"
+        )));
+    }
+    Ok(full)
+}
+
 /// Sweep a stop, or just one path for resolve. A double NUL separates
 /// untouched paths from those whose unlink may have happened (#399).
 /// No valid path is empty. Old, single-NUL records have no pending paths.
@@ -114,12 +135,16 @@ pub(crate) fn sweep_sidecars(
     for rel in pending.split('\0').filter(|p| !p.is_empty()) {
         // Even identical bytes could be a newly created file. Never unlink
         // a second time when the first outcome is unknown.
-        let full = crate::worktree::safe_join(&layout.root, rel)?;
-        if !tracked(rel) && crate::worktree::lstat(&full)?.is_some() {
+        if tracked(rel) {
+            continue;
+        }
+        let full = sidecar_file(layout, rel)?;
+        if crate::worktree::lstat(&full)?.is_some() {
             return Err(crate::Error::InvalidArgument(format!(
                 "interrupted sidecar cleanup: move {rel} aside and retry"
             )));
         }
+        sync_removal(&full)?;
     }
 
     let mut keep = Vec::new();
@@ -139,21 +164,23 @@ pub(crate) fn sweep_sidecars(
         #[cfg(test)]
         interrupt(false)?;
         for (i, rel) in remove.iter().enumerate() {
-            let full = crate::worktree::safe_join(&layout.root, rel)?;
-            if crate::worktree::under_symlink(&layout.root, rel) {
-                return Err(crate::Error::InvalidArgument(format!(
-                    "blocked sidecar parent for {rel}"
-                )));
-            }
-            if let Err(e) = remove_if_present(&full) {
-                // A known failure leaves the unswept suffix retryable. If
-                // this write fails the pending record still protects it.
-                keep.extend_from_slice(&remove[i..]);
-                write_sidecars(layout, &keep)?;
-                return Err(e);
-            }
+            let removed = sidecar_file(layout, rel).and_then(|full| {
+                remove_if_present(&full)?;
+                Ok(full)
+            });
+            let full = match removed {
+                Ok(full) => full,
+                Err(e) => {
+                    // A known failure leaves the unswept suffix retryable. If
+                    // this write fails the pending record still protects it.
+                    keep.extend_from_slice(&remove[i..]);
+                    write_sidecars(layout, &keep)?;
+                    return Err(e);
+                }
+            };
             #[cfg(test)]
             interrupt(true)?;
+            sync_removal(&full)?;
         }
     }
     write_sidecars(layout, &keep)
@@ -176,6 +203,29 @@ fn interrupt(after_unlink: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_parent_leaves_unattempted_sidecars_retryable() {
+        let root = std::env::temp_dir().join(format!("scl-blocked-sidecar-{}", std::process::id()));
+        let layout = Layout::at(&root);
+        std::fs::create_dir_all(&layout.dot_sc).unwrap();
+        let paths = ["dir/a.theirs".to_owned(), "b.theirs".to_owned()];
+        write_sidecars(&layout, &paths).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.theirs"), b"scratch").unwrap();
+        std::fs::write(root.join("b.theirs"), b"scratch").unwrap();
+        std::os::unix::fs::symlink("real", root.join("dir")).unwrap();
+        sweep_sidecars(&layout, None, &mut |_| false).unwrap_err();
+        std::fs::remove_file(root.join("dir")).unwrap();
+        std::fs::rename(root.join("real"), root.join("dir")).unwrap();
+        sweep_sidecars(&layout, None, &mut |_| false).unwrap();
+        for path in paths {
+            assert!(!root.join(path).exists());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
 
     #[test]
     fn interrupted_resolve_keeps_other_sidecars_and_respects_restored_files() {
