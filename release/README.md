@@ -1,0 +1,70 @@
+# Linux candidate rehearsal
+
+The initial candidate target is Ubuntu 24.04 x86-64, GNU libc, for the raw
+`sc` executable and the native Tauri `.deb`. No other OS or architecture is
+qualified here. In particular the macOS dev bundle is outside this matrix.
+
+1. Dispatch **stage Linux candidates** on main with the reviewed 40-character
+   main SHA. A moved branch fails the dispatch check. The hosted runner uses
+   the pinned Rust toolchain, locked Cargo builds and npm ci. It stages the
+   versioned CLI and package, two target-specific Rust CycloneDX inventories,
+   the frontend lockfile inventory and their SHA-256 checksums in
+   `provenance.json`. The desktop SBOM adds the actual deb payload files,
+   including Tauri’s GStreamer plugin. These are inventories with build inputs,
+   not measurements of linked or tree-shaken code.
+2. Require a successful run. Inspect the CLI checkout, independent residue and
+   switch checks, browser CSP check and installed application picker checks.
+   Download the **unsigned** artifact from that run to an empty directory.
+   Compare the archive digest with the Actions upload digest before extracting.
+   Record the run URL, artifact ID, archive digest and revision independently.
+   Never sign an arbitrary supplied directory.
+3. On a trusted Linux workstation with Python 3.11+ and OpenSSH, use a clean
+   checkout of the reviewed revision. Set `DIR` to the extracted directory,
+   `SHA` to the independently reviewed commit, `KEY` to the authorized offline
+   signer and `TRUST` to an independently distributed allowed-signers file
+   containing `release ssh-ed25519 <public-key>`. Keep these outside the artifact.
+   Without a designated signer and trusted public key, stop at unsigned staging.
+
+   ```bash
+   python3 release/candidate.py sign "$DIR" "$SHA" --key "$KEY" --allowed-signers "$TRUST"
+   python3 release/candidate.py verify "$DIR" "$SHA" --allowed-signers "$TRUST"
+   ```
+
+   Keep the resulting detached `provenance.json.sig` beside the manifest.
+   Verification checks the release principal and namespace, source revision,
+   lockfile hashes, expected filenames, SBOM identities, versions and bytes.
+   Use only the listed files. On a disposable copy append one byte to the CLI,
+   rerun verify and require a checksum failure. Repeat with the package and
+   signature. Discard the copies. CI rehearses these failure modes with an
+   isolated test key. The maintainer signature authenticates the inventory.
+   Builder-issued SLSA provenance, reproducibility and publication remain open
+   under T-24.
+
+## Packaged application gate
+
+**Open blocker:** Under Xvfb the installed application opened the native picker
+and Escape dismissed it. Neither Enter nor Tab then Enter reopened it. CI
+checks first open and dismissal only. Require interactive confirmation of
+reopening before qualification.
+
+On a fresh target VM verify the original download again before executing
+anything. Install the exact verified deb with apt, install the matching CLI
+with mode 0755, and run `bash release/desktop-tour.sh /absolute/path/to/sc`
+as an ordinary desktop user. The script builds temporary repositories, prints
+their location and launches the installed application. Close it to clean up.
+
+| Interaction | Required observation |
+| --- | --- |
+| Enter, Escape, Tab, Enter | Native picker cancels and reopens without losing the current view. |
+| Open history | 1,000 snapshots. Arrow keys move selection, counter and diff update. Record load and navigation times. |
+| Switch to partial | Included counter opens, outside.txt is unavailable. No stale full-repository content. |
+| Switch to readonly | History and public file open without writable repository access. |
+| Switch to sealed | locked/note and its diff stay locked. The embargo branch exposes no private file, history or message. |
+
+Record tester, date, OS/WebKit versions, package and CLI digests, SSH signer
+fingerprint, signature verification output, negative controls and per-row
+observations with the run evidence. Record the deb as unsigned at package
+level and Apple notarization as inapplicable on Linux. No native package
+signature, repository signature, notarization or live qualification follows
+from the CI smoke. Missing evidence or a failed row blocks release. This
+workflow never publishes.
