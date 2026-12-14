@@ -173,7 +173,7 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::
 pub(crate) use scl_vfs::apply_file_mode;
 
 #[cfg(unix)]
-fn file_mode(path: &Path) -> FileMode {
+pub(crate) fn file_mode(path: &Path) -> FileMode {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(path) {
         Ok(m) if m.permissions().mode() & 0o111 != 0 => FileMode::EXEC,
@@ -181,7 +181,7 @@ fn file_mode(path: &Path) -> FileMode {
     }
 }
 #[cfg(not(unix))]
-fn file_mode(_path: &Path) -> FileMode {
+pub(crate) fn file_mode(_path: &Path) -> FileMode {
     FileMode::FILE
 }
 

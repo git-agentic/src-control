@@ -380,7 +380,10 @@ transport-adjacent. The rest, imperatively:
   `.sc/CONFLICT_SIDECARS` like the public stop (completion leaves sidecars out of
   the sealed tree and removes them), and `merge --abort` needs `--identity` (a
   keyless or non-recipient abort refuses, leaving the stop intact) and restores
-  the private tip's checkout (#246).
+  the private tip's checkout (#246). Abort replays the merge in memory to
+  check ownership (#398). Move edited tracked files, recreated files and
+  changed sidecars aside before retrying. Edited additions stay on disk and
+  are reported. Use an identity that can read the stop's protected content.
   `sc branch revoke` rotates the KEK but a recipient who already fetched keeps
   the old manifest (rotation ≠ erasure). **Keep identity files outside the
   working tree** — a key committed under a private branch is sealed in and
@@ -457,7 +460,10 @@ transport-adjacent. The rest, imperatively:
   directory onto an untracked or ignored one** (`refuse_untracked_overwrite`); move it
   away and retry. A directory holding only tracked files is not such a case: a file/directory change at one path crosses switch, undo, abort and `--continue`, and the emptied directories are cleared (#247). `materialize` checks every such directory before its first removal, so a refusal changes nothing and an abort stays retryable; a forward op also refuses a user's empty directory there (it cannot tell it from a husk), while `materialize` itself prunes empty ones. (On a case-insensitive checkout, replacing `foo/a` with a file `Foo` is refused: the check does not follow the case alias. Fail-closed.) On a sparse checkout the same holds for a path the result adds
   outside the view (a later commit would take the user's file instead, #248); there any directory at the path refuses, tracked contents or not.
-  Merging into an unborn branch and the conflict stop of a merge into a private branch are not guarded (except that a private stop refuses a `.theirs` sidecar that would land on an existing file, and every `materialize`, unborn merge included, refuses a path with a symlink among its parent directories).
+  A private conflict stop checks additions without allowing case aliases and
+  refuses occupied sidecar paths. Private abort checks even conflict files
+  and sidecars before writing (#398). Unborn merges still lack the addition
+  check. Every `materialize` refuses symlinks in parent directories.
 - **A snapshot never holds a path as both a file and a directory (#278).** The
   tree builders (`scl_vfs::Repo::build_root`, and `private::build_tree_objects` for private branches) refuse it with
   `FileDirCollision { file, child }` before writing any tree. It matters because
