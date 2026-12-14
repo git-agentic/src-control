@@ -1,9 +1,9 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "./api";
 import { App } from "./App";
-import type { RepositoryOverview, SnapshotDetails, SnapshotNode } from "./model";
+import type { FileChangeView, FileView, HistoryView, RepositoryOverview, SnapshotDetails, SnapshotNode } from "./model";
 
 const overview: RepositoryOverview = {
   root: "/work/src-control",
@@ -226,7 +226,7 @@ describe("desktop repository flow", () => {
       snapshotDetails: vi.fn().mockResolvedValue(twoChanges),
       compareFirstParent: vi.fn().mockImplementation((_snapshotId: string, path: string) => path === "config/old.env"
         ? oldResponse
-        : Promise.resolve({ path, kind: "modified", after: { state: "text", text: "new content", size: 11 } })),
+        : Promise.resolve({ path, kind: "modified", before: text("old content"), after: text("new content") })),
     });
     const user = userEvent.setup();
     render(<App api={desktop} />);
@@ -234,11 +234,10 @@ describe("desktop repository flow", () => {
     await user.click(await screen.findByRole("tab", { name: /changes/i }));
     await user.click(screen.getByRole("button", { name: /config\/old.env/i }));
     await user.click(screen.getByRole("button", { name: /src\/new.ts/i }));
-    await waitFor(() => expect(screen.getByRole("button", { name: /src\/new.ts/i })).toHaveAttribute("data-selected"));
-
-    resolveOld({ path: "config/old.env", kind: "protected", after: { state: "protected_locked" } });
-
-    await waitFor(() => expect(screen.getByRole("button", { name: /src\/new.ts/i })).toHaveAttribute("data-selected"));
+    expect(screen.getByTestId("diff")).toHaveTextContent("old content→new content");
+    await act(async () => resolveOld({ path: "config/old.env", kind: "protected", after: { state: "protected_locked" } }));
+    expect(screen.getByTestId("diff")).toHaveTextContent("old content→new content");
+    expect(screen.getByRole("button", { name: /src\/new.ts/i })).toHaveAttribute("data-selected");
     expect(screen.queryByText(/protected change/i)).not.toBeInTheDocument();
   });
 
@@ -277,5 +276,205 @@ describe("desktop repository flow", () => {
     expect(screen.getByText(/12 sealed objects · 2 recipients/i)).toBeInTheDocument();
     expect(screen.getByText(/opaque by design/i)).toBeInTheDocument();
     expect(desktop.snapshotDetails).not.toHaveBeenCalled();
+  });
+});
+
+vi.mock("./components/RepositoryTree", () => ({
+  RepositoryTree: ({ onSelect }: { onSelect(path: string): void }) =>
+    ["one", "two"].map(path => <button key={path} onClick={() => onSelect(path)}>{path}</button>),
+}));
+
+vi.mock("@pierre/diffs/react", () => ({
+  File: ({ file }: { file: { contents: string } }) => <pre>{file.contents}</pre>,
+  MultiFileDiff: ({ oldFile, newFile }: Record<string, { contents: string }>) =>
+    <pre data-testid="diff">{oldFile.contents}→{newFile.contents}</pre>,
+}));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+const parent = { ...snapshot, id: snapshot.parents[0], message: "Earlier snapshot", parents: [] };
+const text = (value: string) => ({ state: "text" as const, text: value, size: value.length });
+const click = (user: ReturnType<typeof userEvent.setup>, name: string) =>
+  user.click(screen.getByRole("button", { name }));
+const tab = (user: ReturnType<typeof userEvent.setup>, name: string) =>
+  user.click(screen.getByRole("tab", { name }));
+
+async function browse(overrides: Partial<DesktopApi>) {
+  const user = userEvent.setup();
+  const desktop = api({
+    selectReference: vi.fn().mockResolvedValue({ reference: overview.references[0], snapshots: [snapshot, parent] }),
+    ...overrides,
+  });
+  render(<App api={desktop} autoOpen />);
+  await screen.findByRole("tab", { name: "files" });
+  return user;
+}
+
+describe("selection lifetime", () => {
+  it("restores keyboard focus after a cancelled picker", async () => {
+    const picker = deferred<null>();
+    const chooseRepository = vi.fn().mockReturnValueOnce(picker.promise).mockResolvedValue(overview);
+    const user = userEvent.setup();
+    render(<App api={api({ chooseRepository })} />);
+    const open = screen.getByRole("button");
+    await user.keyboard("{Enter}");
+    open.blur();
+    await act(async () => picker.resolve(null));
+    expect(open).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText(overview.root)).toBeInTheDocument();
+  });
+
+  it("allows one picker, keeps the repository on cancel or failure and accepts its replacement", async () => {
+    const picker = deferred<RepositoryOverview>();
+    const chooseRepository = vi.fn().mockResolvedValueOnce(overview).mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("Cannot open")).mockReturnValueOnce(picker.promise);
+    const user = await browse({ chooseRepository });
+    await click(user, "Open…");
+    expect(screen.getByText(snapshot.id)).toBeInTheDocument();
+    await click(user, "Open…");
+    expect(screen.getByRole("alert")).toHaveTextContent("Cannot open");
+    expect(screen.getByText(overview.root)).toBeInTheDocument();
+    await click(user, "Open…");
+    await click(user, "Open…");
+    expect(chooseRepository).toHaveBeenCalledTimes(4);
+    await act(async () => picker.resolve({ ...overview, root: "/new", references: [] }));
+    expect(screen.getByText("/new")).toBeInTheDocument();
+    expect(screen.queryByText(snapshot.id)).toBeNull();
+  });
+
+  it("invalidates pending details even if the new repository has no references", async () => {
+    const pending = deferred<SnapshotDetails>();
+    const user = await browse({
+      chooseRepository: vi.fn().mockResolvedValueOnce(overview).mockResolvedValue({ ...overview, root: "/empty", references: [] }),
+      snapshotDetails: vi.fn().mockResolvedValueOnce(details).mockReturnValue(pending.promise),
+    });
+    await user.click(screen.getByRole("option", { name: /Earlier/ }));
+    await click(user, "Open…");
+    await act(async () => pending.resolve({ ...details, snapshot: parent }));
+    expect(screen.getByText("/empty")).toBeInTheDocument();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("removes the previous tree immediately and ignores a late preview across snapshots", async () => {
+    const next = deferred<SnapshotDetails>();
+    const old = deferred<FileView>();
+    const readFile = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValue({ path: "one", content: text("fresh") });
+    const user = await browse({ readFile, snapshotDetails: vi.fn().mockResolvedValueOnce(details).mockReturnValue(next.promise) });
+    await tab(user, "files");
+    await click(user, "one");
+    await user.click(screen.getByRole("option", { name: /Earlier/ }));
+    expect(screen.queryByRole("button", { name: "one" })).toBeNull();
+    await act(async () => next.resolve({ ...details, snapshot: parent }));
+    await act(async () => old.resolve({ path: "one", content: text("stale") }));
+    expect(screen.queryByText("stale")).toBeNull();
+    await click(user, "one");
+    expect(readFile).toHaveBeenLastCalledWith(parent.id, "one");
+    expect(screen.getByText("fresh")).toBeInTheDocument();
+  });
+
+  it("clears the last file on selection, failure and tab switches, even in reverse order", async () => {
+    const slow = deferred<FileView>();
+    const failed = deferred<FileView>();
+    const late = deferred<FileView>();
+    const readFile = vi.fn().mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce({ path: "two", content: text("latest") })
+      .mockReturnValueOnce(failed.promise).mockReturnValueOnce(late.promise);
+    const user = await browse({ readFile });
+    await tab(user, "files");
+    await click(user, "one");
+    await click(user, "two");
+    await act(async () => slow.resolve({ path: "one", content: text("obsolete") }));
+    expect(screen.getByText("latest")).toBeInTheDocument();
+    await click(user, "one");
+    expect(screen.queryByText("latest")).toBeNull();
+    await act(async () => failed.reject(new Error("Missing file")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Missing file");
+    await click(user, "two");
+    await tab(user, "changes");
+    await tab(user, "files");
+    await act(async () => late.reject(new Error("obsolete")));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("drops history and pending previews when switching references", async () => {
+    const late = deferred<FileView>();
+    const history = deferred<HistoryView>();
+    const other = { ...overview.references[0], id: "local:other", name: "other", current: false };
+    const user = await browse({
+      chooseRepository: async () => ({ ...overview, references: [...overview.references, other] }),
+      selectReference: vi.fn().mockResolvedValueOnce({ reference: overview.references[0], snapshots: [snapshot] }).mockReturnValue(history.promise),
+      readFile: () => late.promise,
+    });
+    await tab(user, "files");
+    await click(user, "one");
+    await click(user, "other");
+    expect(screen.queryByRole("option")).toBeNull();
+    await act(async () => history.resolve({ reference: other, snapshots: [] }));
+    await act(async () => late.reject(new Error("obsolete")));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("comparison previews", () => {
+  it("describes an empty root without referring to a parent", async () => {
+    const user = await browse({
+      selectReference: async () => ({ reference: overview.references[0], snapshots: [parent] }),
+      snapshotDetails: async () => ({
+        snapshot: parent, tree: [], comparison: { snapshotId: parent.id, changes: [] },
+      }),
+    });
+    await tab(user, "changes");
+    expect(screen.getByText(/root snapshot contains no files/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("diff")).toBeNull();
+  });
+
+  it("does not render a summary or a failed request as an empty diff", async () => {
+    const pending = deferred<FileChangeView>();
+    const user = await browse({ compareFirstParent: () => pending.promise });
+    await tab(user, "changes");
+    await user.click(screen.getByRole("button", { name: /release.env/ }));
+    expect(screen.getByRole("status")).toHaveTextContent(/loading/i);
+    expect(screen.queryByTestId("diff")).toBeNull();
+    await act(async () => pending.reject(new Error("Missing object")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Missing object");
+    expect(screen.queryByText("Protected change")).toBeNull();
+    expect(screen.queryByTestId("diff")).toBeNull();
+  });
+
+  const path = "example.txt";
+  it.each<[string, FileChangeView, string]>([
+    ["root", { path, kind: "added", after: text("new") }, "→new"],
+    ["addition", { path, kind: "added", after: text("new") }, "→new"],
+    ["deletion", { path, kind: "deleted", before: text("old") }, "old→"],
+    ["edit", { path, kind: "modified", before: text("old"), after: text("new") }, "old→new"],
+    ["empty addition", { path, kind: "added", after: text("") }, "Empty file added"],
+    ["empty deletion", { path, kind: "deleted", before: text("") }, "Empty file deleted"],
+    ["mode only", { path, kind: "modified", before: text("same"), after: text("same") }, "No text changes"],
+    ["missing side", { path, kind: "modified", after: text("new") }, "Change unavailable"],
+    ["unavailable", { path, kind: "added", after: { state: "unavailable", reason: "offline" } }, "offline"],
+    ["binary", { path, kind: "deleted", before: { state: "binary", size: 2 } }, "Binary change"],
+    ["oversized", { path, kind: "added", after: { state: "too_large", size: 10000000 } }, "Change is too large to display"],
+  ])("renders %s", async (label, change, expected) => {
+    const node = label === "root" ? parent : snapshot;
+    const compareFirstParent = vi.fn().mockResolvedValue(change);
+    const user = await browse({
+      selectReference: async () => ({ reference: overview.references[0], snapshots: [node] }),
+      snapshotDetails: async () => ({ ...details, snapshot: node, comparison: {
+        snapshotId: node.id, parentId: node.parents[0], changes: [{ path, kind: change.kind }],
+      } }),
+      compareFirstParent,
+    });
+    await tab(user, "changes");
+    await user.click(screen.getByRole("button", { name: /example.txt/ }));
+    expect(compareFirstParent).toHaveBeenCalledWith(node.id, path);
+    expect(screen.getByText(expected)).toBeInTheDocument();
+    if (!expected.includes("→")) expect(screen.queryByTestId("diff")).toBeNull();
   });
 });
