@@ -15,6 +15,7 @@ pub struct Inspection {
     layout: Layout,
     store: RefCell<Store>,
     missing: RefCell<HashSet<ObjectId>>,
+    signatures: RefCell<signatures::SignatureLookup>,
 }
 
 impl Inspection {
@@ -42,6 +43,7 @@ impl Inspection {
                 layout,
                 store: RefCell::new(store),
                 missing: RefCell::default(),
+                signatures: RefCell::default(),
             };
             let value = read(&inspection)?;
             // Serve can add loose blobs before it locks the indexes. Reject
@@ -106,6 +108,13 @@ impl Inspection {
         crate::worktree::tree_file_entries_with_perms(&mut self.store.borrow_mut(), root)
     }
 
+    /// Look up one file without visiting sibling subtrees. As with `files`,
+    /// a missing tree is NotFound even on a partial clone, never a deletion.
+    pub fn file(&self, root: ObjectId, path: &str) -> Result<Option<(ObjectId, FileMode, u8)>> {
+        crate::worktree::check_tree_entry_path(path)?;
+        crate::worktree::tree_entry_at(&mut self.store.borrow_mut(), root, path, false)
+    }
+
     /// Return attachment metadata only when no pending decision could change it.
     pub fn transcripts(&self) -> Result<Vec<(ObjectId, ObjectId)>> {
         if self.layout.transcript_pending_path().try_exists()? {
@@ -125,7 +134,11 @@ impl Inspection {
         {
             return Err(Error::UnsupportedProvenance);
         }
-        let sigs = signatures::signatures_for(&self.layout, &mut self.store.borrow_mut(), id)?;
+        let sigs = self.signatures.borrow_mut().signatures_for(
+            &self.layout,
+            &mut self.store.borrow_mut(),
+            id,
+        )?;
         Ok(signatures::status_from(
             &sigs,
             id,
