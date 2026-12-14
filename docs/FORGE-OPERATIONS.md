@@ -125,11 +125,57 @@ behaves like any killed git process (the transfer fails, the next maintenance pa
 
 ## Backup and restore
 
-State is `/data/forge.db` (SQLite, WAL) and `/data/repos/<id>.git`. Take them together: stop the server (or take a filesystem
-snapshot of the volume) so the database and the repositories are from the same moment. A restore starts the server, which
-reconciles rows and directories (creates, deletes, pull-request retention refs). Not tested end to end.
+1. Block new traffic and admin writes, send SIGTERM and wait for a clean exit. Keep all writers stopped through the copy.
+   Record the binary revision, schema (`PRAGMA user_version`) and each bare repository's `git show-ref` output.
+2. Copy the **whole** data directory as one generation, including `forge.db`, any SQLite WAL and sidecars, and
+   `repos/<id>.git` with hidden refs. Preserve ownership and permissions. Protect the backup like the original data.
+   A Git mirror alone misses private retention refs and database metadata.
+3. Restore that generation to an empty volume writable by the service user. Keep the backup untouched. Before startup,
+   compare the refs and schema, run SQLite `PRAGMA integrity_check` (expect `ok`) and `PRAGMA foreign_key_check`
+   (expect no rows), and run `git fsck --full` in each bare repository.
+4. Start one matching binary with ingress still fenced. Startup reconciles creates, deletes and PR refs. Check logs,
+   `/api/healthz`, repository metadata and a PR whose source branch was deleted. Verify its retained head and contents.
+   Clone over smart HTTP, compare branches, tags and file contents, push a designated test branch in a scratch repo,
+   restart and clone again to confirm persistence. Investigate discrepancies before reopening traffic.
 
 ## Upgrades
 
-Migrations run forward at start and are never undone; keep a backup before upgrading. The hooks directory is rewritten at every
-start. Do not run two versions against one data directory.
+Take the stopped backup above before upgrading and keep the old binary. Start the new binary alone and check the new
+schema and recovered state before admitting writes. Startup rewrites hooks and migrates forward only. For rollback, stop
+the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
+Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
+
+### Local rehearsal (#408, 2026-12-14)
+
+Both `scl-forge` 0.1.0 debug builds used Rust 1.96.1 on Linux x86_64, Git 2.53.0 and Python 3.14.4.
+To repeat, use separate source exports of `220e9db632c0ce3d472a5833ea247d6f072821b7` (schema 5, before #335)
+and `5ed0abe12e0788f7ff29c68a33f680d4630c2a7c` (schema 6) in `old/` and `current/`. Include each revision's
+locked workspace and the old vendored patch. Run the following in a disposable directory with the
+[rehearsal script](../crates/forge/tests/recovery.py) from this change in `current/crates/forge/tests/`.
+
+```sh
+(cd old && cargo build --locked -p scl-forge && cp target/debug/sc-forge ../old-forge)
+(cd current && cargo build --locked -p scl-forge && cp target/debug/sc-forge ../current-forge)
+TMPDIR="$PWD" python3 current/crates/forge/tests/recovery.py ./old-forge ./current-forge
+```
+
+The script used loopback servers and one private repo. It pushed `main` and tag `v1` at `ac5d3355d502`, opened PR #1
+and deleted its topic branch. The stopped schema 5 copy retained `refs/forge/pull/1/head` at `bda7a4d177ac`.
+Starting schema 6 on the original populated directory added `repos.pull_floor = 0` and reconciled the PR base ref
+at `ac5d3355d502`. A push moved only `main` to `363af6c37a19`. The script stopped the server, copied the entire
+directory again and removed the original before either restore.
+
+| Generation restored | Healthy | Push confirmed by ls-remote | Restart and fresh clone verified |
+|---|---:|---:|---:|
+| Schema 6 with upgraded main | 0.307 s | 0.896 s | 1.388 s |
+| Pre-upgrade schema 5 with original main | 0.248 s | 0.776 s | 1.238 s |
+
+Both passed the database, Git integrity and exact ref checks above. The original token worked, repository ID, privacy,
+default branch, closed PR title and head SHA matched, and the retained commit still held its distinct file.
+Both startups kept or reconstructed the PR base ref. Each second clone read the new probe commit and file.
+The schema 5 server explicitly refused the restored schema 6 directory before recovery from the earlier copy.
+
+Times are cumulative from starting each local directory copy, including preflight checks, excluding initial backup,
+provisioning and traffic cutover. These were fresh directories on one ext4 filesystem. This single small run covers
+clean shutdown only. It establishes no production recovery objective, snapshot or power-loss guarantee, container
+volume or cross-host recovery, or consumer deployment acceptance (#316/F6).
