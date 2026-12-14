@@ -1,0 +1,147 @@
+# Upgrading an sc repository
+
+Only [main receives security fixes](../SECURITY.md#supported-versions).
+There is no tagged release upgrade guarantee. The supported scope for this
+pre-release rehearsal is a direct upgrade from the exact source snapshots
+below for the cases listed, with all writers stopped. No other source range
+or in-place downgrade is supported.
+
+## Before changing binaries
+
+1. Record each binary's build revision and checksum, branch tips, `sc status`,
+   `sc ws list` where available and `sc verify` for signed history. Keep the
+   old binaries. Finish active operations with the original build if possible.
+   Save uncommitted edits and conflict resolutions separately before any abort.
+2. Stop writers, scheduled GC, agents and servers. Take a consistent backup of
+   each entire checkout including hidden files, `.sc`, dirty files and session
+   directories, preserving permissions and links. Back up serve homes and
+   backing stores together. Keep identities outside the checkout, backed up
+   separately and securely. A clone omits local state. A partial repository
+   also needs its promisor to recover omitted content.
+3. Rehearse on isolated copies with matching copies of remotes. Even opening
+   a repository can import signatures. Upgrade all clients and servers
+   together, including the remote `sc` invoked by SSH. Wire v6 requires an
+   exact match. Never mix writers across the #264 directory bucket locking
+   change. Check tips, status, signatures, workspace edits and protected and
+   private reads with the intended identity before resuming writes or GC.
+   Review recipients before accepting them for a new seal (ADR-0059).
+
+## Recovery
+
+On a handshake mismatch, align both peers and retry. For a stopped merge
+or rebase, inspect `sc conflicts`, resolve the files, then use `sc commit -m
+"resolved"` or `sc rebase --continue`, respectively. For an unfinished
+refresh, restore write access and rerun `sc ws refresh` (add `--session NAME`
+for a named session) with a refresh-capable build before harvest. Keep the
+manifest. For missing partial content, reconnect the matching origin and
+use `sc backfill --all` before disabling sparse checkout.
+
+If validation fails, stop all access again. Quarantine the upgraded copies,
+including any new edits. Restore the complete pre-upgrade backup to empty
+locations with the original paths and permissions, restore matching peers
+and binaries, and repeat the recorded checks before reopening. Changes
+since backup need separate reconciliation. **Never run old GC on upgraded
+data.** Pre-ADR-0056 GC can lose named bases, pre-#257 GC can sweep v2-only
+signatures, and pre-refresh readers cannot parse an unfinished base.
+
+## Measured scope, 2026-12-14
+
+The candidate was source commit `5ed0abe12e0788f7ff29c68a33f680d4630c2a7c`.
+Each row passed twice on separate extractions of the same pre-upgrade backup,
+first with the candidate, then with the original writer after restore.
+
+| Historical writer | Cases and observed outcomes |
+| --- | --- |
+| `f79af5fda283e22224aa6983361f581801ec86d3` (v5, before named sessions) | GC followed by unnamed harvest landed the original dirty edit. |
+| `a1332ddcffa64444186b72f4faae0db71b256d80` (v6, parent of b27236c) | The candidate imported the legacy signature into v2. Both runs verified two trusted commits after signing again and collecting garbage. Keyless checkout omitted protected content. Keyed switches read the protected and private bytes. |
+| Same a1332dd | A filtered clone reported a gap, backfilled and widened. A full sparse clone read the omitted path without backfill and widened. Both restored the expected bytes. |
+| Same a1332dd | Named harvest landed the edit after GC trimmed the amended-away base from the oplog. Public merge and rebase conflict stops retained their conflict lists, completed with resolved content and cleared the stops. |
+| `3055da8e25a2ef3248beb653ba59f1e8f826cce8` (v6, refresh) | A denied write to workspace 2 after workspace 1 advanced left a real unfinished refresh. Harvest refused. After GC, refresh resumed, both checkouts advanced and harvest retained the dirty edit. |
+
+The native SSH transport ran over a local `SC_SSH` stand-in invoking the
+selected server's `sc serve --stdio`. Each success checked checkout bytes.
+Each refusal required exit 1, the exact unsupported-version diagnostic
+naming both versions and no checked-out file.
+
+| Client ↓ / server → | f79af5f v5 | a1332dd v6 | 5ed0abe v6 |
+| --- | --- | --- | --- |
+| f79af5f v5 | cloned | refused | refused |
+| a1332dd v6 | refused | cloned | cloned |
+| 5ed0abe v6 | refused | cloned | cloned |
+
+| Platform | Result |
+| --- | --- |
+| Ubuntu 26.04.1 x86_64, local disk, Rust 1.96.1, Python 3.14.4 | Passed, locked debug builds with debug info disabled |
+| macOS, Windows, other Linux targets and architectures | Skipped |
+
+Tagged installers and staged release binaries were unavailable and remain
+unqualified. Regenerating a separate backup also passed. As a negative
+control, supplying a1332dd as the candidate failed the v2 index assertion
+even though it speaks wire v6.
+
+No evidence here for other wire versions, real SSH authentication, HTTP/TLS,
+bucket recovery, desktop clients, private conflict aborts, arbitrary crashes
+or concurrent writers. The merge and rebase stops are ordinary conflict
+stops. The refresh interruption is an I/O failure, not a power cut.
+
+## Repeat the rehearsal
+
+Use the trusted [fixture](../demo/upgrade.tar.gz) and [driver](../demo/upgrade.py)
+as a non-root user on Linux with Python 3.12+ and a local writable filesystem.
+The archive contains disposable synthetic key material. Never reuse it.
+The driver sets an isolated home, supplies only its own local endpoint,
+and removes the temporary trees. It normalizes tar owner metadata and the
+absolute workspace `dir` prefixes to `/fixture` for storage, then binds those
+prefixes to each extraction. Objects, operation state and signatures come
+from the historical CLIs. Never run these commands against your own data.
+
+From the source checkout, export the four revisions and transfer the inputs
+to a fresh directory. Use the full revisions above if abbreviations become
+ambiguous.
+
+```bash
+set -euo pipefail
+inputs=$(mktemp -d)
+for rev in f79af5f a1332dd 3055da8 5ed0abe; do
+  git archive --prefix="$rev/" "$rev" > "$inputs/$rev.tar"
+done
+cp demo/upgrade.{py,tar.gz} "$inputs/"
+remote=$(ssh -o ClearAllForwardings=yes agent-runner 'mktemp -d "$HOME/sc409.XXXXXXXX"')
+rsync -a -e "ssh -o ClearAllForwardings=yes" "$inputs/" "agent-runner:$remote/"
+echo "$remote"
+ssh -o ClearAllForwardings=yes agent-runner
+```
+
+In the printed directory on the runner, build each revision with its own
+target directory. Sharing a Cargo target between archives of the same
+package versions can silently reuse the wrong executable.
+
+```bash
+set -euo pipefail
+source ~/.cargo/env
+export CARGO_PROFILE_DEV_DEBUG=0 TMPDIR="$PWD"
+for rev in f79af5f a1332dd 3055da8 5ed0abe; do
+  tar xf "$rev.tar"
+  (cd "$rev" && CARGO_TARGET_DIR="$PWD/target" cargo build --locked --bin sc)
+  cp "$rev/target/debug/sc" "sc-$rev"
+done
+python3 -I upgrade.py sc-f79af5f sc-a1332dd sc-3055da8 sc-5ed0abe
+```
+
+To check a separately staged executable, replace only the last argument
+with its absolute path. Record its origin and SHA-256, platform, output and
+exit status. Require both passes, the wire outcomes above and exit zero.
+To regenerate and test a separate archive, append `--generate fresh.tar.gz`
+with a new filename. Random keys, timestamps and process IDs vary. Keep
+the original backup for comparisons. Remove the disposable build and
+transfer directories after collecting results.
+
+SHA-256 values for the recorded run (build paths can affect binary hashes)
+
+```text
+4a4b8cd5eb609b816e194ec00b65d5825c0ad81f53c5092d79ba2fa753d5a064  sc-f79af5f
+902746f5e296bd942588e331819c36b686ab76cd7861b7cf10e5a5ea292923ea  sc-a1332dd
+ab375c51efe15e5525cd8f7f90aeaaca09e1da869c3f743af90e9a2104f97fae  sc-3055da8
+b1100c1e058b5b9a5aeb0f3cbb1f223f5bbea299ff54473ced17f48093fdf5a5  sc-5ed0abe
+d6654ee0a295329c6aa457460a428dc70eef779978a2a05645eec03d1db066f1  upgrade.tar.gz
+```
