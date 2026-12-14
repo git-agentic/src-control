@@ -37,6 +37,8 @@ const snapshot: SnapshotNode = {
 const details: SnapshotDetails = {
   snapshot,
   tree: [
+    { path: "one", name: "one", mode: 0o644, contentState: "public_available" },
+    { path: "two", name: "two", mode: 0o644, contentState: "public_available" },
     {
       path: "config/release.env",
       name: "release.env",
@@ -279,9 +281,11 @@ describe("desktop repository flow", () => {
   });
 });
 
-vi.mock("./components/RepositoryTree", () => ({
-  RepositoryTree: ({ onSelect }: { onSelect(path: string): void }) =>
-    ["one", "two"].map(path => <button key={path} onClick={() => onSelect(path)}>{path}</button>),
+vi.mock("@pierre/trees/react", () => ({
+  useFileTree: (options: unknown) => ({ model: options }),
+  FileTree: ({ model }: { model: { onSelectionChange(paths: string[]): void } }) =>
+    ["one", "two", "config/", "clear"].map(path =>
+      <button key={path} onClick={() => model.onSelectionChange(path === "clear" ? [] : [path])}>{path}</button>),
 }));
 
 vi.mock("@pierre/diffs/react", () => ({
@@ -401,6 +405,23 @@ describe("selection lifetime", () => {
     await tab(user, "files");
     await act(async () => late.reject(new Error("obsolete")));
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("clears file previews on folder selection and ignores reads after deselection", async () => {
+    const late = deferred<FileView>();
+    const readFile = vi.fn().mockResolvedValueOnce({ path: "one", content: text("first") })
+      .mockReturnValueOnce(late.promise);
+    const user = await browse({ readFile });
+    await tab(user, "files");
+    await click(user, "one");
+    expect(screen.getByText("first")).toBeInTheDocument();
+    await click(user, "config/");
+    expect(screen.queryByText("first")).toBeNull();
+    await click(user, "two");
+    await click(user, "clear");
+    await act(async () => late.resolve({ path: "two", content: text("stale") }));
+    expect(screen.getByText("Choose a public file to read it.")).toBeInTheDocument();
+    expect(readFile).toHaveBeenCalledTimes(2);
   });
 
   it("drops history and pending previews when switching references", async () => {

@@ -238,8 +238,12 @@ function PreviewBrowser({ api, details, tab }: {
   const sequence = useRef(0);
   const snapshotId = details.snapshot.id;
 
-  async function select(path: string) {
+  async function select(path: string | null) {
     const request = ++sequence.current;
+    if (path === null) {
+      setPreview(null);
+      return;
+    }
     setPreview({ state: "pending", path });
     try {
       const value = tab === "files"
