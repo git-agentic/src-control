@@ -242,7 +242,7 @@ pub fn unwrap_dek_with(
 // ---- internals -------------------------------------------------------------
 
 fn wrap_dek<R: RngCore + CryptoRng>(dek: &[u8], recipient: &PublicKey, rng: &mut R) -> WrappedKey {
-    let ephemeral = x25519_dalek::StaticSecret::random_from_rng(&mut *rng);
+    let ephemeral = crate::key::random_static_secret(rng);
     let ephemeral_pub = x25519_dalek::PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(recipient.inner());
 
@@ -330,6 +330,27 @@ mod tests {
 
     fn rng(seed: u64) -> ChaCha20Rng {
         ChaCha20Rng::seed_from_u64(seed)
+    }
+
+    #[test]
+    fn x25519_dalek_2_identity_and_wrap_are_byte_stable() {
+        // Generated with x25519-dalek 2.0.1 and the same deterministic RNGs.
+        let (sk, pk) = generate_keypair_with_rng(&mut rng(1));
+        assert_eq!(
+            sk.to_key_string(),
+            "scl-sk-9a3744504560639ec670b7a17d492b273e077b0a96bef58ba7760779e544546e"
+        );
+        let wrapped = wrap_dek(&[42; DEK_LEN], &pk, &mut rng(2));
+        assert_eq!(
+            hex::encode(&wrapped.wrapped_dek),
+            concat!(
+                "52cca6438038819fef7230a934ca175235da9a44c20590cc9c2f025194a64328",
+                "2cf8ccb495646e17340d11bb581b17d3180d67443ccd0bdd8de4681bdf246232",
+                "da168f8069a9ae2e9c1e4d0fec41b5a3beb16b043d800f28efb07a93fad01d14",
+                "a6416921126929db"
+            )
+        );
+        assert_eq!(*unwrap_dek_with(&wrapped, &sk).unwrap(), [42; DEK_LEN]);
     }
 
     #[test]
