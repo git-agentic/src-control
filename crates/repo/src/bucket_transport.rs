@@ -3,7 +3,7 @@
 //! See ADR-0046 and docs/superpowers/specs/2026-08-26-wal-bucket-backend-design.md.
 
 use crate::error::{Error, Result};
-use crate::transport::Transport;
+use crate::transport::{ObjectProbe, Transport};
 use crate::walfmt::{
     checkpoint_key, idx_key, log_key, pack_key, Checkpoint, LogEntry, Manifest, RefUpdate, MAX_LIST,
 };
@@ -947,8 +947,17 @@ impl Transport for BucketTransport {
             .ok_or_else(|| Error::Remote("bucket remote is empty (no manifest)".into()))
     }
 
+    fn push_inventory(&mut self, branch: &str) -> Result<(Option<ObjectId>, ObjectProbe<'_>)> {
+        self.refresh()?;
+        let view = self.view.get_mut().as_ref();
+        let tip = view.and_then(|v| v.refs.get(branch).copied());
+        Ok((
+            tip,
+            Box::new(move |id| Ok(view.is_some_and(|v| v.index.contains_key(id)))),
+        ))
+    }
+
     fn has_object(&self, id: &ObjectId) -> Result<bool> {
-        // A push asks once per object; an empty remote needs no re-probe for each.
         let recently_absent = self.view.borrow().is_none()
             && self
                 .absent_at

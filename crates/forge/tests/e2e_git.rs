@@ -1136,7 +1136,11 @@ fn the_hook_binary_fails_closed() {
         let (code, err) = run(id, dir, &line);
         assert_eq!(code, Some(1), "{what}: {err}");
     }
-    assert_eq!(run("x", &s.dir, &ok_line).0, Some(1), "bad id");
+    // The hook rejects a malformed ID before reading stdin. Sending an
+    // update here races its exit and can fail with a broken pipe.
+    let (code, err) = run("x", &s.dir, "");
+    assert_eq!(code, Some(1), "bad id: {err}");
+    assert!(err.contains("FORGE_REPO_ID"), "bad id: {err}");
 }
 
 // ---- streaming and process control, continued ----

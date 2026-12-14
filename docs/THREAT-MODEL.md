@@ -293,11 +293,11 @@ too, not just the src-control-side metadata.
   structure); or plaintext copied elsewhere by another authorized local tool.
   Phase 35 has no identity import or decryption path, so adding either requires
   a new threat-model review rather than widening these commands in place.
-- **"Read-only" means no refs, objects or working-tree files.** Each query
-  briefly takes the repository's single-writer lock, and opening the repository
-  can update derived indexes (`.sc/transcript-drops`, `.sc/transcript-pending`
-  when the trusted-signer set changed, and the one-time import into
-  `.sc/signatures.v2`), best effort; no key material is involved.
+- **Inspection writes no repository files**, including lock files and
+  derived indexes. Shared locks coordinate queries with current writers
+  (ADR-0045). This assumes a local filesystem with advisory locking and
+  excludes older writers and out-of-band edits. The adapter rechecks public
+  reachability per query and declines unresolved provenance.
 
 ## Signed commits & provenance (`sc commit --sign` / `sc verify`) — ADR-0032
 
