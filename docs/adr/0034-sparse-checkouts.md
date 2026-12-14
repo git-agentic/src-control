@@ -330,7 +330,13 @@ every claim below is checked against the shipped code, not the plan.
    (a modify/delete conflict's surviving file included) and sidecars are
    removed without a byte check, as regular files only (a symlink or directory
    there is kept and reported, including by `remove_conflict_plaintext`): the user's edit of them is the resolution abort
-   discards. Recording the decrypted files also changes completion: a recorded protected
+   discards. For sidecars, cleanup first atomically records the batch pending
+   unlink after a double NUL in `CONFLICT_SIDECARS` (#399). Both sections
+   still exclude scratch from completion. On retry a missing pending path is
+   done, a restored tracked file stays, and any other pending file stops cleanup
+   until moved aside. Even identical bytes could belong to a replacement.
+   A reported unlink error returns the failed and remaining paths to the
+   ordinary list for retry. Recording the decrypted files also changes completion: a recorded protected
    path the user deleted during the stop is committed as deleted instead of
    being carried back from a parent (the rule plain files already followed).
    Only a regular file is unlinked as protected plaintext. A forward op still
