@@ -76,40 +76,184 @@ pub(crate) fn write_sidecars(layout: &Layout, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return remove_if_present(&sidecar_path(layout));
     }
-    let tmp = layout.dot_sc.join("CONFLICT_SIDECARS.tmp");
-    std::fs::write(&tmp, paths.join("\0"))?;
-    std::fs::rename(&tmp, sidecar_path(layout))?;
+    save_sidecars(layout, &paths.join("\0"))
+}
+
+fn save_sidecars(layout: &Layout, text: &str) -> Result<()> {
+    scl_core::fsutil::atomic_write_durable(&sidecar_path(layout), text.as_bytes())?;
     Ok(())
 }
 
-/// Drop one sidecar from the record once it has been dealt with, so a file
-/// the user later creates at that path is not mistaken for ours.
-pub(crate) fn retire_sidecar(layout: &Layout, sidecar: &str) -> Result<()> {
-    let mut paths = read_sidecars(layout)?;
-    if paths.remove(sidecar) {
-        write_sidecars(layout, &paths.into_iter().collect::<Vec<_>>())?;
-    }
-    Ok(())
-}
-
-/// The recorded sidecar paths, empty when there is no record. Only the
-/// sidecars a stop actually wrote are listed: a `.theirs` file beside a
-/// conflict that wrote none is the user's own.
-pub(crate) fn read_sidecars(layout: &Layout) -> Result<BTreeSet<String>> {
+fn sidecar_record(layout: &Layout) -> Result<String> {
     match std::fs::read_to_string(sidecar_path(layout)) {
-        Ok(text) => Ok(text
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Both untouched and pending sidecars stay excluded from snapshots.
+pub(crate) fn read_sidecars(layout: &Layout) -> Result<BTreeSet<String>> {
+    Ok(sidecar_record(layout)?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+// A crash must not bring back a scratch file after its record is retired.
+// If its parent disappeared too, sync the nearest surviving directory.
+fn sync_removal(full: &std::path::Path) -> Result<()> {
+    for dir in full.ancestors().skip(1) {
+        if crate::worktree::lstat(dir)?.is_some_and(|meta| meta.is_dir()) {
+            return Ok(scl_core::fsutil::fsync_dir(dir)?);
+        }
+    }
+    Err(std::io::Error::other("missing sidecar parent").into())
+}
+
+fn sidecar_file(layout: &Layout, rel: &str) -> Result<std::path::PathBuf> {
+    let full = crate::worktree::safe_join(&layout.root, rel)?;
+    if crate::worktree::under_symlink(&layout.root, rel) {
+        return Err(crate::Error::InvalidArgument(format!(
+            "blocked sidecar parent for {rel}"
+        )));
+    }
+    Ok(full)
+}
+
+/// Sweep a stop, or just one path for resolve. A double NUL separates
+/// untouched paths from those whose unlink may have happened (#399).
+/// No valid path is empty. Old, single-NUL records have no pending paths.
+pub(crate) fn sweep_sidecars(
+    layout: &Layout,
+    only: Option<&str>,
+    tracked: &mut dyn FnMut(&str) -> bool,
+) -> Result<()> {
+    let record = sidecar_record(layout)?;
+    let (active, pending) = record.split_once("\0\0").unwrap_or((&record, ""));
+    for rel in pending.split('\0').filter(|p| !p.is_empty()) {
+        // Even identical bytes could be a newly created file. Never unlink
+        // a second time when the first outcome is unknown.
+        if tracked(rel) {
+            continue;
+        }
+        let full = sidecar_file(layout, rel)?;
+        if crate::worktree::lstat(&full)?.is_some() {
+            return Err(crate::Error::InvalidArgument(format!(
+                "interrupted sidecar cleanup: move {rel} aside and retry"
+            )));
+        }
+        sync_removal(&full)?;
+    }
+
+    let mut keep = Vec::new();
+    let mut remove = Vec::new();
+    for rel in active.split('\0').filter(|p| !p.is_empty()) {
+        if only.is_some_and(|path| path != rel) {
+            keep.push(rel.to_owned());
+        } else if !tracked(rel) {
+            remove.push(rel.to_owned());
+        }
+    }
+    if !remove.is_empty() {
+        save_sidecars(
+            layout,
+            &format!("{}\0\0{}", keep.join("\0"), remove.join("\0")),
+        )?;
+        #[cfg(test)]
+        interrupt(false)?;
+        for (i, rel) in remove.iter().enumerate() {
+            let removed = sidecar_file(layout, rel).and_then(|full| {
+                remove_if_present(&full)?;
+                Ok(full)
+            });
+            let full = match removed {
+                Ok(full) => full,
+                Err(e) => {
+                    // A known failure leaves the unswept suffix retryable. If
+                    // this write fails the pending record still protects it.
+                    keep.extend_from_slice(&remove[i..]);
+                    write_sidecars(layout, &keep)?;
+                    return Err(e);
+                }
+            };
+            #[cfg(test)]
+            interrupt(true)?;
+            sync_removal(&full)?;
+        }
+    }
+    write_sidecars(layout, &keep)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INTERRUPT_AFTER_UNLINK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn interrupt(after_unlink: bool) -> Result<()> {
+    if INTERRUPT_AFTER_UNLINK.get() == Some(after_unlink) {
+        INTERRUPT_AFTER_UNLINK.set(None);
+        return Err(std::io::Error::other("interrupted sidecar cleanup").into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_parent_leaves_unattempted_sidecars_retryable() {
+        let root = std::env::temp_dir().join(format!("scl-blocked-sidecar-{}", std::process::id()));
+        let layout = Layout::at(&root);
+        std::fs::create_dir_all(&layout.dot_sc).unwrap();
+        let paths = ["dir/a.theirs".to_owned(), "b.theirs".to_owned()];
+        write_sidecars(&layout, &paths).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.theirs"), b"scratch").unwrap();
+        std::fs::write(root.join("b.theirs"), b"scratch").unwrap();
+        std::os::unix::fs::symlink("real", root.join("dir")).unwrap();
+        sweep_sidecars(&layout, None, &mut |_| false).unwrap_err();
+        std::fs::remove_file(root.join("dir")).unwrap();
+        std::fs::rename(root.join("real"), root.join("dir")).unwrap();
+        sweep_sidecars(&layout, None, &mut |_| false).unwrap();
+        for path in paths {
+            assert!(!root.join(path).exists());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn interrupted_resolve_keeps_other_sidecars_and_respects_restored_files() {
+        let root = std::env::temp_dir().join(format!("scl-sidecar-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = Layout::at(&root);
+        std::fs::create_dir_all(&layout.dot_sc).unwrap();
+        let paths = ["a.theirs".to_owned(), "b.theirs".to_owned()];
+        write_sidecars(&layout, &paths).unwrap();
+        for rel in &paths {
+            std::fs::write(root.join(rel), b"scratch").unwrap();
+        }
+        INTERRUPT_AFTER_UNLINK.set(Some(true));
+        sweep_sidecars(&layout, Some(&paths[0]), &mut |_| false).unwrap_err();
+        assert!(!root.join(&paths[0]).exists());
+        assert_eq!(
+            read_sidecars(&layout).unwrap(),
+            BTreeSet::from(paths.clone())
+        );
+        // Abort restored a tracked file at the pending path.
+        std::fs::write(root.join(&paths[0]), b"tracked").unwrap();
+        sweep_sidecars(&layout, None, &mut |rel| rel == paths[0]).unwrap();
+        assert_eq!(std::fs::read(root.join(&paths[0])).unwrap(), b"tracked");
+        assert!(!root.join(&paths[1]).exists());
+        assert!(read_sidecars(&layout).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
 
     #[test]
     fn write_read_clear_roundtrip() {
@@ -142,7 +286,7 @@ mod tests {
             vec!["x.theirs"]
         );
         write_sidecars(&layout, &["x.theirs".into(), "y.theirs".into()]).unwrap();
-        retire_sidecar(&layout, "x.theirs").unwrap();
+        sweep_sidecars(&layout, Some("x.theirs"), &mut |_| false).unwrap();
         assert_eq!(
             read_sidecars(&layout)
                 .unwrap()
@@ -150,7 +294,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["y.theirs"]
         );
-        retire_sidecar(&layout, "y.theirs").unwrap();
+        sweep_sidecars(&layout, Some("y.theirs"), &mut |_| false).unwrap();
         assert!(
             read_sidecars(&layout).unwrap().is_empty(),
             "last one removes the file"
