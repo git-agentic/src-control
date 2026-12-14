@@ -2,9 +2,7 @@
 
 A next-generation version control system built around a snapshot-and-tag model
 (Jujutsu-inspired), with per-file permissions, native committed secrets, and
-in-memory clones as the long-term thesis. Across 36 shipped phases plus the
-P37 partial-clone series (37a-37d), this repository now proves that thesis end
-to end:
+in-memory clones. The workspace implements the following capabilities.
 
 1. **In-memory virtual worktrees** (the agent wedge) — fork N parallel worktrees
    of a repo entirely in RAM, run and check out against each, and tear them down
@@ -24,8 +22,11 @@ to end:
    (cherry-pick/rebase/amend/undo), durable multi-invocation agent sessions,
    signed commits with session-transcript provenance, sparse and partial
    checkouts (including merge and agent sessions on a partial clone), local/
-   ssh/HTTP+TLS/bucket/Git network transports, and a read-only native desktop
-   browser. **Implemented (Phases 3-37.)**
+   ssh/HTTP+TLS/bucket/Git network transports, and a [native desktop
+   browser](apps/desktop/README.md). **Implemented (Phases 3–37d).**
+5. **Git hosting and storage** — `sc-forge` hosts bare Git repositories over
+   smart HTTP (Phase 38). Separately, `sc+git::` stores a native bucket remote
+   in a Git repository (Phase 39).
 
 The system builds on / interoperates with Git rather than replacing it: it
 imports an existing Git repo's `HEAD` in-process (via `gix`), exports history
@@ -33,7 +34,7 @@ back to Git commits, and reaches hosted Git (e.g. GitHub) through a spawned
 system-git mirror bridge.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design,
-[docs/adr/](docs/adr/) for the architecture decision records (0001-0057) behind
+[docs/adr/](docs/adr/) for the architecture decision records (0001–0060) behind
 every phase, and [CLAUDE.md](CLAUDE.md) for project conventions and the
 per-phase capability map. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
 development workflow.
@@ -71,12 +72,13 @@ crates/
           editing, remotes, protection, GC, sparse/partial clone, transcripts,
           transport (ssh, sc+http(s), bucket WAL)
   cli/    `sc` binary
+  forge/  `sc-forge` binary (Unix only), with a subset of the Gitea API
 apps/
-  desktop/ read-only Tauri v2 + React/TypeScript repository browser (see
+  desktop/ Tauri v2 + React/TypeScript repository browser (see
           apps/desktop/README.md); calls `repo` directly, never the `sc` binary
 demo/
-  28 end-to-end proof scripts covering most capabilities (bucket remotes are
-  covered by tests only), e.g.:
+  End-to-end proof scripts, including:
+  run_git_carrier_demo.sh  Git-carried bucket remote
   run_demo.sh              independent before/after filesystem diff, zero residue
   run_repo_demo.sh         persistent repo end-to-end demo
   run_ssh_remote_demo.sh   ssh-native transport round trip
@@ -88,8 +90,10 @@ Dependency direction is strict: the adapters `cli` and `desktop` sit on top of
 `repo`; `repo → {vfs, crypto} → core`, plus the leaf edges `repo → tlsio` and
 `repo → objio` (`tlsio` and `objio` depend on no other workspace crate). `gitio`
 depends only on `core`, and `repo` never links it: `cli` links both and passes
-imported snapshots down. Only `gitio` links `gix`, only `crypto` links
-RustCrypto, only `tlsio` links rustls, and only `objio` links the S3 SDK,
+imported snapshots down. The separate `forge` adapter uses `crypto` and the
+system Git executable without linking `repo` or `gitio`. Only `gitio` links
+`gix`, only `crypto` links RustCrypto, only `tlsio` links rustls, and only
+`objio` links the S3 SDK,
 keeping the rest of the system Git-, crypto-, TLS- and object-store-agnostic.
 
 ## Quick start
@@ -168,10 +172,10 @@ the zero-residue guarantee holds even with spill enabled.
 
 ## Status
 
-The long-term thesis is proven end to end, not just prototyped: in-RAM virtual
+The workspace implements in-RAM virtual
 worktrees (Phase 1), native committed secrets (Phase 2), and per-file
 permissions via encrypted paths (Phase 7, randomized sealing since Phase 33)
-all ship alongside a full persistent, branchable, content-addressed VCS —
+alongside a persistent, branchable, content-addressed VCS —
 merge and history editing, durable multi-invocation agent sessions with
 auto-merge, a commit-time secret scanner, secret/permission lifecycle
 (rotation, escrow, revocation tombstones, bulk rewrap, `sc rewrap --rotate`
@@ -183,9 +187,10 @@ listener resource limits, TOFU pinning managed by `sc tls`, or CA validation
 via `SC_HTTPS_CA_FILE`/`SC_HTTPS_CA=system`), bucket (`sc+wal://`, `sc+s3://`,
 `sc+git::` inside a Git repository), and Git (including hosted GitHub) network
 transports, plus private branches
-sealed to a recipient set until publish and a read-only Tauri desktop
-browser. All 36 phases, P37a-37d and P39 are implemented and tested; `demo/` holds
-29 independent end-to-end proofs covering most major capabilities. Remaining
-follow-ons (richer signer trust models, per-path token ACLs, transcript
-rewrap/grant/revoke and similar items) are tracked in [ROADMAP.md](ROADMAP.md)'s Deferred section and as open
-GitHub issues rather than being open MVP scope.
+sealed to a recipient set until publish and a Tauri desktop browser.
+
+The [roadmap](ROADMAP.md) covers implementation through Phase 39, including
+local forge acceptance (ADR-0058), locally accepted recipients (ADR-0059)
+and Git-carried bucket remotes (ADR-0060). Forge deployment requires separate
+consumer acceptance. Track CLI artifacts, packaged desktop builds and hosted
+recovery independently in the [release audit](https://github.com/git-agentic/src-control/issues/417).

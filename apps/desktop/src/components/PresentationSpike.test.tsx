@@ -40,6 +40,9 @@ describe("Pierre presentation dependencies", () => {
       />,
     );
     expect(screen.getByText(/protected content is locked/i)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The desktop app cannot decrypt protected files because it never loads your private key.",
+    );
     expect(document.querySelector("[data-pierre-file]")).not.toBeInTheDocument();
 
     rerender(

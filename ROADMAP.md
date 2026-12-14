@@ -591,9 +591,8 @@ across every phase.
   `.sc` repositories through the Rust crates and renders local/remote refs, the
   all-parent snapshot DAG, provenance, public files, and first-parent diffs.
   Protected files are explicit lock states and unauthorized private branches
-  remain opaque; the slice has no mutation, decryption, or general filesystem
-  IPC. `@pierre/trees` remains exact-pinned to its current beta and should be
-  reconsidered when its stable release is published. (ADR-0045.)
+  remain opaque. The frontend uses stable `@pierre/trees` 1.2.0 and exposes
+  no editing or decryption commands. (ADR-0045.)
 - **Phase 36 — Bucket WAL remotes (`sc+wal://`, `sc+s3://`).** A remote that
   is only a bucket: immutable packs, a log of versioned entries and one
   compare-and-swap manifest, so no long-lived server is needed to push or
@@ -694,6 +693,12 @@ across every phase.
     file and the auto-minted TLS serve key get the same owner-only DACL through
     one shared primitive, `scl_core::owner_only` (#281).
 
+- **Phase 38 — sc-forge (ADR-0058).** Local conformance covers the recorded
+  Gitea API subset and Git smart HTTP (#297). Follow-ups covered the default
+  branch deletion race (#331), transfer cancellation and shutdown (#332),
+  Linux Git memory limits (#333) and mid-push disconnect detection (#334).
+  Consumer deployment acceptance (F6) and hosted recovery rehearsal (#408)
+  require separate evidence.
 - **Phase 39 — Git-carried bucket remotes (`sc+git::<git-url>`).** The bucket WAL
   stored as one parentless commit per key at `refs/sc/<key>` in any Git
   repository, through the system `git` binary (`objio::GitBucket`, lease CAS with
@@ -851,10 +856,11 @@ smaller ones (protected-cache hygiene, theirs-side resolve carry, sparse and
 P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 `CLAUDE.md`, `ARCHITECTURE.md` and the ADRs.
 
-- **Forge lifecycle and resource follow-ups (#316):** default-branch PATCH versus receive-pack
-  deletion, cancellation and shutdown evidence with real Git transfers, Linux memory-limit
-  execution, authentication-budget limits, scope recordings and quota budgets. These remain
-  separate from the F0 conformance checklist (#297) and F6 deployment acceptance.
+- **Forge follow-ups ([#316](https://github.com/git-agentic/src-control/issues/316)).**
+  Revisit password-attempt budgets for NAT64, early disconnects and more than
+  10,000 live source keys. Record whether Gitea requires repository scopes in
+  addition to user scopes for `/user/repos`. Choose per-owner disk and per-user
+  transport budgets before implementing quotas.
 - **Remaining history-editing depth:** operation objects in the CAS
   (Jujutsu-deep upgrade to the file oplog), oplog entries for
   remote-tracking refs.

@@ -35,7 +35,7 @@ function ContentState({ path, content }: FileView) {
       <div className="locked-content" role="status">
         <span aria-hidden="true">◆</span>
         <strong>Protected content is locked</strong>
-        <p>Phase 35 does not load an identity or decrypt protected files.</p>
+        <p>The desktop app cannot decrypt protected files because it never loads your private key.</p>
       </div>
     );
   }
