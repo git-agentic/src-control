@@ -141,13 +141,15 @@ describe("desktop repository flow", () => {
     expect(screen.getByText(/ciphertext is never rendered/i)).toBeInTheDocument();
   });
 
-  it("moves through snapshot history with arrow keys", async () => {
+  it("keeps one history tab stop and moves focus with selection", async () => {
     const second = { ...snapshot, id: "c".repeat(64), message: "Earlier snapshot" };
+    const pending = deferred<SnapshotDetails>();
     const desktop = api({
       selectReference: vi.fn().mockResolvedValue({
         reference: overview.references[0],
         snapshots: [snapshot, second],
       }),
+      snapshotDetails: async (id) => id === second.id ? pending.promise : details,
     });
     const user = userEvent.setup();
     render(<App api={desktop} />);
@@ -159,17 +161,38 @@ describe("desktop repository flow", () => {
     current.focus();
     await user.keyboard("{ArrowDown}");
 
-    expect(desktop.snapshotDetails).toHaveBeenLastCalledWith(second.id);
+    const earlier = screen.getByRole("option", { name: /earlier snapshot/i });
+    expect(earlier).toHaveFocus();
+    expect(earlier).toHaveAttribute("aria-selected", "true");
+    expect(earlier.tabIndex).toBe(0);
+    expect(current.tabIndex).toBe(-1);
+    await act(async () => pending.reject(new Error("details unavailable")));
+    expect(earlier).toHaveFocus();
+    expect(earlier).toHaveAttribute("aria-selected", "true");
+    expect(earlier.tabIndex).toBe(0);
+    await user.keyboard("{ArrowUp}");
+    expect(current).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(earlier).toHaveFocus();
+    await user.keyboard("{Home}");
+    expect(current).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("tab", { name: "details" })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(current).toHaveFocus();
   });
 
   it("draws DAG edges only between the snapshot's actual parents", async () => {
     const parent = { ...snapshot, id: "b".repeat(64), message: "First parent", parents: [] };
-    const mergeParent = { ...snapshot, id: "c".repeat(64), message: "Merge parent", parents: [] };
+    const mergeParent = { ...snapshot, id: "c".repeat(64), message: "Merge parent", parents: [parent.id, "missing"] };
     const merge = { ...snapshot, parents: [parent.id, mergeParent.id], isMerge: true };
+    const unrelated = Array.from({ length: 199 }, (_, i) => ({
+      ...parent, id: String(i).padStart(64, "0"), message: "Unrelated",
+    }));
     const desktop = api({
       selectReference: vi.fn().mockResolvedValue({
         reference: overview.references[0],
-        snapshots: [merge, parent, mergeParent],
+        snapshots: [merge, parent, ...unrelated, mergeParent],
       }),
     });
     const user = userEvent.setup();
@@ -178,8 +201,14 @@ describe("desktop repository flow", () => {
     await user.click(screen.getByRole("button", { name: /open repository/i }));
     await screen.findByRole("option", { name: /first parent/i });
 
-    expect(document.querySelector(`path[data-child="${merge.id}"][data-parent="${parent.id}"]`)).toBeInTheDocument();
-    expect(document.querySelector(`path[data-child="${merge.id}"][data-parent="${mergeParent.id}"]`)).toBeInTheDocument();
+    const edges = Array.from(document.querySelectorAll<SVGPathElement>("path[data-parent]"));
+    expect(edges.map((edge) => [edge.dataset.child, edge.dataset.parent, edge.ownerSVGElement?.style.gridRow])).toEqual([
+      [merge.id, parent.id, "1 / 2"],
+      [merge.id, mergeParent.id, "1 / 202"],
+      [mergeParent.id, parent.id, "2 / 202"],
+    ]);
+    expect(edges[0]).toHaveAttribute("d", "M16 0 V100");
+    expect(edges[2]).toHaveAttribute("d", "M16 0 H29 V100 H16");
   });
 
   it("shows an explicit empty history instead of a permanent loading skeleton", async () => {
@@ -314,7 +343,8 @@ async function browse(overrides: Partial<DesktopApi>) {
     selectReference: vi.fn().mockResolvedValue({ reference: overview.references[0], snapshots: [snapshot, parent] }),
     ...overrides,
   });
-  render(<App api={desktop} autoOpen />);
+  render(<App api={desktop} />);
+  await click(user, "Open Repository");
   await screen.findByRole("tab", { name: "files" });
   return user;
 }
