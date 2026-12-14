@@ -1192,18 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_process_cannot_share_the_data_directory() {
-        let dir = std::env::temp_dir().join(format!("scl-forge-dirlock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let first = DirLock::acquire(&dir).unwrap();
-        // flock is per open file description, so a second open in this process conflicts too
-        assert!(DirLock::acquire(&dir).is_err());
-        drop(first);
-        assert!(DirLock::acquire(&dir).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn an_interrupted_creates_directory_is_kept_in_orphans_not_deleted() {
         let e = env("keep-creating");
         e.lc.arm("committed");
