@@ -649,7 +649,8 @@ pub fn read_ref(path: &Path, ref_name: &str) -> Result<Option<String>> {
         Ok(r) => r,
         Err(_) => return Ok(None), // absent/uninitialized target => no ref
     };
-    match repo.find_reference(ref_name) {
+    let reference = repo.find_reference(ref_name);
+    match reference {
         Ok(mut r) => Ok(Some(
             r.peel_to_id()
                 .context("peeling ref")?
