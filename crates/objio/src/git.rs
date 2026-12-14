@@ -2444,7 +2444,15 @@ mod tests {
     fn shim_script(t: &Tmp, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let p = t.0.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+        // Open the script only in the child. A concurrent fork in another test
+        // could inherit a parent writer until exec and cause ETXTBSY here.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf "%s" "$1" > "$2""#, "sh"])
+            .arg(format!("#!/bin/sh\n{body}"))
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {} failed: {status}", p.display());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.to_str().unwrap().to_string()
     }
