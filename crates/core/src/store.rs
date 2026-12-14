@@ -188,7 +188,7 @@ impl Store {
         }
         let blob_size = obj.blob_size();
         if blob_size > 0 {
-            self.ensure_capacity(blob_size, &id)?;
+            self.ensure_capacity(blob_size)?;
             self.resident_blob_bytes += blob_size;
         }
         let t = self.tick();
@@ -215,7 +215,7 @@ impl Store {
         // Ephemeral spill rehydrate (blobs only).
         if let Some(&size) = self.spilled.get(id) {
             let obj = self.read_spill(id)?;
-            self.ensure_capacity(size, id)?;
+            self.ensure_capacity(size)?;
             self.spilled.remove(id);
             self.resident_blob_bytes += size;
             self.rehydrations += 1;
@@ -238,7 +238,7 @@ impl Store {
             };
             let blob_size = obj.blob_size();
             if blob_size > 0 {
-                self.ensure_capacity(blob_size, id)?;
+                self.ensure_capacity(blob_size)?;
                 self.resident_blob_bytes += blob_size;
             }
             self.rehydrations += 1;
@@ -390,55 +390,60 @@ impl Store {
 
     // ---- eviction ----------------------------------------------------------
 
-    /// Free enough resident blob budget for `needed` bytes, excluding `incoming`
-    /// (the id about to be inserted) from eviction candidates.
-    fn ensure_capacity(&mut self, needed: usize, incoming: &ObjectId) -> Result<()> {
-        if self.resident_blob_bytes + needed <= self.cfg.budget_bytes {
+    /// Called only on a resident miss, so every counted byte is a candidate.
+    fn ensure_capacity(&mut self, needed: usize) -> Result<()> {
+        let budget = self.cfg.budget_bytes;
+        if needed <= budget - self.resident_blob_bytes {
             return Ok(());
         }
-        loop {
-            if self.resident_blob_bytes + needed <= self.cfg.budget_bytes {
+        let exceeded = |available| Error::BudgetExceeded {
+            needed,
+            available,
+            budget,
+        };
+        if matches!(self.cfg.backend, Backend::Ephemeral(SpillPolicy::Disallow)) {
+            return Err(exceeded(self.resident_blob_bytes));
+        }
+
+        // Keep the common single eviction allocation-free.
+        let victim = self
+            .resident
+            .iter()
+            .filter(|(_, r)| r.blob_size > 0)
+            .min_by_key(|(_, r)| r.last_used)
+            .map(|(id, _)| *id)
+            .ok_or_else(|| exceeded(self.resident_blob_bytes))?;
+        self.evict(&victim)?;
+        if needed <= budget - self.resident_blob_bytes {
+            return Ok(());
+        }
+
+        // Order the remaining candidates once instead of rescanning per victim.
+        let mut victims: Vec<_> = self
+            .resident
+            .iter()
+            .filter(|(_, r)| r.blob_size > 0)
+            .map(|(id, r)| (r.last_used, *id))
+            .collect();
+        victims.sort_unstable_by_key(|&(used, _)| used);
+        for (_, id) in victims {
+            self.evict(&id)?;
+            if needed <= budget - self.resident_blob_bytes {
                 return Ok(());
             }
-            // Pick the coldest evictable blob (non-zero size, not the incoming one).
-            let victim = self
-                .resident
-                .iter()
-                .filter(|(id, r)| r.blob_size > 0 && *id != incoming)
-                .min_by_key(|(_, r)| r.last_used)
-                .map(|(id, _)| *id);
-
-            let Some(victim) = victim else {
-                // Nothing reclaimable.
-                let available = self.resident_blob_bytes;
-                return Err(Error::BudgetExceeded {
-                    needed,
-                    available,
-                    budget: self.cfg.budget_bytes,
-                });
-            };
-
-            match &self.cfg.backend {
-                Backend::Ephemeral(SpillPolicy::Disallow) => {
-                    let available = self.evictable_bytes(incoming);
-                    return Err(Error::BudgetExceeded {
-                        needed,
-                        available,
-                        budget: self.cfg.budget_bytes,
-                    });
-                }
-                Backend::Ephemeral(SpillPolicy::SpillTo(_)) => self.evict_to_spill(&victim)?,
-                Backend::Persistent(_) => self.drop_resident_blob(&victim),
-            }
         }
+        Err(exceeded(self.resident_blob_bytes))
     }
 
-    fn evictable_bytes(&self, incoming: &ObjectId) -> usize {
-        self.resident
-            .iter()
-            .filter(|(id, r)| r.blob_size > 0 && *id != incoming)
-            .map(|(_, r)| r.blob_size)
-            .sum()
+    fn evict(&mut self, id: &ObjectId) -> Result<()> {
+        match &self.cfg.backend {
+            Backend::Ephemeral(SpillPolicy::Disallow) => unreachable!("checked before eviction"),
+            Backend::Ephemeral(SpillPolicy::SpillTo(_)) => self.evict_to_spill(id),
+            Backend::Persistent(_) => {
+                self.drop_resident_blob(id);
+                Ok(())
+            }
+        }
     }
 
     fn evict_to_spill(&mut self, id: &ObjectId) -> Result<()> {
@@ -888,7 +893,65 @@ mod tests {
         let mut s = Store::with_budget(150);
         s.put(blob(100, 1)).unwrap();
         let err = s.put(blob(100, 2)).unwrap_err();
-        assert!(matches!(err, Error::BudgetExceeded { .. }), "got {err:?}");
+        assert!(matches!(
+            err,
+            Error::BudgetExceeded {
+                needed: 100,
+                available: 100,
+                budget: 150
+            }
+        ));
+        assert_eq!(s.stats().resident_blob_bytes, 100);
+        assert_eq!(s.stats().evictions, 0);
+    }
+
+    #[test]
+    fn large_insert_spills_only_the_coldest_blobs() {
+        let dir = temp_objects_dir("batch");
+        let mut s = Store::new(StoreConfig {
+            budget_bytes: 100,
+            backend: Backend::Ephemeral(SpillPolicy::SpillTo(dir.clone())),
+        });
+        let tree = s.put(Object::Tree(Tree::new(vec![]))).unwrap();
+        let hot = s.put(blob(40, 1)).unwrap();
+        let cold = s.put(blob(10, 2)).unwrap();
+        let next = s.put(blob(20, 3)).unwrap();
+        let warm = s.put(blob(30, 4)).unwrap();
+        s.get(&hot).unwrap();
+        s.put(blob(55, 5)).unwrap();
+        assert_eq!(s.stats().resident_blob_bytes, 95);
+        assert_eq!(s.stats().evictions, 3);
+        assert!(s.resident.contains_key(&tree));
+        assert!(s.resident.contains_key(&hot));
+        for id in [cold, next, warm] {
+            assert!(s.spilled.contains_key(&id));
+            assert_eq!(s.get(&id).unwrap().id(), id);
+            assert!(s.stats().resident_blob_bytes <= 100);
+        }
+        drop(s);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn oversized_insert_exhausts_candidates_before_reporting_available_bytes() {
+        let dir = temp_objects_dir("oversized");
+        let mut s = Store::open_persistent(&dir, 100).unwrap();
+        let first = s.put(blob(50, 1)).unwrap();
+        s.put(blob(50, 2)).unwrap();
+        assert!(matches!(
+            s.put(blob(101, 3)),
+            Err(Error::BudgetExceeded {
+                needed: 101,
+                available: 0,
+                budget: 100
+            })
+        ));
+        assert_eq!(s.stats().evictions, 2);
+        assert_eq!(s.stats().resident_blob_bytes, 0);
+        assert_eq!(s.get(&first).unwrap().id(), first);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
