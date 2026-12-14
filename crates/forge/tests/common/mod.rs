@@ -132,7 +132,7 @@ impl Srv {
         Srv::start_full(Limits::default(), None, None, None, extra)
     }
 
-    fn start_full(
+    pub fn start_full(
         limits: Limits,
         backoff: Option<scl_forge::limits::Backoff>,
         git_cfg: Option<(usize, std::time::Duration)>,
