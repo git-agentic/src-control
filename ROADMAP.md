@@ -860,10 +860,8 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   remote-tracking refs.
 - **User-file safety limits (ADR-0034 refinement 8, ADR-0044).** A file whose
   bytes equal the tracked or laid ones cannot be told from the stop's own
-  write, so it is removed. `merge --abort` of a private-branch merge, which
-  keeps no decided root, restores the tip over every path it tracks (a
-  post-stop edit of one, or a user file at a path the stop removed, is lost)
-  and treats a conflicted path as the stop's whatever its bytes. An abort with
+  write, so it is removed. Private abort replays the merge in memory (#398)
+  and can refuse if the identity cannot read the protected inputs. An abort with
   no decided root (residue) removes nothing and does not say so. Private forward operations (switch, fast-forward, clean merge)
   remove in-view paths on the dirty check alone, without a byte comparison.
 - **Network-Git same-remote edge cases** (ADR-0018's re-synthesis
@@ -884,14 +882,6 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 - **fd secret injection beyond `sc run` (ADR-0052 follow-on).** `sc run
   --secrets-fd N` shipped. Not built: the same mode for `sc ws run` and
   `sc work --with-secrets`, and a stdin variant.
-- **Completion can commit a leftover `.theirs` sidecar after a crash (known
-  limit).** A stopped merge/pick/rebase records the sidecars it wrote in
-  `.sc/CONFLICT_SIDECARS`, and the completing commit leaves them out of the tree
-  and unlinks them. The sweep retires the record before it unlinks, so a crash
-  between the two leaves the scratch file on disk with no record, and a retried
-  `sc commit` would commit it as ordinary content. The opposite order would
-  risk deleting a file the user recreated at that path; closing both needs a
-  journal.
 - **TLS session-resumption knobs (ADR-0042 follow-on).** Not evaluated; a later
   throughput pass if repeated short-lived connections to one host show
   handshake cost.
