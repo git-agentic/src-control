@@ -55,9 +55,18 @@ pub fn generate_keypair() -> (SecretKey, PublicKey) {
 
 /// Generate a keypair from a caller-supplied RNG (deterministic in tests).
 pub fn generate_keypair_with_rng<R: RngCore + CryptoRng>(rng: &mut R) -> (SecretKey, PublicKey) {
-    let sk = x25519_dalek::StaticSecret::random_from_rng(rng);
+    let sk = random_static_secret(rng);
     let pk = x25519_dalek::PublicKey::from(&sk);
     (SecretKey(sk), PublicKey(pk))
+}
+
+/// Keep the caller's rand_core 0.6 RNG for both identity and ephemeral keys.
+pub(crate) fn random_static_secret<R: RngCore + CryptoRng>(
+    rng: &mut R,
+) -> x25519_dalek::StaticSecret {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(&mut *bytes);
+    x25519_dalek::StaticSecret::from(*bytes)
 }
 
 impl SecretKey {
