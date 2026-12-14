@@ -529,26 +529,34 @@ fn comparison_view(
     after: &BTreeMap<String, FileEntry>,
 ) -> Result<ComparisonView, ReadModelError> {
     let parent_id = snapshot.parents.first().copied();
+    let mut comparison = ComparisonView {
+        snapshot_id: id.to_hex(),
+        parent_id: parent_id.map(|parent| parent.to_hex()),
+        changes: Vec::new(),
+    };
     let before = match parent_id {
-        Some(parent) => repo.files(repo.snapshot(&parent)?.root)?,
+        Some(parent) => {
+            let root = repo.snapshot(&parent)?.root;
+            if root == snapshot.root {
+                return Ok(comparison);
+            }
+            repo.files(root)?
+        }
         None => Default::default(),
     };
     let mut paths: std::collections::BTreeSet<&String> = before.keys().collect();
     paths.extend(after.keys());
-    let mut changes = Vec::new();
     for path in paths {
         let old = before.get(path);
         let new = after.get(path);
         if old == new {
             continue;
         }
-        changes.push(file_change_view(repo, path, old, new, false)?);
+        comparison
+            .changes
+            .push(file_change_view(repo, path, old, new, false)?);
     }
-    Ok(ComparisonView {
-        snapshot_id: id.to_hex(),
-        parent_id: parent_id.map(|parent| parent.to_hex()),
-        changes,
-    })
+    Ok(comparison)
 }
 
 fn file_change_view(
@@ -592,14 +600,7 @@ fn file_change_view(
 }
 
 fn validate_relative_path(path: &str) -> Result<(), ReadModelError> {
-    let valid = !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..");
-    if valid {
+    if !path.contains('\\') && scl_core::check_tree_path(path, cfg!(windows)).is_ok() {
         Ok(())
     } else {
         Err(ReadModelError::new(
@@ -1063,6 +1064,12 @@ mod tests {
                 .kind,
             "invalid_selection"
         );
+        for path in [".sc", "nested/.sc/index", "a\\b"] {
+            assert_eq!(
+                desktop.read_file(&tip.to_hex(), path).unwrap_err().kind,
+                "invalid_selection"
+            );
+        }
         let nul_error = desktop
             .read_file(&tip.to_hex(), "public\0.txt")
             .unwrap_err();
@@ -1071,6 +1078,33 @@ mod tests {
             nul_error.message,
             "file path is not a canonical repository-relative path"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unchanged_root_keeps_parent_without_reopening_the_tree() {
+        let root = temp_root("same-root");
+        let repo = scl_repo::Repo::init(&root).unwrap();
+        std::fs::write(root.join("file"), "same").unwrap();
+        let parent = repo.commit("Ada", "base").unwrap();
+        let tip = repo.commit("Ada", "metadata only").unwrap();
+        drop(repo);
+        let (snapshot, entries) = Inspection::query(&root, |repo| {
+            let snapshot = repo.snapshot(&tip)?;
+            let entries = repo.files(snapshot.root)?;
+            Ok::<_, ReadModelError>((snapshot, entries))
+        })
+        .unwrap();
+        // Make a second traversal observable after materializing the current tree.
+        let repo = scl_repo::Repo::open(&root).unwrap();
+        repo.store().lock().unwrap().delete(&snapshot.root).unwrap();
+        drop(repo);
+        let summary = Inspection::query(&root, |repo| {
+            comparison_view(repo, tip, &snapshot, &entries)
+        })
+        .unwrap();
+        assert_eq!(summary.parent_id, Some(parent.to_hex()));
+        assert!(summary.changes.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
