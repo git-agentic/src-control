@@ -46,8 +46,8 @@ verify the owner-only ACL on `.sc/local-key`, the `sc keygen` identity and the T
 serve key) is not a required check; keep it green when you touch
 Windows-specific code. Your PR must be green on all required jobs. Changes to
 `Cargo.toml` or `Cargo.lock` also run the RustSec `audit` workflow (it runs daily
-as well). CodeQL, Scorecard, the SBOM generation, the `vendor-provenance` check
-(vendored glib only) and a nightly `wire_decode` fuzz run (also on PRs that touch
+as well). CodeQL, Scorecard, SBOM generation and a nightly
+`wire_decode` fuzz run (also on PRs that touch
 `fuzz/`) live in their own workflows. In addition:
 
 1. **Every new behavior ships with a test.** Tests live in `#[cfg(test)] mod

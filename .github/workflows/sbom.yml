@@ -10,7 +10,6 @@ on:
       - "Cargo.lock"
       - "apps/desktop/package-lock.json"
       - ".github/workflows/sbom.yml"
-      - ".github/scripts/annotate_sbom_glib.py"
   schedule:
     # Weekly on Saturdays.
     - cron: "41 6 * * 6"
@@ -30,15 +29,9 @@ jobs:
       - name: install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --locked --version 0.5.9
       - name: rust SBOMs (binaries, all target platforms)
-        # --target all so the Linux-only GTK stack (incl. the vendored glib)
+        # --target all so the Linux-only GTK stack
         # is represented regardless of runner OS.
         run: cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target all
-      - name: annotate vendored-patched glib (audit G-033)
-        # Cargo.lock says plain "glib 0.18.5"; the build actually uses the
-        # in-tree patched fork. Record the patch as pedigree so SBOM
-        # consumers don't misread it as unpatched upstream. Fails loudly if
-        # glib is gone — then remove this step and the script together.
-        run: python3 .github/scripts/annotate_sbom_glib.py apps/desktop/src-tauri/scl-desktop_bin.cdx.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24

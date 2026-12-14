@@ -6,20 +6,8 @@ ecosystems. The machine-precise versions live in `Cargo.lock` and
 verified); the CI-generated SBOM artifacts are the shareable form. Written as
 OSTIF-audit follow-up T-11 (G-020/G-033).
 
-## ⚠️ Vendored, hand-patched dependency (read first)
-
-**`vendor/glib-0.18.5-patched/`** is an in-tree fork of the published
-`glib 0.18.5` crate, wired in via `[patch.crates-io]` in the root `Cargo.toml`.
-It carries a soundness backport for **RUSTSEC-2024-0429** ahead of the GTK3
-stack it belongs to. Consequences:
-
-- `Cargo.lock` records plain `glib 0.18.5` — any version-keyed scanner or SBOM
-  will misreport it (as vulnerable, or as clean upstream) unless annotated.
-  Scorecard's OSV check does exactly this (audit G-033/G-035; alert dismissed
-  with rationale).
-- Provenance, patch content, and removal condition are documented in
-  `vendor/glib-0.18.5-patched/PROVENANCE.md`. Removal gate: Tauri 3 moving the
-  Linux stack to GTK4.
+Tauri’s Linux GTK3 stack now uses upstream `glib` from crates.io. The Rust
+SBOM reports the version in `Cargo.lock` without a local patch annotation.
 
 ## Rust workspace — direct dependencies by crate
 
