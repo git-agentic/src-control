@@ -140,6 +140,69 @@ fn revisions_are_names_or_ids_never_git_syntax() {
 }
 
 #[test]
+fn full_ids_ignore_refs_but_abbreviations_still_prefer_them() {
+    let w = world();
+    let root = w.s.git(1, &["rev-parse", "light"], None);
+    let tip = w.s.git(1, &["rev-parse", "main"], None);
+    let missing = "aB".repeat(20);
+    let wrong_format = "cd".repeat(32);
+    for name in [
+        format!("heads/{root}"),
+        format!("tags/{missing}"),
+        format!("heads/{wrong_format}"),
+        format!("tags/{}", &root[..7]),
+        format!("heads/{}", &root[..8]),
+    ] {
+        w.s.git(1, &["update-ref", &format!("refs/{name}"), &tip], None);
+    }
+
+    for rev in [&root, &root.to_ascii_uppercase(), "light"] {
+        let path = format!("/git/commits/{rev}");
+        assert_eq!(w.json(&path)["sha"], root);
+        let diff = w.get(&format!("{path}.diff"));
+        assert_eq!(diff.status, 200);
+        assert!(String::from_utf8_lossy(&diff.raw).contains("+# smart"));
+        let patch = w.get(&format!("{path}.patch"));
+        assert_eq!(patch.status, 200);
+        assert!(patch.raw.starts_with(format!("From {root} ").as_bytes()));
+    }
+    for rev in [missing, wrong_format] {
+        for suffix in ["", ".diff", ".patch"] {
+            let path = format!("/git/commits/{rev}{suffix}");
+            assert_eq!(w.get(&path).status, 404, "{path}");
+        }
+    }
+    for rev in [&root[..7], &root[..8], "main", "HEAD"] {
+        assert_eq!(w.json(&format!("/git/commits/{rev}"))["sha"], tip);
+    }
+}
+
+#[test]
+fn an_implicit_default_branch_is_a_branch_even_when_named_like_an_id() {
+    let w = world();
+    let root = w.s.git(1, &["rev-parse", "light"], None);
+    let tip = w.s.git(1, &["rev-parse", "main"], None);
+    w.s.git(
+        1,
+        &["update-ref", &format!("refs/heads/{root}"), &tip],
+        None,
+    );
+    let r = w.s.send(
+        "PATCH",
+        "/api/v1/repos/siteadmin/smart",
+        Some(&w.auth),
+        Some(&json!({"default_branch": root})),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(w.json("/commits")[0]["sha"], tip);
+    assert_eq!(w.json(&format!("/commits?sha={root}"))[0]["sha"], root);
+    let file = w.json("/contents/README.md");
+    assert_eq!(file["last_commit_sha"], tip);
+    assert!(file["url"].as_str().unwrap().ends_with("?ref=HEAD"));
+    assert_eq!(w.json("/contents/README.md?ref=HEAD")["sha"], file["sha"]);
+}
+
+#[test]
 fn a_tag_named_like_a_branch_does_not_shadow_it() {
     let w = world();
     let main_tip = w.json("/branches/main")["commit"]["id"]

@@ -52,6 +52,11 @@ pub fn is_hex(s: &str) -> bool {
     (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A revision reserved for object lookup regardless of the repository's hash format.
+pub(crate) fn is_full_id(rev: &str) -> bool {
+    matches!(rev.len(), 40 | 64) && is_hex(rev)
+}
+
 /// A path inside a tree as a client may name it: relative, no empty, `.` or `..` component, no
 /// NUL or other control character, not absurdly long.
 pub fn valid_path(p: &str) -> bool {
@@ -95,8 +100,9 @@ pub enum Peel {
     Tree,
 }
 
-/// Resolve `rev` (a branch, a tag, `HEAD` or an object id) to an object id of kind `peel`. `None`
-/// when it names nothing; a git failure that is not "not found" is an error.
+/// Resolve `rev` to an object id of kind `peel`. Full 40- or 64-digit hex ids only name objects.
+/// Otherwise a branch wins over a tag, then an abbreviated id. `HEAD` names the default branch.
+/// Returns `None` when nothing matches.
 pub fn resolve(
     git: &Git,
     dir: &Path,
@@ -112,7 +118,14 @@ pub fn resolve(
     if rev == "HEAD" {
         candidates.push((refname::branch_ref(default_branch), RefKind::Branch, false));
     } else {
-        if refname::valid_branch(rev) {
+        if is_full_id(rev) {
+            // Git can interpret a wrong-width id as a ref or an abbreviation even with ^{commit}.
+            let format = must(run(git, dir, &["rev-parse", "--show-object-format"], None)?)?;
+            let expected = if rev.len() == 40 { "sha1" } else { "sha256" };
+            if format.trim_ascii() != expected.as_bytes() {
+                return Ok(None);
+            }
+        } else if refname::valid_branch(rev) {
             candidates.push((refname::branch_ref(rev), RefKind::Branch, false));
             candidates.push((format!("refs/tags/{rev}"), RefKind::Tag, false));
         }
@@ -736,6 +749,68 @@ mod tests {
     fn hex_ids_are_four_to_sixty_four_digits() {
         assert!(is_hex("abcd") && is_hex(&"F".repeat(64)));
         assert!(!is_hex("abc") && !is_hex(&"a".repeat(65)) && !is_hex("abcg") && !is_hex(""));
+    }
+
+    #[test]
+    fn full_ids_only_name_objects_in_the_repository_format() {
+        use crate::gitproc::{find_git, Identity};
+
+        struct Cleanup<'a>(&'a Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+                if !std::thread::panicking() {
+                    assert!(!self.0.exists());
+                }
+            }
+        }
+
+        let data = std::env::temp_dir().join(format!("scl-forge-gitobj-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let _cleanup = Cleanup(&data);
+        let git = Git::new(&data, find_git().unwrap(), 1).unwrap();
+        let id = Identity::new("T", "t@example.invalid").unwrap();
+        for format in ["sha1", "sha256"] {
+            let dir = data.join(format);
+            let cmd = |args: &[&str]| {
+                let out = git
+                    .run(&Spec {
+                        repo: Some(&dir),
+                        args,
+                        identity: Some(&id),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert!(out.ok(), "{args:?}: {out:?}");
+                out.text()
+            };
+            cmd(&[
+                "init",
+                "--bare",
+                "--template=",
+                &format!("--object-format={format}"),
+            ]);
+            let tree = cmd(&["mktree"]);
+            let oid = cmd(&["commit-tree", &tree, "-m", "original"]);
+            let other = cmd(&["commit-tree", &tree, "-m", "other"]);
+            let lookup = |rev: &str, peel| resolve(&git, &dir, "main", rev, peel).unwrap();
+            let missing = ["a".repeat(40), "b".repeat(64), tree.clone()];
+            for name in [&oid].into_iter().chain(&missing) {
+                cmd(&["update-ref", &format!("refs/tags/{name}"), &other]);
+            }
+            for rev in [&oid, &oid.to_ascii_uppercase()] {
+                let found = lookup(rev, Peel::Commit).unwrap();
+                assert_eq!(found.kind, RefKind::Commit);
+                assert_eq!(found.oid, oid);
+            }
+            for name in missing {
+                assert_eq!(lookup(&name, Peel::Commit), None, "{name}");
+            }
+            assert_eq!(lookup(&tree, Peel::Tree).unwrap().oid, tree);
+            if format == "sha256" {
+                assert_eq!(lookup(&oid[..40], Peel::Commit), None);
+            }
+        }
     }
 
     #[test]
