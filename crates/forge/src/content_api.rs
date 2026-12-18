@@ -72,6 +72,15 @@ fn no_refs(ctx: &Ctx, a: &Access) -> Result<bool, Resp> {
     all_refs(ctx, a).map(|rows| rows.is_empty())
 }
 
+/// Keep the branch name in contents links unless it would be read back as an object id.
+fn default_revision(a: &Access) -> String {
+    if gitobj::is_full_id(&a.repo.default_branch) {
+        "HEAD".into()
+    } else {
+        a.repo.default_branch.clone()
+    }
+}
+
 pub(crate) fn resolve(
     ctx: &Ctx,
     a: &Access,
@@ -359,7 +368,7 @@ fn list_commits_inner(ctx: &Ctx, a: &Access) -> Resp {
             Err(r) => return r,
         }
     }
-    let rev = named.unwrap_or_else(|| a.repo.default_branch.clone());
+    let rev = named.unwrap_or_else(|| default_revision(a));
     let path = match named_param(ctx, "path") {
         Ok(v) => v.filter(|p| !p.is_empty()),
         Err(r) => return r,
@@ -713,7 +722,7 @@ pub fn get_contents(ctx: &mut Ctx) -> Resp {
             }
         }
         let path = ctx.param("p").trim_matches('/').to_string();
-        let refname = named.unwrap_or_else(|| a.repo.default_branch.clone());
+        let refname = named.unwrap_or_else(|| default_revision(&a));
         let head = match resolve(ctx, &a, &refname, Peel::Commit) {
             Ok(Some(h)) => h,
             Ok(None) => {
