@@ -808,7 +808,9 @@ impl Repo {
         // Reserve before releasing the lock. A parent-only PID could be
         // judged stale after spawn while the orphan still owns the directory.
         ensure_idle(self.layout(), name, index)?;
-        let marker = running_path(self.layout(), name, index);
+        // A plan can outlive both the repo lock and the caller's current directory.
+        let root = git_ceiling(&ws_dir(self.layout(), name))?;
+        let marker = root.join(format!("running-{index}"));
         // Exclusive, so two plans for one workspace cannot both hold it.
         match std::fs::OpenOptions::new()
             .write(true)
@@ -833,7 +835,7 @@ impl Repo {
         }
         Ok(WsRunPlan {
             marker,
-            dir: entry.dir.clone(),
+            dir: root.join(index.to_string()),
             // Label matches the fallback-branch namespace a harvest would mint
             // (P13 parity: label == branch name).
             label: format!("{}-{}", label_prefix(name), entry.index),
@@ -1360,7 +1362,7 @@ impl WsRunPlan {
             .current_dir(&self.dir)
             .env(
                 "GIT_CEILING_DIRECTORIES",
-                git_ceiling(self.dir.parent().expect("workspace root"))?,
+                self.dir.parent().expect("workspace root"),
             )
             .env("SC_WORKSPACE", &self.label)
             .env("SC_WORKSPACE_DIR", &self.dir);
@@ -2902,6 +2904,7 @@ mod tests {
         fork_and_edit(&repo, Some("b"), "file-b.txt", "B\n");
 
         let plan = repo.ws_run_plan(Some("a"), 1, false, None).unwrap();
+        assert!(plan.dir.is_absolute() && plan.marker.is_absolute());
         assert_eq!(std::fs::read(&plan.marker).unwrap(), b"launching");
         assert!(git_ceiling(std::path::Path::new("."))
             .unwrap()
