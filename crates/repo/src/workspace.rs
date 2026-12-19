@@ -191,7 +191,7 @@ pub struct WorkOptions {
     /// environment. Requires `identity`; fails preflight if any secret is
     /// unauthorized for that identity.
     pub with_secrets: bool,
-    /// Session temp root override (tests); default `$TMPDIR/sc-work-<pid>`.
+    /// Session temp root override (tests); forces ephemeral teardown.
     /// The directory is created fresh (`0700` on unix) and `work` refuses to
     /// run if it already exists — a pre-existing directory at this path is
     /// refused rather than reused, closing a squat-attack window on shared
@@ -238,12 +238,13 @@ fn create_session_root(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes the session temp tree however the session exits (success, error,
-/// or panic) — the zero-residue guarantee outside `.sc/`.
-struct Teardown(std::path::PathBuf);
+/// Clean up unless a recovery manifest takes ownership of the checkouts.
+struct Teardown(Option<std::path::PathBuf>);
 impl Drop for Teardown {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(root) = &self.0 {
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
 
@@ -253,11 +254,14 @@ impl Repo {
     /// `cmd` in each concurrently, and harvest changed workspaces to
     /// `<base_name>-<i>` branches. The current branch, HEAD, and the user's
     /// working tree are never touched. One workspace's failure (agent exit,
-    /// scanner rejection, harvest error) never aborts its siblings.
+    /// scanner rejection, harvest error) never aborts its siblings. Public
+    /// checkouts with a failed harvest remain in a named recovery session.
     pub fn work(&self, opts: WorkOptions) -> Result<Vec<WorkspaceOutcome>> {
         self.refuse_on_private("sc work")?;
-        if opts.agents == 0 {
-            return Err(Error::InvalidArgument("agents must be >= 1".into()));
+        if opts.agents == 0 || opts.agents > u32::MAX as usize {
+            return Err(Error::InvalidArgument(
+                "agents must fit a positive workspace index".into(),
+            ));
         }
         if opts.cmd.is_empty() {
             return Err(Error::InvalidArgument("empty agent command".into()));
@@ -318,11 +322,20 @@ impl Repo {
             _ => Vec::new(),
         };
 
+        // Never extend the lifetime of injected secrets or decrypted checkouts.
+        let recover = opts.session_root.is_none()
+            && !opts.with_secrets
+            && (opts.identity.is_none() || self.snapshot(&tip)?.protection.prefixes.is_empty());
+        let name = format!("recover-{}", scl_crypto::random_hex(8));
         let session_root = opts.session_root.clone().unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("sc-work-{}", std::process::id()))
+            if recover {
+                self.layout().ws_root(Some(&name))
+            } else {
+                std::env::temp_dir().join(format!("sc-work-{}", std::process::id()))
+            }
         });
         create_session_root(&session_root)?;
-        let _teardown = Teardown(session_root.clone());
+        let mut teardown = Teardown(Some(session_root.clone()));
 
         // The session's in-RAM workspace handles: N forks pin the base
         // snapshot and share the store's Arc'd blobs (asserted zero-copy in
@@ -349,8 +362,12 @@ impl Repo {
         let key = crate::cache::local_key(&self.layout)?;
         let mut dirs = Vec::with_capacity(labels.len());
         let mut caches = Vec::with_capacity(labels.len());
-        for label in &labels {
-            let dir = session_root.join(label);
+        for (i, label) in labels.iter().enumerate() {
+            let dir = if recover {
+                session_root.join((i + 1).to_string())
+            } else {
+                session_root.join(label)
+            };
             let mut cache = crate::cache::ProtectedCache::open(key, dir.clone(), None);
             let skipped = materialize_workspace(
                 self,
@@ -365,6 +382,32 @@ impl Repo {
             }
             dirs.push(dir);
             caches.push(cache);
+        }
+
+        // Publish before spawning so a failed manifest write cannot lose agent edits.
+        let mut recovery = None;
+        if recover {
+            let session = crate::ws::WsSession {
+                name: Some(name.clone()),
+                base_snapshot: tip,
+                base_branch: refs::current_branch(self.layout())?,
+                author: opts.author.clone(),
+                sparse: view.prefixes().to_vec(),
+                pending_refresh: None,
+                workspaces: dirs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, dir)| crate::ws::WsEntry {
+                        index: (i + 1) as u32,
+                        dir: dir.clone(),
+                        live: true,
+                        landed_tip: None,
+                    })
+                    .collect(),
+            };
+            crate::ws::write_manifest(self.layout(), &session)?;
+            teardown.0 = None;
+            recovery = Some(session);
         }
 
         // Spawn all agents first (they run concurrently), then await each. The
@@ -406,6 +449,24 @@ impl Repo {
                 agent_exit,
                 harvest,
             });
+        }
+
+        if let Some(mut session) = recovery {
+            for (entry, outcome) in session.workspaces.iter_mut().zip(&outcomes) {
+                entry.live = matches!(outcome.harvest, Err(_) | Ok(HarvestResult::Rejected(_)));
+            }
+            if session.workspaces.iter().any(|e| e.live) {
+                crate::ws::write_manifest(self.layout(), &session)?;
+                for e in session.workspaces {
+                    if e.live {
+                        eprintln!("workspace {} retained locally (may contain plaintext): {}; fix then run `sc ws harvest --session {name}`", e.index, e.dir.display());
+                    } else {
+                        std::fs::remove_dir_all(e.dir)?;
+                    }
+                }
+            } else {
+                std::fs::remove_dir_all(session_root)?;
+            }
         }
 
         let created: Vec<(String, Option<ObjectId>, Option<ObjectId>)> = outcomes
@@ -771,6 +832,27 @@ mod tests {
             None
         );
         assert!(session_root.exists());
+        drop(repo);
+        teardown(&root);
+    }
+
+    #[test]
+    fn failed_harvest_with_injected_secrets_stays_ephemeral() {
+        let (root, scratch) = setup("secret-teardown");
+        let repo = Repo::open(&root).unwrap();
+        let (sk, pk) = scl_crypto::generate_keypair();
+        repo.secret_add("DEMO_TOKEN", b"AKIAIOSFODNN7EXAMPLE", &[pk])
+            .unwrap();
+        let mut opts = work_opts(1, &["sh", "-c", "echo \"$DEMO_TOKEN\" > draft"], &scratch);
+        opts.session_root = None;
+        opts.with_secrets = true;
+        opts.identity = Some(sk);
+        let outcomes = repo.work(opts).unwrap();
+        assert!(matches!(
+            outcomes[0].harvest,
+            Ok(HarvestResult::Rejected(_))
+        ));
+        assert!(repo.ws_sessions().unwrap().is_empty());
         drop(repo);
         teardown(&root);
     }

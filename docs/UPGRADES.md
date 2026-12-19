@@ -20,13 +20,13 @@ or in-place downgrade is supported.
    also needs its promisor to recover omitted content.
 3. Rehearse in a disposable VM or separate filesystem namespace with only
    copies of the checkouts, session directories and remotes accessible.
-   Workspace manifests contain absolute paths. Copying a checkout to a new
-   directory on the same host can leave refresh writing to the original
-   workspace and harvest deleting it. Map the original absolute paths to
-   the copies inside the isolated environment. Before running any session
-   command, verify that every workspace path in every manifest resolves to
-   the intended copy, including through symlinks. Stop if any path is missing
-   or points outside the copies. Even opening a repository can import signatures.
+   At revision `9e53b748`, copying checkout A to B leaves absolute paths
+   to A in B’s session manifests. In B, `sc ws refresh` can write to A
+   and `sc ws abandon 1` or harvest can delete A’s workspace. For older
+   binaries, map the original absolute paths to the copies inside the
+   isolated environment and verify every path before use. With this build,
+   follow the relocation procedure below. Even opening a repository can
+   import signatures.
 4. Upgrade all clients and servers
    together, including the remote `sc` invoked by SSH. Wire v6 requires an
    exact match. Never mix writers across the #264 directory bucket locking
@@ -34,7 +34,36 @@ or in-place downgrade is supported.
    private reads with the intended identity before resuming writes or GC.
    Review recipients before accepting them for a new seal (ADR-0059).
 
+## Moving or copying a repository with open workspaces
+
+Stop writers and agents first. Use an independent copy including hidden
+files, without hard links, bind mounts or symlinks back to the original.
+In the destination, run `sc doctor`. A stale manifest blocks session use
+and GC. Check that the numbered directories in `.sc/ws` or `.sc/ws-NAME`
+contain the intended edits. Restore missing directories from backup.
+
+Run `sc ws relocate` for the unnamed session or `sc ws relocate --session NAME`
+for a named one. Repeat `sc doctor` until every session passes. Relocation
+only rewrites the selected local manifest. It never fetches missing files
+from the old location. It refuses busy workspaces and symlinked session
+or checkout directories. Finish any pending refresh before harvesting.
+Check remotes separately before fetching or pushing.
+
 ## Recovery
+
+A nonzero `sc work` agent exit still leaves successfully harvested edits on
+the reported branch. For public work that fails harvest, including scanner
+rejections, look for a `recover-…` session in `sc doctor`. Inspect with
+`sc ws list --session NAME`. The retained directory may contain plaintext,
+including rejected files. Keep it private. Fix the files and run
+`sc ws harvest --session NAME` on the original branch to land the edits,
+or discard them with `sc ws abandon --session NAME`. Successful siblings
+already have their normal results. After a process crash, stop surviving
+children and compare branches before retrying.
+
+Sessions using `--with-secrets` or an identity with protected prefixes
+retain their ephemeral teardown behavior. Use a durable `sc ws fork`
+session from the start if those edits must survive a failed harvest.
 
 On a handshake mismatch, align both peers and retry. For a stopped merge
 or rebase, inspect `sc conflicts`, resolve the files, then use `sc commit -m

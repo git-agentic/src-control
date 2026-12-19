@@ -2399,6 +2399,15 @@ mod tests {
             let _g = FailGuard::after(1);
             repo.ws_refresh(None, None, None).unwrap_err();
         }
+        // A moved checkout must resume the same plan, including dirty candidates.
+        let original = repo.ws_session(None).unwrap().unwrap();
+        let mut stale = original.clone();
+        for entry in &mut stale.workspaces {
+            entry.dir = root.join("old-location").join(entry.index.to_string());
+        }
+        write_manifest(repo.layout(), &stale).unwrap();
+        repo.ws_relocate(None).unwrap();
+        assert_eq!(repo.ws_session(None).unwrap().unwrap(), original);
         let r = repo.ws_refresh(None, None, None).unwrap();
         assert_eq!(r.to, tip);
         assert_eq!(base_of(&repo, None), tip);

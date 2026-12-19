@@ -328,19 +328,58 @@ impl SessionToml {
 
 /// Read one session's manifest (`None` = the unnamed session), if open.
 pub(crate) fn read_manifest(layout: &Layout, name: Option<&str>) -> Result<Option<WsSession>> {
+    load_session(layout, name, false)
+}
+
+// Never resolve or stat a stored path. Only the local session and index select a checkout.
+fn load_session(layout: &Layout, name: Option<&str>, relocate: bool) -> Result<Option<WsSession>> {
     if let Some(n) = name {
         // `--session` reaches here unchecked; a `..` must not leave `.sc/`.
         validate_session_name(n)?;
     }
-    match std::fs::read_to_string(manifest_path(layout, name)) {
-        Ok(text) => {
-            let raw: SessionToml =
-                toml::from_str(&text).map_err(|e| bad(format!("malformed: {e}")))?;
-            SessionToml::into_session(raw, name).map(Some)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    let root = ws_dir(layout, name);
+    let path = manifest_path(layout, name);
+    let Some(dir) = worktree::lstat(&root)? else {
+        return Ok(None);
+    };
+    if !dir.is_dir() {
+        return Err(bad(format!("unsafe session directory {}", root.display())));
     }
+    let Some(file) = worktree::lstat(&path)? else {
+        return Ok(None);
+    };
+    if !file.is_file() {
+        return Err(bad(format!("unsafe manifest {}", path.display())));
+    }
+    let text = std::fs::read_to_string(path)?;
+    let raw = toml::from_str(&text).map_err(|e| bad(format!("malformed: {e}")))?;
+    let mut session = SessionToml::into_session(raw, name)?;
+    for (pos, entry) in session.workspaces.iter_mut().enumerate() {
+        if entry.index as usize != pos + 1 {
+            return Err(bad("invalid workspace index sequence"));
+        }
+        let local = root.join(entry.index.to_string());
+        if !relocate && entry.dir != local {
+            let flag = name.map(|n| format!(" --session {n}")).unwrap_or_default();
+            return Err(bad(format!("workspace {} belongs to another location; verify the copy and run `sc ws relocate{flag}`", entry.index)));
+        }
+        if entry.live && !worktree::lstat(&local)?.is_some_and(|m| m.is_dir()) {
+            return Err(bad(format!(
+                "missing or unsafe workspace {}; restore the local directory from backup",
+                local.display()
+            )));
+        }
+        for file in [
+            running_path(layout, name, entry.index),
+            layout.ws_cache_path(name, entry.index as usize),
+        ] {
+            if worktree::lstat(&file)?.is_some_and(|m| !m.is_file()) {
+                return Err(bad(format!("unsafe workspace metadata {}", file.display())));
+            }
+        }
+        entry.dir = local;
+    }
+    Ok(Some(session))
 }
 
 /// Every open session: the unnamed one first, then named ones by name. A
@@ -354,7 +393,8 @@ pub(crate) fn list_sessions(layout: &Layout) -> Result<Vec<WsSession>> {
         let file = e.file_name();
         // A stray file or oddly named entry must not break gc or `ws list`.
         if let Some(n) = file.to_str().and_then(|f| f.strip_prefix("ws-")) {
-            if e.path().is_dir() && validate_session_name(n).is_ok() {
+            let kind = e.file_type()?;
+            if validate_session_name(n).is_ok() && (kind.is_dir() || kind.is_symlink()) {
                 names.push(n.to_string());
             }
         }
@@ -513,6 +553,16 @@ impl Repo {
         Ok(session)
     }
 
+    /// Rebind one moved session to its existing local checkouts, preserving refresh state.
+    pub fn ws_relocate(&self, name: Option<&str>) -> Result<()> {
+        let session = load_session(self.layout(), name, true)?
+            .ok_or_else(|| Error::InvalidArgument("no such workspace session".into()))?;
+        for e in session.workspaces.iter().filter(|e| e.live) {
+            ensure_idle(self.layout(), name, e.index)?;
+        }
+        write_manifest(self.layout(), &session)
+    }
+
     /// The manifest of session `name` (`None` = the unnamed one), if open.
     pub fn ws_session(&self, name: Option<&str>) -> Result<Option<WsSession>> {
         read_manifest(self.layout(), name)
@@ -541,6 +591,17 @@ impl Repo {
     /// over N workspaces used to parse the manifest N times for one listing
     /// (P21).
     pub fn ws_changed_for(&self, session: &WsSession, entry: &WsEntry) -> Result<bool> {
+        let name = session.name.as_deref();
+        if let Some(n) = name {
+            validate_session_name(n)?;
+        }
+        let root = ws_dir(self.layout(), name);
+        if entry.dir != root.join(entry.index.to_string())
+            || !root.symlink_metadata()?.is_dir()
+            || !entry.dir.symlink_metadata()?.is_dir()
+        {
+            return Err(bad("unsafe workspace location"));
+        }
         let base = self.snapshot(&session.base_snapshot)?;
         let ws = Layout::at(&entry.dir);
         // Sparse-aware (P24 Task 4). Uses the session's own FORK-TIME spec,

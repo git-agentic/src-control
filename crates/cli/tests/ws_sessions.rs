@@ -215,3 +215,120 @@ fn refresh_keeps_a_workspace_edit_and_refuses_a_conflict() {
     assert!(String::from_utf8_lossy(&h.stdout).contains("fallback: branch a-1"));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+#[cfg(unix)]
+fn copied_checkout_never_uses_source_workspaces() {
+    let source = setup("source");
+    let copy = source.with_extension("copy");
+    let dir = forked_dir(&ok(
+        &source,
+        &["ws", "fork", "--agents", "1", "--name", "team"],
+    ));
+    std::fs::write(dir.join("edit"), "source").unwrap();
+    assert!(Command::new("cp")
+        .arg("-R")
+        .arg(&source)
+        .arg(&copy)
+        .status()
+        .unwrap()
+        .success());
+    let local = copy.join(".sc/ws-team/1");
+    std::fs::write(local.join("edit"), "copy").unwrap();
+    for op in ["abandon", "run", "list", "refresh", "harvest"] {
+        let mut args = vec!["ws", op, "--session", "team"];
+        match op {
+            "abandon" => args.push("1"),
+            "run" => args.extend(["1", "--", "touch", "ran"]),
+            _ => {}
+        }
+        let out = sc(&copy, &args);
+        assert!(!out.status.success(), "{args:?} followed the old path");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ws relocate"));
+    }
+    let diagnosis = sc(&copy, &["doctor"]);
+    assert!(!diagnosis.status.success());
+    assert!(String::from_utf8_lossy(&diagnosis.stderr).contains("ws relocate --session team"));
+    let relocate = ["ws", "relocate", "--session", "team"];
+    let saved = local.with_file_name("saved");
+    std::fs::rename(&local, &saved).unwrap();
+    assert!(!sc(&copy, &relocate).status.success());
+    std::os::unix::fs::symlink(&dir, &local).unwrap();
+    assert!(!sc(&copy, &relocate).status.success());
+    std::fs::remove_file(&local).unwrap();
+    std::fs::rename(saved, &local).unwrap();
+    ok(&copy, &relocate);
+    ok(&copy, &["doctor"]);
+    ok(&copy, &["ws", "harvest", "--session", "team"]);
+    assert_eq!(std::fs::read_to_string(copy.join("edit")).unwrap(), "copy");
+    assert_eq!(std::fs::read_to_string(dir.join("edit")).unwrap(), "source");
+    assert!(!dir.join("ran").exists());
+    for path in [copy, source] {
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn failed_public_harvest_survives_without_replaying_successes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = setup("recover");
+    let out = sc(&root, &["work", "--agents", "2", "--", "sh", "-c",
+        "if test \"$SC_WORKSPACE\" = work-1; then echo AKIAIOSFODNN7EXAMPLE > draft; exit 3; else echo done > good; fi"]);
+    assert!(!out.status.success());
+    let doctor = ok(&root, &["doctor"]);
+    let name = doctor.split_once("--session ").unwrap().1.trim();
+    assert!(name.starts_with("recover-"));
+    let session = root.join(format!(".sc/ws-{name}"));
+    assert_eq!(session.metadata().unwrap().permissions().mode() & 0o077, 0);
+    assert!(!session.join("2").exists());
+    assert!(!root.join(".sc/refs/heads/work-1").exists());
+    assert!(root.join(".sc/refs/heads/work-2").exists());
+    assert!(!sc(&root, &["ws", "harvest", "--session", name])
+        .status
+        .success());
+    let draft = session.join("1/draft");
+    assert_eq!(
+        std::fs::read_to_string(&draft).unwrap(),
+        "AKIAIOSFODNN7EXAMPLE\n"
+    );
+    std::fs::write(draft, "fixed").unwrap();
+    ok(&root, &["ws", "harvest", "--session", name]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("draft")).unwrap(),
+        "fixed"
+    );
+    assert!(!session.exists());
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn moved_unnamed_session_refuses_busy_or_linked_state() {
+    let source = setup("moved");
+    ok(&source, &["ws", "fork", "--agents", "1"]);
+    let root = source.with_extension("moved");
+    std::fs::rename(&source, &root).unwrap();
+    let session = root.join(".sc/ws");
+    let saved = root.join(".sc/saved");
+    std::fs::rename(&session, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &session).unwrap();
+    let relocate = ["ws", "relocate"];
+    assert!(!sc(&root, &relocate).status.success());
+    std::fs::remove_file(&session).unwrap();
+    std::fs::rename(saved, &session).unwrap();
+    let manifest = session.join("session.toml");
+    let before = std::fs::read(&manifest).unwrap();
+    let marker = session.join("running-1");
+    std::fs::write(&marker, std::process::id().to_string()).unwrap();
+    assert!(!sc(&root, &relocate).status.success());
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    std::fs::remove_file(marker).unwrap();
+    ok(&root, &relocate);
+    ok(&root, &["ws", "abandon"]);
+    assert!(!session.exists());
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!root.exists());
+}
