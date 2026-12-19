@@ -212,6 +212,12 @@ stays 6.
   and a later re-grant of Mallory at a higher epoch is sealed to without a
   prompt. Recording the grant epoch with each `path:` pair would close it
   (deferred).
-- **`sc work` discards a refused agent's work.** Its harvest error is reported
-  per workspace, but the temporary checkouts go with the session. Accept the
-  keys first (`sc policy accept`); `sc ws` workspaces persist and can retry.
+- **Workspace preflight.** `sc work` checks the granted path recipients in
+  the agent view before launching any command, even when the command might
+  leave protected files untouched. The seal check still runs at harvest.
+  Use `sc ws` for durable work that can be retried.
+
+`sc policy status` checks all granted path recipients and secret wrap labels
+at a public HEAD, or the current private manifest's recipient labels. It
+reports pending pairs with the same commands as a refused seal and exits
+nonzero without recording approvals. It does not authenticate wrap labels.

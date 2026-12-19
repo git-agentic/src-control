@@ -147,6 +147,7 @@ cargo run --bin sc -- rewrap [--identity <key>] [--dry-run] [--rotate]   # one-c
 cargo run --bin sc -- escrow add <pubkey-or-name>    # append a break-glass key (list)
 cargo run --bin sc -- escrow remove <id-or-name>
 cargo run --bin sc -- escrow show                    # lists all escrow keys
+cargo run --bin sc -- policy status           # report pending recipients at HEAD without accepting
 cargo run --bin sc -- policy accept <scope> --key <scl-pk|id>[,...] [--allow-unknown]
                                               # accept recipients for path:<prefix>, secret:<NAME> or
                                               # branch:<name> (local .sc/accepted-recipients; a seal

@@ -178,6 +178,52 @@ fn origin_and_clone(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Strin
 }
 
 #[test]
+#[cfg(unix)]
+fn work_checks_path_policy_before_launch_but_does_not_require_secret_rotation() {
+    let (root, b, alice_pk, _) = origin_and_clone("preflight");
+    let marker = root.join("ran");
+    let work = || {
+        sc(
+            &b,
+            &[
+                "work",
+                "--agents",
+                "1",
+                "--",
+                "touch",
+                marker.to_str().unwrap(),
+            ],
+        )
+    };
+    let refused = work();
+    assert!(!marker.exists(), "agent launched before policy preflight");
+    assert!(!refused.status.success() && stderr(&refused).contains("path:secret/"));
+    let pending = sc(&b, &["policy", "status"]);
+    assert!(!pending.status.success());
+    assert!(stderr(&pending).contains("path:secret/") && stderr(&pending).contains("secret:DB"));
+    assert!(!b.join(".sc/accepted-recipients").exists());
+    assert!(sc(
+        &b,
+        &["policy", "accept", "path:secret/", "--key", &alice_pk]
+    )
+    .status
+    .success());
+    let allowed = work();
+    assert!(
+        allowed.status.success() && marker.exists(),
+        "{}",
+        stderr(&allowed)
+    );
+    assert!(
+        sc(&b, &["policy", "accept", "secret:DB", "--key", &alice_pk])
+            .status
+            .success()
+    );
+    assert!(sc(&b, &["policy", "status"]).status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_fresh_clone_refuses_a_rule_seal_until_the_key_is_accepted() {
     let (root, b, alice_pk, _) = origin_and_clone("clone-commit");
     std::fs::create_dir_all(b.join("secret")).unwrap();

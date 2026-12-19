@@ -287,7 +287,14 @@ impl Repo {
         // Unsafe tree paths refuse before the session root exists (a full
         // clone has no other check until the agents' checkouts are written).
         {
-            let tip_root = self.snapshot(&tip)?.root;
+            let snapshot = self.snapshot(&tip)?;
+            // A temporary checkout cannot retry harvest after the session ends.
+            if !snapshot.protection.prefixes.is_empty() {
+                crate::accepted::refuse_if_any(
+                    self.accepted()?.pending_paths(&snapshot.protection, &view),
+                )?;
+            }
+            let tip_root = snapshot.root;
             let store_arc = self.vfs().store();
             let mut store = store_arc.lock().unwrap();
             crate::worktree::preflight_paths(&mut store, tip_root, &view)?;

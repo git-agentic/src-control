@@ -785,6 +785,8 @@ enum EscrowOp {
 
 #[derive(Subcommand)]
 enum PolicyOp {
+    /// Check HEAD's path and secret recipients, or the private branch manifest.
+    Status,
     /// Accept recipients for a scope: `path:<prefix>`, `secret:<NAME>` or
     /// `branch:<name>`. Allowed while a merge, pick or rebase is stopped.
     Accept {
@@ -3470,6 +3472,10 @@ fn parse_recipient_ref(
 fn run_policy(op: PolicyOp) -> Result<()> {
     let repo = open_repo()?;
     match op {
+        PolicyOp::Status => {
+            repo.check_policy()?;
+            println!("no pending recipients at HEAD");
+        }
         PolicyOp::Accept {
             scope,
             key,
