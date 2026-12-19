@@ -405,10 +405,11 @@ impl Repo {
                     })
                     .collect(),
             };
+            crate::ws::git_ceiling(&session_root)?;
             for entry in &session.workspaces {
-                std::fs::write(
-                    crate::ws::running_path(self.layout(), Some(&name), entry.index),
-                    std::process::id().to_string(),
+                scl_core::fsutil::atomic_write_durable(
+                    &crate::ws::running_path(self.layout(), Some(&name), entry.index),
+                    b"launching",
                 )?;
             }
             crate::ws::write_manifest(self.layout(), &session)?;

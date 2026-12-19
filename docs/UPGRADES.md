@@ -59,9 +59,11 @@ including rejected files. Keep it private. Fix the files and run
 `sc ws harvest --session NAME` on the original branch to land the edits,
 or discard them with `sc ws abandon --session NAME`. Successful siblings
 already have their normal results. After a process crash, stop surviving
-children and compare branches before retrying.
+children and compare branches before retrying. If a launch was interrupted
+before the child PID was recorded, the printed `running-N` file contains
+`launching`. Remove that marker only after confirming no agent survives.
 
-Sessions using `--with-secrets` or an identity with protected prefixes
+Sessions using `--with-secrets` or an identity with wrapped file keys
 retain their ephemeral teardown behavior. Use a durable `sc ws fork`
 session from the start if those edits must survive a failed harvest.
 

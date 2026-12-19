@@ -724,12 +724,15 @@ impl Repo {
             ensure_idle(self.layout(), name, e.index)?;
         }
         if let Some(i) = index {
-            session
+            let entry = session
                 .workspaces
                 .iter_mut()
                 .find(|e| e.index == i)
-                .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {i}")))?
-                .live = false;
+                .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {i}")))?;
+            if !entry.live {
+                return Ok(session.workspaces.iter().filter(|e| e.live).count());
+            }
+            entry.live = false;
         } else {
             for e in &mut session.workspaces {
                 e.live = false;
@@ -1332,6 +1335,19 @@ pub struct WsRunPlan {
     envs: Vec<(String, std::ffi::OsString)>,
 }
 
+pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<&std::path::Path> {
+    if root
+        .as_os_str()
+        .as_encoded_bytes()
+        .contains(&if cfg!(windows) { b';' } else { b':' })
+    {
+        return Err(Error::InvalidArgument(
+            "workspace path contains a Git path-list separator".into(),
+        ));
+    }
+    Ok(root)
+}
+
 impl WsRunPlan {
     /// Spawn `cmd` in the workspace dir with `SC_WORKSPACE` and
     /// `SC_WORKSPACE_DIR` set and return its exit code.
@@ -1343,22 +1359,24 @@ impl WsRunPlan {
         command
             .args(args)
             .current_dir(&self.dir)
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                git_ceiling(self.dir.parent().expect("workspace root"))?,
+            )
             .env("SC_WORKSPACE", &self.label)
             .env("SC_WORKSPACE_DIR", &self.dir);
         for (k, v) in &self.envs {
             command.env(k, v);
         }
+        scl_core::fsutil::atomic_write_durable(&self.marker, b"launching")?;
         let mut child = command.spawn()?;
         // Record the child too: if `sc` is killed first, the orphan keeps the
-        // workspace busy. Best effort; the parent pid is already in the file.
+        // workspace busy. A failed update leaves the busy launch marker.
         if let Err(e) = scl_core::fsutil::atomic_write_durable(
             &self.marker,
             format!("{} {}", std::process::id(), child.id()).as_bytes(),
         ) {
-            eprintln!(
-                "warning: could not record the command's pid ({e}); the workspace is \
-                 protected from harvest and abandon only while `sc` itself runs"
-            );
+            eprintln!("warning: could not record the command's pid ({e})");
         }
         Ok(child.wait()?.code().unwrap_or(1))
     }

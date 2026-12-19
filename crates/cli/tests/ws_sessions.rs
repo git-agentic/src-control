@@ -294,6 +294,20 @@ fn failed_public_harvest_survives_without_replaying_successes() {
     assert!(!sc(&root, &["ws", "harvest", "--session", name])
         .status
         .success());
+    ok(
+        &root,
+        &[
+            "ws",
+            "run",
+            "--session",
+            name,
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "! git rev-parse --git-dir",
+        ],
+    );
     let draft = session.join("1/draft");
     assert_eq!(
         std::fs::read_to_string(&draft).unwrap(),
@@ -348,6 +362,23 @@ fn abandon_missing_checkout_keeps_sibling_usable() {
     ok(&root, &["ws", "abandon", "1"]);
     ok(&root, &["ws", "list"]);
     assert!(root.join(".sc/ws/2/shared.txt").exists());
+    std::fs::create_dir(root.join(".sc/ws/1")).unwrap();
+    ok(&root, &["ws", "abandon", "1"]);
+    assert!(root.join(".sc/ws/1").exists());
+    let marker = root.join(".sc/ws/running-2");
+    std::fs::write(&marker, "launching").unwrap();
+    assert!(!sc(&root, &["ws", "abandon"]).status.success());
+    std::fs::remove_file(marker).unwrap();
     ok(&root, &["ws", "abandon"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ambiguous_git_ceiling_refuses_before_execution() {
+    let root = setup("bad:ceiling");
+    assert!(!sc(&root, &["work", "--agents", "1", "--", "true"])
+        .status
+        .success());
     std::fs::remove_dir_all(root).unwrap();
 }
