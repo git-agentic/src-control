@@ -60,7 +60,9 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
 
    Transfer only `provenance.json` to an empty directory on the signing
    device. Compare its SHA-256 with the recorded digest and confirm the
-   revision before signing. Stop on any mismatch. In that directory run
+   revision before signing. Stop on any mismatch. In the signing device's
+   shell, set `KEY` to the absolute path of the authorized private key on
+   that device. Run this command from the directory containing the manifest.
 
    ```bash
    ssh-keygen -Y sign -f "$KEY" -n src-control-candidate provenance.json
