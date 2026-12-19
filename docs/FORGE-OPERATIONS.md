@@ -84,7 +84,7 @@ The job reads a Git archive in a temporary filesystem with no network or
 host mounts. It gets one CPU, 1 GiB memory, 128 processes and ten minutes.
 The controller posts pending and a final `sc/isolated` status. Reconcile
 pending statuses after worker loss. Run the disposable integration test
-with both binaries on PATH and a local busybox:latest image using
+with both binaries on PATH and the BusyBox digest pinned in the Linux CI job using
 `python3 -B crates/forge/tests/agent_workflows.py`.
 
 ## Serving
@@ -194,13 +194,28 @@ schema and recovered state before admitting writes. Startup rewrites hooks and m
 the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
 Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
 
-### Local rehearsal (#408, 2026-12-14)
+### Schema 6 to 7 rehearsal
+
+Build the old forge from `b1034de701849f54eb49c054d4450e8d5a36fbde`
+and the new forge from the candidate revision in separate source exports.
+Run the following against the actual binaries on a disposable Linux host
+where /dev/shm is a separate filesystem.
+
+```sh
+python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema7 /dev/shm
+```
+
+The rehearsal verifies an empty initial journal, persists a new status event
+across restore and restart, checks Git reads and writes, requires the old
+binary to refuse schema 7 and restores the stopped schema 6 backup.
+
+### Historical schema 5 to 6 rehearsal (#408, 2026-12-14)
 
 Both `scl-forge` 0.1.0 debug builds used Rust 1.96.1 on Linux x86_64, Git 2.53.0 and Python 3.14.4.
 To repeat, use separate source exports of `220e9db632c0ce3d472a5833ea247d6f072821b7` (schema 5, before #335)
 and `5ed0abe12e0788f7ff29c68a33f680d4630c2a7c` (schema 6) in `old/` and `current/`. Include each revision's
 locked workspace and the old vendored patch. Run the following in a disposable directory with the
-[rehearsal script](../crates/forge/tests/recovery.py) from this change in `current/crates/forge/tests/`.
+[historical rehearsal script](https://github.com/git-agentic/src-control/blob/b1034de701849f54eb49c054d4450e8d5a36fbde/crates/forge/tests/recovery.py) in `current/crates/forge/tests/`.
 
 ```sh
 (cd old && cargo build --locked -p scl-forge && cp target/debug/sc-forge ../old-forge)

@@ -15,9 +15,20 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
 2. Require a successful run. Inspect the CLI checkout, independent residue and
    switch checks, browser CSP check and installed application picker checks.
    Download the **unsigned** artifact from that run to an empty directory.
+   The separate provenance job issues and verifies GitHub build attestations
+   for each staged file. The maintainer signature is still required for release.
    Compare the archive digest with the Actions upload digest before extracting.
    Record the run URL, artifact ID, archive digest and revision independently.
-   Never sign an arbitrary supplied directory.
+   Never sign an arbitrary supplied directory. With `DIR` set to the extracted
+   directory and `SHA` to the reviewed revision, independently verify each file.
+
+   ```bash
+   for file in "$DIR"/*; do
+     gh attestation verify "$file" --repo git-agentic/src-control \
+       --signer-workflow git-agentic/src-control/.github/workflows/candidate.yml \
+       --source-digest "$SHA" --source-ref refs/heads/main --deny-self-hosted-runners || exit 1
+   done
+   ```
 3. On a trusted Linux workstation with Python 3.11+ and OpenSSH, use a clean
    checkout of the reviewed revision. Set `DIR` to the extracted directory,
    `SHA` to the independently reviewed commit, `KEY` to the authorized offline
@@ -39,8 +50,8 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
    header from `U` to `V` and require signature verification to fail. OpenSSH
    can ignore bytes appended after the footer. Discard the copies. CI rehearses these failure modes with an
    isolated test key. The maintainer signature authenticates the inventory.
-   Builder-issued SLSA provenance, reproducibility and publication remain open
-   under T-24.
+   Record the successful build attestation verification separately. Reproducibility
+   and publication remain open under T-24.
 
 ## Packaged application gate
 

@@ -1,4 +1,4 @@
-"""Disposable schema 5 -> 6 rehearsal. See docs/FORGE-OPERATIONS.md."""
+"""Disposable schema 6 -> 7 rehearsal. See docs/FORGE-OPERATIONS.md."""
 
 import base64
 import contextlib
@@ -86,10 +86,7 @@ def inspect(data, version):
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.execute("PRAGMA user_version").fetchone() == (version,)
-        if version == 6:
-            assert db.execute("SELECT id, pull_floor FROM repos").fetchall() == [(repo_id, 0)]
-        else:
-            assert "pull_floor" not in {row[1] for row in db.execute("PRAGMA table_info(repos)")}
+        assert db.execute("SELECT id, pull_floor FROM repos").fetchall() == [(repo_id, 0)]
     bare = data / "repos" / f"{repo_id}.git"
     git(bare, "fsck", "--full")
     assert git(bare, "show", "refs/forge/pull/1/head:payload") == "retained"
@@ -124,6 +121,8 @@ def restore(label, backup, binary, version, tip, refs):
         written = time.monotonic()
     with serve(binary, data) as port:
         assert inspect(data, version) == {**actual, "refs/heads/probe": new}
+        if version == 7:
+            assert api(port, path + "/sc/events") == events
         work = verify(port, label + "-restart", tip)
         assert git(work, "rev-parse", "origin/probe") == new
         assert git(work, "show", "origin/probe:payload") == label
@@ -134,7 +133,7 @@ def restore(label, backup, binary, version, tip, refs):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 4:
-        sys.exit("usage: python3 recovery.py SCHEMA_5_BINARY SCHEMA_6_BINARY RESTORE_PARENT (no -O)")
+        sys.exit("usage: python3 recovery.py SCHEMA_6_BINARY SCHEMA_7_BINARY RESTORE_PARENT (no -O)")
     old, current, parent = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=parent) as dest:
         root = Path(tmp).resolve()
@@ -167,26 +166,30 @@ if __name__ == "__main__":
             api(port, path + "/pulls", "POST", {"title": "Keep me", "head": "topic", "base": "main"})
             api(port, path + "/branches/topic", "DELETE")
 
-        refs = inspect(source, 5)
+        refs = inspect(source, 6)
         assert refs == {"refs/heads/main": base, "refs/tags/v1": base,
                         "refs/forge/pull/1/head": retained}, refs
         print(refs)
         backup = shutil.copytree(source, root / "pre-upgrade", symlinks=True)
         with serve(current, source) as port:
             # The first restart adds a retention ref for the stored PR base.
-            migrated = inspect(source, 6)
+            migrated = inspect(source, 7)
             assert migrated == {**refs, "refs/forge/pull/1/base": base}, migrated
+            assert api(port, path + "/sc/events") == []
+            api(port, path + "/statuses/" + base, "POST", {"context": "probe", "state": "success"})
+            events = api(port, path + "/sc/events")
+            assert len(events) == 1 and events[0]["tip"] == base and events[0]["context"] == "probe"
             work = verify(port, "upgraded", base)
             upgraded = commit(work, "upgrade")
             git(work, "push", "-q", "origin", "main")
-        upgraded_refs = inspect(source, 6)
+        upgraded_refs = inspect(source, 7)
         assert upgraded_refs == {**migrated, "refs/heads/main": upgraded}, upgraded_refs
         print(upgraded_refs)
         snapshot = shutil.copytree(source, root / "post-upgrade", symlinks=True)
         shutil.rmtree(source)
-        restored = restore("current", snapshot, current, 6, upgraded, upgraded_refs)
+        restored = restore("current", snapshot, current, 7, upgraded, upgraded_refs)
         refusal = subprocess.run(serve_args(old, restored), capture_output=True, timeout=15)
-        assert refusal.returncode != 0 and b"schema 6 is newer than this binary's 5" in refusal.stderr
-        restore("rollback", backup, old, 5, base, refs)
+        assert refusal.returncode != 0 and b"schema 7 is newer than this binary's 6" in refusal.stderr
+        restore("rollback", backup, old, 6, base, refs)
     assert not root.exists() and not destination.exists()
     print("recovery rehearsal passed, fixture removed")

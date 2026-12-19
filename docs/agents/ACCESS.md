@@ -26,7 +26,7 @@ it as the revocation checklist. Written as OSTIF-audit follow-up T-14 (G-012).
 
 | Principal | Scope | Notes |
 |---|---|---|
-| `GITHUB_TOKEN` — `candidate.yml` | `contents: read` | Manual main-only staging. No publishing or signing credentials. Offline release signer and trusted public-key distribution remain prerequisites. |
+| `GITHUB_TOKEN` — `candidate.yml` | `contents: read`. Only the separate provenance job adds `actions: read`, `id-token: write` and `attestations: write`. | Manual main-only staging. GitHub attests the build artifacts. Offline release signing and trusted public-key distribution remain prerequisites. |
 | `GITHUB_TOKEN` — `ci.yml` | `contents: read` | Ephemeral per-run. |
 | `GITHUB_TOKEN` — `codeql.yml` | `contents: read` top-level; analyze job adds `security-events: write`, `actions: read` | Ephemeral per-run. |
 | `GITHUB_TOKEN` — `audit.yml` | `contents: read`, `checks: write`, `issues: write` (job-scoped as of audit T-20) | Files RustSec findings as public issues. |
