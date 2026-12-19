@@ -15,6 +15,7 @@ pub mod cgi;
 pub mod content_api;
 pub mod content_write;
 pub mod db;
+mod events;
 pub mod gitobj;
 pub mod gitproc;
 pub mod gitread;

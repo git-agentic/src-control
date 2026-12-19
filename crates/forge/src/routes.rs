@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 /// Process-wide state shared by every request.
 pub struct App {
+    pub(crate) changes: tokio::sync::broadcast::Sender<i64>,
     pub data_dir: PathBuf,
     /// `--public-url` without a trailing slash; the base of every URL in bodies.
     pub base: String,
@@ -43,6 +44,7 @@ impl App {
     ) -> App {
         scl_crypto::warm_up();
         App {
+            changes: tokio::sync::broadcast::channel(256).0,
             data_dir,
             base: public_url.trim_end_matches('/').to_string(),
             backoff: Backoff::default(),
@@ -288,6 +290,22 @@ pub static ROUTES: &[Route] = &[
         n(Cat::Organization, Level::Write),
         OrgOwnerOrSiteAdmin("o"),
         repo_api::create_org_repo,
+    ),
+    r(
+        "GET",
+        "/repos/{o}/{r}/sc/events",
+        Token,
+        n(Cat::Repository, Level::Read),
+        Repo(Perm::Read),
+        crate::events::list,
+    ),
+    r(
+        "POST",
+        "/repos/{o}/{r}/sc/reviews",
+        Token,
+        n(Cat::Repository, Level::Write),
+        Repo(Perm::Write),
+        crate::events::review,
     ),
     r(
         "GET",
@@ -892,12 +910,17 @@ pub fn dispatch(app: &App, req: &Req) -> Resp {
     if let Some(msg) = denied {
         return error(&app.base, 403, msg);
     }
-    (route.handler)(&mut Ctx {
+    let repo = access.as_ref().map(|a| a.repo.id);
+    let response = (route.handler)(&mut Ctx {
         app,
         req,
         conn: &mut conn,
         who: &who,
         access,
         params,
-    })
+    });
+    if let Some(id) = repo.filter(|_| conn.total_changes() > 0) {
+        let _ = app.changes.send(id);
+    }
+    response
 }

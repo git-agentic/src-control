@@ -215,6 +215,7 @@ fn text(status: u16, body: &str) -> crate::http::Resp {
         headers: vec![("content-type", "text/plain;charset=utf-8".into())],
         body: body.as_bytes().to_vec(),
         delay: Duration::ZERO,
+        wait_repo: None,
         hold: None,
     }
 }
@@ -841,6 +842,7 @@ impl Supervise {
                 // takes the shared lifecycle lock).
                 drop(reg);
                 crate::pulls::sync(&app.life, &conn, repo_id, crate::timefmt::now());
+                let _ = app.changes.send(repo_id);
             }
         }
         let _ = std::fs::remove_file(&marker);

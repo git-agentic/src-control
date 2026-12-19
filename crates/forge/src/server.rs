@@ -169,14 +169,38 @@ async fn handle_request(
         body,
         source,
     };
-    let resp = tokio::task::spawn_blocking(move || dispatch(&app, &r))
-        .await
-        .unwrap_or_else(|_| {
-            Resp::json(
+    // Subscribe before reading so a commit between the query and sleep cannot be missed.
+    let mut changes = (r.param("wait") == Some("1")).then(|| app.changes.subscribe());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let r = Arc::new(r);
+    let resp = loop {
+        let (shared, req) = (app.clone(), r.clone());
+        let Ok(response) = tokio::task::spawn_blocking(move || dispatch(&shared, &req)).await
+        else {
+            return Ok(to_response(crate::http::error(
+                &app.base,
                 500,
-                &serde_json::json!({"message": "internal server error"}),
-            )
-        });
+                "internal server error",
+            )));
+        };
+        let Some(rx) = &mut changes else {
+            break response;
+        };
+        let Some(repo) = response.wait_repo else {
+            break response;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            break response;
+        }
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(id)) if repo != id => continue,
+                Err(_) => return Ok(to_response(response)),
+                _ => break,
+            }
+        }
+        // Re-run authentication and repository access after every wakeup.
+    };
     if !resp.delay.is_zero() {
         tokio::time::sleep(resp.delay).await;
     }
