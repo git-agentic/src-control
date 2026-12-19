@@ -129,12 +129,12 @@ pub(crate) fn label_prefix(name: Option<&str>) -> &str {
 /// so harvest and abandon, which now work while the command runs, can refuse
 /// instead of landing a half-written checkout or deleting it under the agent.
 /// Beside the checkout dir, never inside it, like the stat cache.
-fn running_path(layout: &Layout, name: Option<&str>, i: u32) -> PathBuf {
+pub(crate) fn running_path(layout: &Layout, name: Option<&str>, i: u32) -> PathBuf {
     ws_dir(layout, name).join(format!("running-{i}"))
 }
 
 /// Refuse if a `sc ws run` command is still live in workspace `i`. The marker
-/// names the `sc` process and, once spawned, its child (an orphaned child keeps
+/// reserves launch, then names both parent and child (an orphaned child keeps
 /// the workspace busy after `sc` is killed). It is cleared only when every
 /// recorded pid is provably dead (the repo lock's probe); an unreadable or
 /// empty marker counts as busy.
@@ -255,7 +255,7 @@ impl From<&WsSession> for SessionToml {
                 .iter()
                 .map(|e| EntryToml {
                     index: e.index,
-                    dir: e.dir.display().to_string(),
+                    dir: binding(&e.dir),
                     live: e.live,
                     landed_tip: e.landed_tip.map(|t| t.to_hex()),
                 })
@@ -328,19 +328,75 @@ impl SessionToml {
 
 /// Read one session's manifest (`None` = the unnamed session), if open.
 pub(crate) fn read_manifest(layout: &Layout, name: Option<&str>) -> Result<Option<WsSession>> {
+    load_session(layout, name, Load::Normal)
+}
+
+enum Load {
+    Normal,
+    Relocate,
+    Abandon,
+}
+
+fn binding(dir: &std::path::Path) -> String {
+    dir.to_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("bytes:{:x?}", dir.as_os_str().as_encoded_bytes()))
+}
+
+// Never resolve or stat a stored path. Only the local session and index select a checkout.
+fn load_session(layout: &Layout, name: Option<&str>, mode: Load) -> Result<Option<WsSession>> {
     if let Some(n) = name {
         // `--session` reaches here unchecked; a `..` must not leave `.sc/`.
         validate_session_name(n)?;
     }
-    match std::fs::read_to_string(manifest_path(layout, name)) {
-        Ok(text) => {
-            let raw: SessionToml =
-                toml::from_str(&text).map_err(|e| bad(format!("malformed: {e}")))?;
-            SessionToml::into_session(raw, name).map(Some)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    let root = ws_dir(layout, name);
+    let path = manifest_path(layout, name);
+    let Some(dir) = worktree::lstat(&root)? else {
+        return Ok(None);
+    };
+    if !dir.is_dir() {
+        return Err(bad(format!("unsafe session directory {}", root.display())));
     }
+    let Some(file) = worktree::lstat(&path)? else {
+        return Ok(None);
+    };
+    if !file.is_file() {
+        return Err(bad(format!("unsafe manifest {}", path.display())));
+    }
+    let text = std::fs::read_to_string(path)?;
+    let raw = toml::from_str(&text).map_err(|e| bad(format!("malformed: {e}")))?;
+    let mut session = SessionToml::into_session(raw, name)?;
+    for (pos, entry) in session.workspaces.iter_mut().enumerate() {
+        if entry.index as usize != pos + 1 {
+            return Err(bad("invalid workspace index sequence"));
+        }
+        let local = root.join(entry.index.to_string());
+        if !matches!(mode, Load::Relocate) && entry.dir != std::path::Path::new(&binding(&local)) {
+            let flag = name.map(|n| format!(" --session {n}")).unwrap_or_default();
+            return Err(bad(format!("workspace {} belongs to another location; verify the copy and run `sc ws relocate{flag}`", entry.index)));
+        }
+        if entry.live
+            && match worktree::lstat(&local)? {
+                Some(m) => !m.is_dir(),
+                None => !matches!(mode, Load::Abandon),
+            }
+        {
+            return Err(bad(format!(
+                "missing or unsafe workspace {}; restore the local directory from backup",
+                local.display()
+            )));
+        }
+        for file in [
+            running_path(layout, name, entry.index),
+            layout.ws_cache_path(name, entry.index as usize),
+        ] {
+            if worktree::lstat(&file)?.is_some_and(|m| !m.is_file()) {
+                return Err(bad(format!("unsafe workspace metadata {}", file.display())));
+            }
+        }
+        entry.dir = local;
+    }
+    Ok(Some(session))
 }
 
 /// Every open session: the unnamed one first, then named ones by name. A
@@ -354,7 +410,8 @@ pub(crate) fn list_sessions(layout: &Layout) -> Result<Vec<WsSession>> {
         let file = e.file_name();
         // A stray file or oddly named entry must not break gc or `ws list`.
         if let Some(n) = file.to_str().and_then(|f| f.strip_prefix("ws-")) {
-            if e.path().is_dir() && validate_session_name(n).is_ok() {
+            let kind = e.file_type()?;
+            if validate_session_name(n).is_ok() && (kind.is_dir() || kind.is_symlink()) {
                 names.push(n.to_string());
             }
         }
@@ -513,6 +570,16 @@ impl Repo {
         Ok(session)
     }
 
+    /// Rebind one moved session to its existing local checkouts, preserving refresh state.
+    pub fn ws_relocate(&self, name: Option<&str>) -> Result<()> {
+        let session = load_session(self.layout(), name, Load::Relocate)?
+            .ok_or_else(|| Error::InvalidArgument("no such workspace session".into()))?;
+        for e in session.workspaces.iter().filter(|e| e.live) {
+            ensure_idle(self.layout(), name, e.index)?;
+        }
+        write_manifest(self.layout(), &session)
+    }
+
     /// The manifest of session `name` (`None` = the unnamed one), if open.
     pub fn ws_session(&self, name: Option<&str>) -> Result<Option<WsSession>> {
         read_manifest(self.layout(), name)
@@ -541,6 +608,17 @@ impl Repo {
     /// over N workspaces used to parse the manifest N times for one listing
     /// (P21).
     pub fn ws_changed_for(&self, session: &WsSession, entry: &WsEntry) -> Result<bool> {
+        let name = session.name.as_deref();
+        if let Some(n) = name {
+            validate_session_name(n)?;
+        }
+        let root = ws_dir(self.layout(), name);
+        if entry.dir != root.join(entry.index.to_string())
+            || !root.symlink_metadata()?.is_dir()
+            || !entry.dir.symlink_metadata()?.is_dir()
+        {
+            return Err(bad("unsafe workspace location"));
+        }
         let base = self.snapshot(&session.base_snapshot)?;
         let ws = Layout::at(&entry.dir);
         // Sparse-aware (P24 Task 4). Uses the session's own FORK-TIME spec,
@@ -633,7 +711,10 @@ impl Repo {
     /// `.sc/ws/` entirely once no live workspace remains. Returns the
     /// remaining live count. No oplog record — fork never touched a ref.
     pub fn ws_abandon(&self, name: Option<&str>, index: Option<u32>) -> Result<usize> {
-        let mut session = open_session(self.layout(), name)?;
+        let mut session = match load_session(self.layout(), name, Load::Abandon)? {
+            Some(s) => s,
+            None => open_session(self.layout(), name)?,
+        };
         // Refuse before removing anything if an agent command is live.
         for e in session
             .workspaces
@@ -642,34 +723,31 @@ impl Repo {
         {
             ensure_idle(self.layout(), name, e.index)?;
         }
-        match index {
-            Some(i) => {
-                let entry = session
-                    .workspaces
-                    .iter_mut()
-                    .find(|e| e.index == i)
-                    .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {i}")))?;
-                if entry.live {
-                    let _ = std::fs::remove_dir_all(&entry.dir);
-                    // Drop the workspace's P33 stat cache too (sibling file,
-                    // not under the checkout dir) — P33 Task 7 item 3.
-                    let _ = std::fs::remove_file(
-                        self.layout().ws_cache_path(name, entry.index as usize),
-                    );
-                    entry.live = false;
-                }
+        if let Some(i) = index {
+            let entry = session
+                .workspaces
+                .iter_mut()
+                .find(|e| e.index == i)
+                .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {i}")))?;
+            if !entry.live {
+                return Ok(session.workspaces.iter().filter(|e| e.live).count());
             }
-            None => {
-                for e in &mut session.workspaces {
-                    e.live = false;
-                }
+            entry.live = false;
+        } else {
+            for e in &mut session.workspaces {
+                e.live = false;
             }
         }
         let remaining = session.workspaces.iter().filter(|e| e.live).count();
+        write_manifest(self.layout(), &session)?;
         if remaining == 0 {
-            let _ = std::fs::remove_dir_all(ws_dir(self.layout(), name));
-        } else {
-            write_manifest(self.layout(), &session)?;
+            std::fs::remove_dir_all(ws_dir(self.layout(), name))?;
+        } else if let Some(i) = index {
+            let dir = ws_dir(self.layout(), name).join(i.to_string());
+            if worktree::lstat(&dir)?.is_some() {
+                std::fs::remove_dir_all(dir)?;
+            }
+            let _ = std::fs::remove_file(self.layout().ws_cache_path(name, i as usize));
         }
         Ok(remaining)
     }
@@ -727,10 +805,12 @@ impl Repo {
             Vec::new()
         };
         // Mark the workspace busy until the command ends (see `running_path`).
-        // The marker names this process, which outlives the repo handle: the
-        // CLI keeps running the command after dropping the lock.
+        // Reserve before releasing the lock. A parent-only PID could be
+        // judged stale after spawn while the orphan still owns the directory.
         ensure_idle(self.layout(), name, index)?;
-        let marker = running_path(self.layout(), name, index);
+        // A plan can outlive both the repo lock and the caller's current directory.
+        let root = git_ceiling(&ws_dir(self.layout(), name))?;
+        let marker = root.join(format!("running-{index}"));
         // Exclusive, so two plans for one workspace cannot both hold it.
         match std::fs::OpenOptions::new()
             .write(true)
@@ -738,9 +818,7 @@ impl Repo {
             .open(&marker)
         {
             Ok(mut f) => {
-                if let Err(e) =
-                    std::io::Write::write_all(&mut f, std::process::id().to_string().as_bytes())
-                {
+                if let Err(e) = std::io::Write::write_all(&mut f, b"launching") {
                     // An empty marker would read as busy forever.
                     let _ = std::fs::remove_file(&marker);
                     return Err(e.into());
@@ -757,7 +835,7 @@ impl Repo {
         }
         Ok(WsRunPlan {
             marker,
-            dir: entry.dir.clone(),
+            dir: root.join(index.to_string()),
             // Label matches the fallback-branch namespace a harvest would mint
             // (P13 parity: label == branch name).
             label: format!("{}-{}", label_prefix(name), entry.index),
@@ -1257,6 +1335,20 @@ pub struct WsRunPlan {
     envs: Vec<(String, std::ffi::OsString)>,
 }
 
+pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<PathBuf> {
+    let root = std::path::absolute(root)?;
+    if root
+        .as_os_str()
+        .as_encoded_bytes()
+        .contains(&if cfg!(windows) { b';' } else { b':' })
+    {
+        return Err(Error::InvalidArgument(
+            "workspace path contains a Git path-list separator".into(),
+        ));
+    }
+    Ok(root)
+}
+
 impl WsRunPlan {
     /// Spawn `cmd` in the workspace dir with `SC_WORKSPACE` and
     /// `SC_WORKSPACE_DIR` set and return its exit code.
@@ -1268,6 +1360,10 @@ impl WsRunPlan {
         command
             .args(args)
             .current_dir(&self.dir)
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                self.dir.parent().expect("workspace root"),
+            )
             .env("SC_WORKSPACE", &self.label)
             .env("SC_WORKSPACE_DIR", &self.dir);
         for (k, v) in &self.envs {
@@ -1275,15 +1371,12 @@ impl WsRunPlan {
         }
         let mut child = command.spawn()?;
         // Record the child too: if `sc` is killed first, the orphan keeps the
-        // workspace busy. Best effort; the parent pid is already in the file.
+        // workspace busy. A failed update leaves the busy launch marker.
         if let Err(e) = scl_core::fsutil::atomic_write_durable(
             &self.marker,
             format!("{} {}", std::process::id(), child.id()).as_bytes(),
         ) {
-            eprintln!(
-                "warning: could not record the command's pid ({e}); the workspace is \
-                 protected from harvest and abandon only while `sc` itself runs"
-            );
+            eprintln!("warning: could not record the command's pid ({e})");
         }
         Ok(child.wait()?.code().unwrap_or(1))
     }
@@ -2811,6 +2904,11 @@ mod tests {
         fork_and_edit(&repo, Some("b"), "file-b.txt", "B\n");
 
         let plan = repo.ws_run_plan(Some("a"), 1, false, None).unwrap();
+        assert!(plan.dir.is_absolute() && plan.marker.is_absolute());
+        assert_eq!(std::fs::read(&plan.marker).unwrap(), b"launching");
+        assert!(git_ceiling(std::path::Path::new("."))
+            .unwrap()
+            .is_absolute());
         let busy = |e: Error| match e {
             Error::InvalidArgument(m) => assert!(m.contains("still running"), "{m}"),
             other => panic!("{other:?}"),

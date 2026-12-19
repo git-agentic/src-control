@@ -312,6 +312,8 @@ enum Cmd {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+    /// Check workspace locations and report recovery steps.
+    Doctor,
     /// Manage a durable `sc ws` session: workspaces forked from HEAD that
     /// survive the process exiting (unlike `sc work`'s one-shot session).
     Ws {
@@ -785,6 +787,8 @@ enum EscrowOp {
 
 #[derive(Subcommand)]
 enum PolicyOp {
+    /// Check HEAD's path and secret recipients, or the private branch manifest.
+    Status,
     /// Accept recipients for a scope: `path:<prefix>`, `secret:<NAME>` or
     /// `branch:<name>`. Allowed while a merge, pick or rebase is stopped.
     Accept {
@@ -810,6 +814,12 @@ enum PolicyOp {
 
 #[derive(Subcommand)]
 enum WsOp {
+    /// Rebind an existing session after copying or moving the whole repository.
+    Relocate {
+        /// Omit for the unnamed session.
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Fork N durable workspaces from HEAD under `.sc/ws/<i>/` (or, with
     /// `--name`, a separate named session under `.sc/ws-<name>/<i>/`).
     Fork {
@@ -1280,6 +1290,22 @@ fn real_main() -> Result<()> {
             author,
             cmd,
         } => run_work(agents, name, budget_mb, with_secrets, identity, author, cmd),
+        Cmd::Doctor => {
+            let sessions = open_repo()?.ws_sessions()?;
+            println!("workspace locations OK ({} sessions)", sessions.len());
+            for s in sessions {
+                let flag = s
+                    .name
+                    .map(|n| format!(" --session {n}"))
+                    .unwrap_or_default();
+                if s.pending_refresh.is_some() {
+                    println!("unfinished refresh: sc ws refresh{flag}");
+                } else {
+                    println!("inspect edits: sc ws list{flag}");
+                }
+            }
+            Ok(())
+        }
         Cmd::Ws { op } => run_ws(op),
         Cmd::Clone {
             src,
@@ -3470,6 +3496,10 @@ fn parse_recipient_ref(
 fn run_policy(op: PolicyOp) -> Result<()> {
     let repo = open_repo()?;
     match op {
+        PolicyOp::Status => {
+            repo.check_policy()?;
+            println!("no pending recipients at HEAD");
+        }
         PolicyOp::Accept {
             scope,
             key,
@@ -3698,6 +3728,10 @@ fn run_work(
 fn run_ws(op: WsOp) -> Result<()> {
     let repo = open_repo()?;
     match op {
+        WsOp::Relocate { session } => {
+            repo.ws_relocate(session.as_deref())?;
+            println!("workspace paths rebound to this checkout");
+        }
         WsOp::Fork {
             name,
             agents,

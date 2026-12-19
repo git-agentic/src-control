@@ -257,9 +257,16 @@ impl Accepted {
         self
     }
 
-    fn is_accepted(&self, scope: &str, key: &PublicKey) -> bool {
-        self.escrow.contains(key.recipient_id().as_str())
-            || self.pairs.contains(&(scope.to_string(), entry(scope, key)))
+    fn pending(&self, scope: &str, key: String, id: String) -> Option<Unaccepted> {
+        if self.escrow.contains(&id) || self.pairs.contains(&(scope.to_string(), key.clone())) {
+            return None;
+        }
+        Some(Unaccepted {
+            scope: scope.to_string(),
+            key,
+            name: self.names.get(&id).cloned(),
+            id,
+        })
     }
 
     /// The keys in `keys` not accepted for `scope`, deduped, in input order.
@@ -267,16 +274,49 @@ impl Accepted {
         let mut out: Vec<Unaccepted> = Vec::new();
         for k in keys {
             let key = entry(scope, k);
-            if self.is_accepted(scope, k) || out.iter().any(|u| u.key == key) {
-                continue;
+            if let Some(pair) = self.pending(scope, key, k.recipient_id().to_string()) {
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
             }
-            let id = k.recipient_id().to_string();
-            out.push(Unaccepted {
-                scope: scope.to_string(),
-                key,
-                name: self.names.get(&id).cloned(),
-                id,
-            });
+        }
+        out
+    }
+
+    fn pending_wraps(
+        &self,
+        scope: &str,
+        wraps: &[scl_core::WrappedKey],
+    ) -> Result<Vec<Unaccepted>> {
+        let mut out = Vec::new();
+        for wrap in wraps {
+            let id = RecipientId::from_hex(&wrap.recipient_id)
+                .map_err(|_| Error::InvalidArgument("corrupt recipient id".into()))?
+                .to_string();
+            if let Some(pair) = self.pending(scope, id.clone(), id) {
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn pending_paths(
+        &self,
+        protection: &scl_core::Protection,
+        view: &crate::sparse::Sparse,
+    ) -> Vec<Unaccepted> {
+        let mut out = Vec::new();
+        for rule in &protection.prefixes {
+            if view.should_descend(rule.prefix.trim_end_matches('/')) {
+                let keys: Vec<_> = rule
+                    .granted_keys()
+                    .into_iter()
+                    .map(PublicKey::from_bytes)
+                    .collect();
+                out.extend(self.unaccepted(&path_scope(&rule.prefix), &keys));
+            }
         }
         out
     }
@@ -365,6 +405,32 @@ fn validate_scope(scope: &str) -> Result<()> {
 }
 
 impl Repo {
+    /// Report pending recipients at HEAD without opening sealed files or recording approval.
+    pub fn check_policy(&self) -> Result<()> {
+        let Some(tip) = self.head_tip()? else {
+            return Ok(());
+        };
+        let accepted = self.accepted()?;
+        if let Some((branch, _, manifest)) = self.head_private()? {
+            return refuse_if_any(
+                accepted.pending_wraps(&branch_scope(&branch), &manifest.kek_wraps)?,
+            );
+        }
+        let snap = self.snapshot(&tip)?;
+        let mut pending =
+            accepted.pending_paths(&snap.protection, &crate::sparse::Sparse::default());
+        for (name, id) in snap.secrets {
+            let scl_core::Object::Secret(secret) = self.store_arc().lock().unwrap().get(&id)?
+            else {
+                return Err(Error::InvalidArgument(
+                    "invalid secret registry entry".into(),
+                ));
+            };
+            pending.extend(accepted.pending_wraps(&secret_scope(&name), &secret.wrapped_keys)?);
+        }
+        refuse_if_any(pending)
+    }
+
     /// The record as this repo reads it.
     pub(crate) fn accepted(&self) -> Result<Accepted> {
         Accepted::load(&self.layout)

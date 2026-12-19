@@ -147,6 +147,7 @@ cargo run --bin sc -- rewrap [--identity <key>] [--dry-run] [--rotate]   # one-c
 cargo run --bin sc -- escrow add <pubkey-or-name>    # append a break-glass key (list)
 cargo run --bin sc -- escrow remove <id-or-name>
 cargo run --bin sc -- escrow show                    # lists all escrow keys
+cargo run --bin sc -- policy status           # report pending recipients at HEAD without accepting
 cargo run --bin sc -- policy accept <scope> --key <scl-pk|id>[,...] [--allow-unknown]
                                               # accept recipients for path:<prefix>, secret:<NAME> or
                                               # branch:<name> (local .sc/accepted-recipients; a seal
@@ -180,6 +181,8 @@ cargo run --bin sc -- ws fork --agents N [--name <n>] [--identity <key>] [--auth
                                               # --name opens a further named session in
                                               # .sc/ws-<n>/ beside the unnamed one (ADR-0056);
                                               # a name already open is refused
+cargo run --bin sc -- doctor                   # inspect workspace locations and recovery sessions
+cargo run --bin sc -- ws relocate [--session <n>] # rebind existing local checkouts after a move/copy
 cargo run --bin sc -- ws list [--session <n>] # every open session's workspaces, changed/unchanged
                                               # (or just session <n>'s)
 cargo run --bin sc -- ws run [--session <n>] <i> [--with-secrets --identity <key>] -- <cmd>   # run <cmd> in

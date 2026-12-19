@@ -76,10 +76,10 @@ to it, and password hashing and token generation live in `crypto`.
     persistent mode writes to `.sc/objects/`; `switch` materializes the working
     tree; `commit` snapshots it. This is correct and expected behavior.
   The two modes compose in exactly one way: a `sc work` session (P13) is a
-  bounded ephemeral session *hosted by* a persistent repo — temp checkouts
-  are removed on teardown, and the only durable writes go through the same
-  commit path persistent mode already owns. Otherwise a session is either
-  ephemeral or persistent, never a mix.
+  bounded session *hosted by* a persistent repo. Public agents use a
+  named recovery session under `.sc/` until harvest succeeds. Sessions
+  with injected secrets or an identity and protected prefixes stay ephemeral.
+  Otherwise a session is either ephemeral or persistent, never a mix.
 - **Memory budget bounds resident blob bytes.** Trees/snapshots/secrets stay
   resident (small) and are not evicted. Only reconstructible blobs are evictable.
   Dirty overlay writes are pinned in the worktree and never spilled.
@@ -499,8 +499,8 @@ transport-adjacent. The rest, imperatively:
   `DirBucket` binaries from before and after #264 do not exclude each other (see
   above). Upgrade every user of a repo, serve home or bucket directory together.
 - **A `sc work`/`ws` session is the only sanctioned ephemeral+persistent mix:**
-  temp checkouts are removed on teardown; durable writes go only through the
-  normal commit path.
+  failed public harvests keep their checkouts for retry through the normal
+  scanner and commit path. See [workspace recovery](docs/UPGRADES.md#recovery).
 
 ## Follow-ons
 

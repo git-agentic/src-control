@@ -59,6 +59,17 @@ independent copy of Phase 1's in-memory model.
   an agent writes into a file verbatim — the same exposure `sc run` +
   `sc commit` already carry today, unchanged by this phase.
 
+## P40 recovery amendment
+
+Public `sc work` checkouts use a fresh, owner-only named session under
+`.sc` (ADR-0056) so the manifest already exists before the first agent
+starts. Successful harvests release their checkouts. Scanner rejection or
+harvest failure keeps the affected checkout for inspection and retry through
+the same gates as `sc ws harvest`. This extends the lifetime of potentially
+sensitive agent output. Injected secrets and checkouts with an identity and
+protected prefixes retain the original temporary directory and teardown.
+See [recovery instructions](../UPGRADES.md#recovery).
+
 ## Refinements during the build
 
 - **Materialize all workspaces before spawning any agent.** The original

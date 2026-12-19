@@ -112,6 +112,9 @@ impl Repo {
     }
 
     fn open_layout(layout: Layout, budget_bytes: usize) -> Result<Repo> {
+        if layout.dot_sc.symlink_metadata()?.is_symlink() {
+            return Err(Error::BadRef("refusing symlinked .sc directory".into()));
+        }
         let lock = RepoLock::acquire(&layout)?;
         let mut store = Store::open_persistent(layout.objects_dir(), budget_bytes)?;
         // Import a pre-#257 signature index first (best effort; every writer
