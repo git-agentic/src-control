@@ -356,8 +356,21 @@ fn plan_checkout(
     let (mut removals, mut writes, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (p, (blob, _, perms)) in old.iter().filter(|(p, _)| !new.contains_key(*p)) {
         let full = safe_join(root, p)?;
-        if lstat(&full)?.is_none() || under_symlink(root, p) {
+        let Some(meta) = lstat(&full)? else { continue };
+        if under_symlink(root, p) {
             continue;
+        }
+        // A prior attempt already replaced this file with the target directory.
+        // Its children still go through the ordinary per-file checks below.
+        if resuming && meta.is_dir() {
+            let prefix = format!("{p}/");
+            if new
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(&prefix))
+            {
+                continue;
+            }
         }
         let prior_plain = plain_of(store, blob, *perms, cand_protection, identity);
         check_prior(
@@ -1208,13 +1221,16 @@ mod tests {
             .ws_fork_private(None, 1, "a", Some(&sk), &[pk.recipient_id().to_string()])
             .unwrap();
         let dir = &s.workspaces[0].dir;
-        std::fs::write(root.join("b"), "private-b").unwrap();
-        std::fs::write(root.join("c"), "private-c").unwrap();
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        std::fs::create_dir(root.join("a.txt")).unwrap();
+        std::fs::write(root.join("a.txt/b"), "private-b").unwrap();
+        std::fs::write(root.join("a.txt/c"), "private-c").unwrap();
         repo.commit_private("a", "private", Some(&sk)).unwrap();
         {
-            let _guard = FailGuard::after(1);
+            let _guard = FailGuard::after(2);
             assert!(repo.ws_refresh(None, None, Some(&sk)).is_err());
         }
+        assert_eq!(read(dir, "a.txt/b"), "private-b");
         assert!(repo
             .ws_session(None)
             .unwrap()
@@ -1230,8 +1246,8 @@ mod tests {
         assert!(!dir.join("d").exists());
         repo.ws_refresh(None, None, Some(&sk)).unwrap();
         assert_eq!(read(dir, "d"), "private-d");
-        assert_eq!(read(dir, "b"), "private-b");
-        assert_eq!(read(dir, "c"), "private-c");
+        assert_eq!(read(dir, "a.txt/b"), "private-b");
+        assert_eq!(read(dir, "a.txt/c"), "private-c");
         assert!(matches!(
             repo.ws_harvest(None, None, None, Some(&sk))
                 .unwrap()

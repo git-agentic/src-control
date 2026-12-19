@@ -2233,7 +2233,25 @@ mod tests {
         );
         assert_opaque(&repo, b"confidential");
         assert_opaque(&repo, b"private-path");
+        repo.switch_with_identity("main", Some(sk)).unwrap();
+        let dst = tmp_root("private-peer");
+        let peer = Repo::clone_to(&root, &dst).unwrap();
+        assert!(peer.store_arc().lock().unwrap().contains(manifest));
+        assert!(!peer.store_arc().lock().unwrap().contains(tid));
+        assert!(peer.transcripts_for(manifest).unwrap().is_empty());
+        drop(peer);
+        std::fs::remove_dir_all(&dst).unwrap();
         repo.switch_with_identity(branch, Some(sk)).unwrap();
+        drop(Repo::init(&dst).unwrap());
+        repo.remote_add("origin", dst.to_str().unwrap()).unwrap();
+        repo.push("origin").unwrap();
+        let peer = Repo::open(&dst).unwrap();
+        assert!(peer.store_arc().lock().unwrap().contains(manifest));
+        assert!(!peer.store_arc().lock().unwrap().contains(tid));
+        drop(peer);
+        std::fs::remove_dir_all(&dst).unwrap();
+        assert!(repo.drop_transcript(&tid.to_hex(), Some(&id)).is_err());
+        repo.drop_transcript(&tid.to_hex(), None).unwrap();
         assert_eq!(
             std::fs::read(root.join("private-path")).unwrap(),
             b"confidential-output"
