@@ -942,7 +942,7 @@ impl Repo {
         // A signed tombstone would be broadcast even after GC collects the manifest.
         if signer.is_some() && self.manifest_at(&snap)?.is_some() {
             return Err(Error::PrivateUnsupported(
-                "signed private transcript drop; drop locally without --sign".into(),
+                "signed private transcript drop; drop locally without --identity".into(),
             ));
         }
         let tomb = {

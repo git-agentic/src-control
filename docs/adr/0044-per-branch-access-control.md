@@ -485,7 +485,8 @@ checkout (`review-1` and `patch-1` above). A fresh KEK wraps the new index
 for the selected recipient alone. The source branch stays untouched.
 Optional transcripts require a signing identity and are sealed to the same
 recipient, signed and indexed locally against the output manifest before
-the ref moves. Private transcripts and signatures stay local during sync. Drop them locally without `--sign`.
+the ref moves. Private transcripts and signatures stay local during sync.
+For a local drop, omit `--identity` from `sc transcript drop`.
 
 The session records the source manifest with a `private-` prefix so older
 readers reject it. A new run requires that exact tip. After a source change,
