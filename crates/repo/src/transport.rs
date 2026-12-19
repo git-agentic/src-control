@@ -476,9 +476,7 @@ impl LocalTransport {
         // `sc transcript attach --sign` survived clone/fetch/push as an
         // object but landed `Unsigned` on the far side).
         let transcript_ids =
-            crate::transcripts::indexed_transcript_ids_for(&self.layout, &all_snaps, &|id| {
-                store.contains(id)
-            })?;
+            crate::transcripts::indexed_transcript_ids_for(&self.layout, &all_snaps, &mut store)?;
         let sig_targets: Vec<ObjectId> = all_snaps
             .iter()
             .chain(transcript_ids.iter())

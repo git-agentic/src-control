@@ -356,8 +356,21 @@ fn plan_checkout(
     let (mut removals, mut writes, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (p, (blob, _, perms)) in old.iter().filter(|(p, _)| !new.contains_key(*p)) {
         let full = safe_join(root, p)?;
-        if lstat(&full)?.is_none() || under_symlink(root, p) {
+        let Some(meta) = lstat(&full)? else { continue };
+        if under_symlink(root, p) {
             continue;
+        }
+        // A prior attempt already replaced this file with the target directory.
+        // Its children still go through the ordinary per-file checks below.
+        if resuming && meta.is_dir() {
+            let prefix = format!("{p}/");
+            if new
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(&prefix))
+            {
+                continue;
+            }
         }
         let prior_plain = plain_of(store, blob, *perms, cand_protection, identity);
         check_prior(
@@ -666,10 +679,6 @@ impl Repo {
         onto: Option<&str>,
         identity: Option<&scl_crypto::SecretKey>,
     ) -> Result<WsRefresh> {
-        // The default target is HEAD's branch; an explicit one is checked below.
-        if onto.is_none() {
-            self.refuse_on_private("sc ws refresh")?;
-        }
         if crate::merge_state::in_progress(&self.layout) {
             return Err(Error::MergeInProgress);
         }
@@ -688,6 +697,9 @@ impl Repo {
             Some(_) => Error::NoSuchBranch(branch.clone()),
             None => Error::Unborn,
         })?;
+        if session.private_recipient.is_some() {
+            return self.refresh_private(session, &branch, to, identity);
+        }
         if self.manifest_at(&to)?.is_some() {
             return Err(Error::PrivateUnsupported("sc ws refresh".into()));
         }
@@ -702,6 +714,90 @@ impl Repo {
             Some(done) if r.workspaces.is_empty() => done,
             _ => r,
         })
+    }
+
+    fn refresh_private(
+        &self,
+        session: WsSession,
+        branch: &str,
+        to: ObjectId,
+        identity: Option<&scl_crypto::SecretKey>,
+    ) -> Result<WsRefresh> {
+        if branch != session.base_branch {
+            return Err(Error::PrivateUnsupported(
+                "private refresh to a different branch".into(),
+            ));
+        }
+        let base = self.private_session_base(&session, identity, false)?;
+        // A retry must finish the recorded target even if the source moved again.
+        let to = session.pending_refresh.as_ref().map_or(to, |p| p.target);
+        let manifest = self
+            .manifest_at(&to)?
+            .ok_or_else(|| Error::NotPrivateBranch(branch.into()))?;
+        let target = self.open_private(branch, to, manifest, identity)?;
+        let from = session.base_snapshot;
+        let name = session.name.as_deref();
+        let live = self.idle_live(name, &session)?;
+        if from == to && session.pending_refresh.is_none() {
+            return Ok(WsRefresh {
+                from,
+                to,
+                branch: branch.into(),
+                workspaces: vec![],
+            });
+        }
+        let old = self.agent_snapshot(&base)?;
+        let new = self.agent_snapshot(&target)?;
+        // The public planner reads plaintext trees. Keep both closures RAM-only.
+        let mut ram = Store::with_budget(usize::MAX / 2);
+        {
+            let arc = self.vfs().store();
+            let mut store = arc.lock().unwrap();
+            self.copy_closure_inner(&mut store, &base, old.root, &mut ram)?;
+            self.copy_closure_inner(&mut store, &target, new.root, &mut ram)?;
+        }
+        let mut jobs = vec![];
+        let mut recorded = vec![];
+        for e in live {
+            self.check_private_dir(&session, &e)?;
+            if session.pending_refresh.is_none() && self.agent_files(&base, &e.dir)?.2 {
+                return Err(Error::InvalidArgument(
+                    "private refresh requires clean workspaces; harvest edits first".into(),
+                ));
+            }
+            let mut cache = self.ws_cache(name, &e)?;
+            let plan = plan_checkout(
+                &e.dir,
+                &mut ram,
+                old.root,
+                new.root,
+                &new.protection,
+                &old.protection,
+                &new.protection,
+                new.root,
+                identity,
+                &Sparse::default(),
+                &mut cache,
+                session
+                    .pending_refresh
+                    .as_ref()
+                    .map(|p| p.writers.as_slice()),
+            )?;
+            jobs.push(Job {
+                index: e.index,
+                dir: e.dir,
+                protection: new.protection.clone(),
+                cand_protection: old.protection.clone(),
+                plan,
+                cache,
+            });
+            recorded.push(PendingWs {
+                index: e.index,
+                candidate: from,
+                result: to,
+            });
+        }
+        self.apply_refresh(session, branch, to, recorded, jobs, identity, &mut ram)
     }
 
     /// Live workspaces of `session`, ascending, none running a command.
@@ -876,7 +972,7 @@ impl Repo {
     #[allow(clippy::too_many_arguments)]
     fn drive_refresh(
         &self,
-        mut session: WsSession,
+        session: WsSession,
         branch: &str,
         to: ObjectId,
         preps: Vec<Prep>,
@@ -884,7 +980,6 @@ impl Repo {
         identity: Option<&scl_crypto::SecretKey>,
     ) -> Result<WsRefresh> {
         let sparse = Sparse::new(session.sparse.clone());
-        let from = session.base_snapshot;
         let prior_pending = session.pending_refresh.clone();
         let recorded: Vec<PendingWs> = preps
             .iter()
@@ -944,6 +1039,24 @@ impl Repo {
             )));
         }
 
+        let arc = self.vfs().store();
+        let mut store = arc.lock().unwrap();
+        self.apply_refresh(session, branch, to, recorded, jobs, identity, &mut store)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_refresh(
+        &self,
+        mut session: WsSession,
+        branch: &str,
+        to: ObjectId,
+        recorded: Vec<PendingWs>,
+        mut jobs: Vec<Job>,
+        identity: Option<&scl_crypto::SecretKey>,
+        store: &mut Store,
+    ) -> Result<WsRefresh> {
+        let from = session.base_snapshot;
+        let prior_pending = session.pending_refresh.clone();
         // From here the checkouts may hold a mix of old and refreshed files, and
         // harvest would read the refreshed ones as the agent's own: mark the
         // session, durably, before the first write, with what the retry needs
@@ -974,10 +1087,8 @@ impl Repo {
         let mut report = Vec::with_capacity(jobs.len());
         let mut done = 0;
         let applied = {
-            let store_arc = self.vfs().store();
-            let mut store = store_arc.lock().unwrap();
             jobs.iter_mut().try_for_each(|job| {
-                let r = apply_plan(&mut store, job, identity, &mut done);
+                let r = apply_plan(store, job, identity, &mut done);
                 // What was written is recorded either way, so a retry can tell
                 // an already-written protected file from an edit.
                 job.cache.save_best_effort();
@@ -1098,6 +1209,53 @@ mod tests {
         fn drop(&mut self) {
             FAIL_AFTER.with(|c| c.set(None));
         }
+    }
+
+    #[test]
+    fn private_ws_refresh_recovers_from_sealed_manifests() {
+        let (repo, root) = init("private-ws");
+        let (sk, pk) = scl_crypto::generate_keypair();
+        repo.branch_private("fix", &sk, &[], &[]).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        let s = repo
+            .ws_fork_private(None, 1, "a", Some(&sk), &[pk.recipient_id().to_string()])
+            .unwrap();
+        let dir = &s.workspaces[0].dir;
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        std::fs::create_dir(root.join("a.txt")).unwrap();
+        std::fs::write(root.join("a.txt/b"), "private-b").unwrap();
+        std::fs::write(root.join("a.txt/c"), "private-c").unwrap();
+        repo.commit_private("a", "private", Some(&sk)).unwrap();
+        {
+            let _guard = FailGuard::after(2);
+            assert!(repo.ws_refresh(None, None, Some(&sk)).is_err());
+        }
+        assert_eq!(read(dir, "a.txt/b"), "private-b");
+        assert!(repo
+            .ws_session(None)
+            .unwrap()
+            .unwrap()
+            .pending_refresh
+            .is_some());
+        assert!(repo.ws_run_plan(None, 1, false, Some(&sk)).is_err());
+        assert!(repo.ws_harvest(None, None, None, Some(&sk)).is_err());
+        std::fs::write(root.join("d"), "private-d").unwrap();
+        repo.commit_private("a", "later", Some(&sk)).unwrap();
+        repo.gc(std::time::Duration::ZERO).unwrap();
+        repo.ws_refresh(None, None, Some(&sk)).unwrap();
+        assert!(!dir.join("d").exists());
+        repo.ws_refresh(None, None, Some(&sk)).unwrap();
+        assert_eq!(read(dir, "d"), "private-d");
+        assert_eq!(read(dir, "a.txt/b"), "private-b");
+        assert_eq!(read(dir, "a.txt/c"), "private-c");
+        assert!(matches!(
+            repo.ws_harvest(None, None, None, Some(&sk))
+                .unwrap()
+                .as_slice(),
+            [WsHarvestOutcome::Unchanged { .. }]
+        ));
+        assert!(!dir.exists());
+        cleanup(repo, &root);
     }
 
     #[test]

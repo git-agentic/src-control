@@ -87,6 +87,167 @@ fn run_fd(repo: &Path, id: &Path, fd: &str, shell: &str) -> std::process::Output
     )
 }
 
+#[test]
+fn work_delivers_only_each_agents_grants_and_scrubs_inherited_values() {
+    let (repo, id, keys) = repo_with(
+        "agents",
+        &[
+            ("FIRST", b"one".to_vec()),
+            ("SECOND", b"two".to_vec()),
+            ("OTHER", b"never".to_vec()),
+        ],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_sc"))
+        .current_dir(&repo)
+        .env("FIRST", "ambient")
+        .env("SECOND", "ambient")
+        .env("OTHER", "ambient")
+        .args([
+            "work",
+            "--agents",
+            "3",
+            "--identity",
+            id.to_str().unwrap(),
+            "--with-secrets",
+            "--secrets-fd",
+            "5",
+            "--secret",
+            "1:FIRST",
+            "--secret",
+            "2:SECOND",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            test "$SC_SECRETS_FD" = 5
+            test -z "${FIRST+set}${SECOND+set}${OTHER+set}"
+            test . -ef "$SC_WORKSPACE_DIR"
+            test "$#" = 0
+            records=$(tr '\000' '|' <&5)
+            case "$SC_WORKSPACE" in
+                work-1) test "$records" = 'FIRST=one|' ;;
+                work-2) test "$records" = 'SECOND=two|' ;;
+                work-3) test -z "$records" ;;
+                *) exit 99 ;;
+            esac
+            echo ok > result
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(sc(&repo, &["merge", "work-2", "--author", "test"])
+        .status
+        .success());
+    assert_eq!(std::fs::read(repo.join("result")).unwrap(), b"ok\n");
+    cleanup(&repo, &keys);
+}
+
+#[test]
+fn ws_fd_releases_lock_tracks_child_and_cleans_up_on_exit_or_spawn_error() {
+    let (repo, id, keys) = repo_with("durable", &[("ONE", b"1".to_vec()), ("TWO", b"2".to_vec())]);
+    assert!(sc(&repo, &["ws", "fork", "--agents", "1"]).status.success());
+    let run = |cmd: &[&str]| {
+        let mut args = vec![
+            "ws",
+            "run",
+            "1",
+            "--identity",
+            id.to_str().unwrap(),
+            "--with-secrets",
+            "--secrets-fd",
+            "3",
+            "--secret",
+            "ONE",
+            "--",
+        ];
+        args.extend_from_slice(cmd);
+        sc(&repo, &args)
+    };
+    let marker = repo.join(".sc/ws/running-1");
+    assert!(!run(&["/missing/sc-test-executable"]).status.success());
+    assert!(!marker.exists());
+    let out = run(&[
+        "sh",
+        "-ec",
+        r#"
+        test "$SC_WORKSPACE" = work-1
+        test "$SC_SECRETS_FD" = 3
+        test -z "${ONE+set}${TWO+set}"
+        "$1" ws list >/dev/null
+        for i in 1 2 3 4 5; do
+            grep -q " $$\$" ../running-1 && break
+            sleep 0.1
+        done
+        grep -q " $$\$" ../running-1
+        cat <&3
+        exit 17
+    "#,
+        "agent",
+        env!("CARGO_BIN_EXE_sc"),
+    ]);
+    assert_eq!(out.status.code(), Some(17), "{out:?}");
+    assert_eq!(out.stdout, b"ONE=1\0");
+    assert!(!marker.exists());
+    cleanup(&repo, &keys);
+}
+
+#[test]
+fn bad_grants_or_unframeable_values_stop_all_agents_before_spawn() {
+    let (repo, id, keys) = repo_with(
+        "preflight",
+        &[("GOOD", b"ok".to_vec()), ("BAD", b"a\0b".to_vec())],
+    );
+    let marker = keys.join("ran");
+    for (flags, reason) in [
+        (vec!["--secrets-fd", "3"], "--secret"),
+        (vec!["--secret", "1:GOOD"], "--secrets-fd"),
+        (vec!["--secrets-fd", "2", "--secret", "1:GOOD"], "1023"),
+        (vec!["--secrets-fd", "3", "--secret", "3:GOOD"], "index"),
+        (vec!["--secrets-fd", "3", "--secret", "GOOD"], "INDEX:NAME"),
+        (
+            vec![
+                "--secrets-fd",
+                "3",
+                "--secret",
+                "1:GOOD",
+                "--secret",
+                "2:MISSING",
+            ],
+            "MISSING",
+        ),
+        (
+            vec![
+                "--secrets-fd",
+                "3",
+                "--secret",
+                "1:GOOD",
+                "--secret",
+                "2:BAD",
+            ],
+            "NUL",
+        ),
+    ] {
+        let mut args = vec!["work", "--with-secrets", "--identity", id.to_str().unwrap()];
+        args.extend(flags);
+        args.extend(["--", "touch", marker.to_str().unwrap()]);
+        let out = sc(&repo, &args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        assert!(!marker.exists());
+    }
+    cleanup(&repo, &keys);
+}
+
+fn cleanup(repo: &Path, keys: &Path) {
+    for dir in [repo.parent().unwrap(), keys] {
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!dir.exists());
+    }
+}
+
 /// The secrets arrive on the descriptor as NUL-terminated NAME=VALUE records
 /// and are absent from the environment, which only names the descriptor.
 #[test]
@@ -344,4 +505,94 @@ fn an_inherited_value_for_a_delivered_name_is_removed_from_the_environment() {
     assert_eq!(out.stdout, b"DB_URL=real\0");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(&keys).unwrap();
+}
+
+#[test]
+fn private_agents_use_only_granted_descriptors_and_keep_outputs_sealed() {
+    let (repo, id, keys) = repo_with(
+        "private",
+        &[("FIRST", b"one".to_vec()), ("OTHER", b"two".to_vec())],
+    );
+    let pk = std::fs::read_to_string(repo.join(".sc/recipients.toml")).unwrap();
+    let grant = scl_crypto::PublicKey::from_key_string(pk.split('"').nth(1).unwrap())
+        .unwrap()
+        .recipient_id()
+        .to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sc"))
+            .current_dir(&repo)
+            .env("SC_IDENTITY", &id)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    run(&["branch", "embargo", "--private"]);
+    run(&["switch", "embargo"]);
+    run(&[
+        "ws",
+        "fork",
+        "--agents",
+        "1",
+        "--name",
+        "fix",
+        "--private-recipient",
+        &grant,
+    ]);
+    // The host can switch and rotate independently of the pinned private session.
+    run(&["switch", "main"]);
+    run(&[
+        "secret", "rotate", "FIRST", "--value", "changed", "--to", "alice",
+    ]);
+    let received = run(&[
+        "ws",
+        "run",
+        "--session",
+        "fix",
+        "1",
+        "--with-secrets",
+        "--secrets-fd",
+        "5",
+        "--secret",
+        "FIRST",
+        "--",
+        "sh",
+        "-c",
+        "echo fixed > draft && cat <&5",
+    ]);
+    assert_eq!(received, b"FIRST=one\0");
+    run(&["ws", "harvest", "--session", "fix"]);
+    run(&["switch", "fix-1"]);
+    assert_eq!(std::fs::read(repo.join("draft")).unwrap(), b"fixed\n");
+    run(&[
+        "work",
+        "--agents",
+        "1",
+        "--private-recipient",
+        &grant,
+        "--with-secrets",
+        "--secrets-fd",
+        "5",
+        "--secret",
+        "1:FIRST",
+        "--",
+        "sh",
+        "-c",
+        r#"test "$(tr -d '\000' <&5)" = FIRST=one && echo ready > result"#,
+    ]);
+    run(&["switch", "work-1"]);
+    assert_eq!(std::fs::read(repo.join("result")).unwrap(), b"ready\n");
+    assert!(!sc(
+        &repo,
+        &["log", "--identity", keys.join("missing").to_str().unwrap()]
+    )
+    .status
+    .success());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(keys).unwrap();
 }

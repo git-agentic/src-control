@@ -779,12 +779,13 @@ impl Scan {
 pub(crate) fn indexed_transcript_ids_for(
     layout: &Layout,
     snapshots: &[ObjectId],
-    snapshot_held: &dyn Fn(&ObjectId) -> bool,
+    store: &mut scl_core::Store,
 ) -> Result<Vec<ObjectId>> {
     let wanted: BTreeSet<ObjectId> = snapshots.iter().copied().collect();
     let mut out: BTreeSet<ObjectId> = BTreeSet::new();
     for (snap, tid) in read_index(layout)? {
-        if wanted.contains(&snap) {
+        // The local index also roots private transcripts for lookup and GC.
+        if wanted.contains(&snap) && matches!(store.get(&snap)?, Object::Snapshot(_)) {
             out.insert(tid);
         }
     }
@@ -801,14 +802,14 @@ pub(crate) fn indexed_transcript_ids_for(
     if !drops.is_empty() {
         let tombs: BTreeSet<ObjectId> = drops.iter().map(|(_, tomb, _)| *tomb).collect();
         let sigs = crate::signatures::load_sig_index(layout, Some(&tombs), &Default::default())?;
-        out.extend(
-            drops
-                .into_iter()
-                .filter(|(snap, tomb, _)| {
-                    sigs.is_signed(tomb) && (wanted.contains(snap) || !snapshot_held(snap))
-                })
-                .map(|(_, tomb, _)| tomb),
-        );
+        for (snap, tomb, _) in drops {
+            if sigs.is_signed(&tomb)
+                && (!store.contains(&snap)
+                    || (wanted.contains(&snap) && matches!(store.get(&snap)?, Object::Snapshot(_))))
+            {
+                out.insert(tomb);
+            }
+        }
     }
     Ok(out.into_iter().collect())
 }
@@ -837,6 +838,34 @@ impl Repo {
         if self.manifest_at(&snapshot)?.is_some() {
             return Err(Error::PrivateUnsupported("sc transcript attach".into()));
         }
+        self.store_transcript(snapshot, agent, session, body, recipients, None)
+    }
+
+    pub(crate) fn attach_private_transcript(
+        &self,
+        manifest: ObjectId,
+        identity: &scl_crypto::Identity,
+        body: &[u8],
+    ) -> Result<ObjectId> {
+        self.store_transcript(
+            manifest,
+            "sc-ws",
+            "private",
+            body,
+            &[identity.enc.public()],
+            Some(identity),
+        )
+    }
+
+    fn store_transcript(
+        &self,
+        snapshot: ObjectId,
+        agent: &str,
+        session: &str,
+        body: &[u8],
+        recipients: &[scl_crypto::PublicKey],
+        signer: Option<&scl_crypto::Identity>,
+    ) -> Result<ObjectId> {
         crate::secrets::require_recipients(recipients)?;
 
         // P5 scan-and-WARN (never reject): the body is about to be sealed,
@@ -863,6 +892,9 @@ impl Repo {
             let mut store = arc.lock().unwrap();
             store.put(Object::Transcript(transcript))?
         };
+        if let Some(identity) = signer {
+            self.sign_transcript(id, identity)?;
+        }
         append_index(self.layout(), snapshot, id)?;
         Ok(id)
     }
@@ -907,6 +939,12 @@ impl Repo {
                 )))
             }
         };
+        // A signed tombstone would be broadcast even after GC collects the manifest.
+        if signer.is_some() && self.manifest_at(&snap)?.is_some() {
+            return Err(Error::PrivateUnsupported(
+                "signed private transcript drop; drop locally without --identity".into(),
+            ));
+        }
         let tomb = {
             let arc = self.store_arc();
             let mut store = arc.lock().unwrap();
@@ -1301,9 +1339,13 @@ pub(crate) mod tests {
         assert!(repo.transcripts_for(&snap).unwrap().is_empty());
         // The sender ships the tombstone with its snapshot.
         assert_eq!(
-            indexed_transcript_ids_for(repo.layout(), &[snap], &|_| true)
-                .unwrap()
-                .len(),
+            indexed_transcript_ids_for(
+                repo.layout(),
+                &[snap],
+                &mut repo.store_arc().lock().unwrap()
+            )
+            .unwrap()
+            .len(),
             1
         );
 
@@ -1401,7 +1443,12 @@ pub(crate) mod tests {
             .attach_transcript(snap, "a", "k", b"keep", &[owner.enc.public()])
             .unwrap();
         repo.drop_transcript(&keep.to_hex(), None).unwrap();
-        let sent = indexed_transcript_ids_for(repo.layout(), &[snap], &|_| true).unwrap();
+        let sent = indexed_transcript_ids_for(
+            repo.layout(),
+            &[snap],
+            &mut repo.store_arc().lock().unwrap(),
+        )
+        .unwrap();
         let drops = read_drops(repo.layout()).unwrap();
         assert_eq!(sent.len(), 1);
         assert!(drops.iter().any(|d| sent.contains(&d.1) && d.2 == body));
@@ -1463,16 +1510,18 @@ pub(crate) mod tests {
 
         // `snap` is held here but outside the transfer set (an unpublished
         // branch): the tombstone stays home, so its ids do not leak.
-        let held = |_: &ObjectId| true;
-        assert!(indexed_transcript_ids_for(repo.layout(), &[], &held)
+        let arc = repo.store_arc();
+        let mut held = arc.lock().unwrap();
+        assert!(indexed_transcript_ids_for(repo.layout(), &[], &mut held)
             .unwrap()
             .is_empty());
         // In the transfer set: sent, signed one only.
-        let sent = indexed_transcript_ids_for(repo.layout(), &[snap], &held).unwrap();
+        let sent = indexed_transcript_ids_for(repo.layout(), &[snap], &mut held).unwrap();
         assert!(sent.contains(&tomb) && !sent.contains(&signed));
         // gc collected the snapshot: still sent, so a stale peer is told.
-        let gone = |_: &ObjectId| false;
-        let sent = indexed_transcript_ids_for(repo.layout(), &[], &gone).unwrap();
+        drop(held);
+        let mut gone = scl_core::Store::with_budget(1024);
+        let sent = indexed_transcript_ids_for(repo.layout(), &[], &mut gone).unwrap();
         assert_eq!(sent, vec![tomb], "the signed tombstone only");
 
         drop(repo);

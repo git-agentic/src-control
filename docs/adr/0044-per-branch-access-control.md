@@ -311,7 +311,7 @@ The decision shipped as designed; the concrete shape settled as follows.
   space, `protected_paths_survive_a_private_round_trip`).
 - **Refusals are centralized.** `refuse_on_private` guards every
   snapshot-assuming ref-moving op (`commit`/`amend`/`branch`/`protect`/
-  `secret *`/`rewrap`/`sparse *`/`ws`/`work`/`transcript attach`/`sign`);
+  `secret *`/`rewrap`/`sparse *`/public `ws` and `work`/`transcript attach`/`sign`);
   `PrivateIntegration` refuses merge/cherry-pick/rebase *from* a private ref;
   `commit`/`status`/`diff`/`log`/`merge`/`switch` dispatch to the private
   variant when HEAD is private. `undo` restores manifest refs but skips
@@ -458,3 +458,43 @@ Pinned by `private_abort.rs` and `crates/cli/tests/merge_exit.rs`.
   fetch-time freshness attestation so a stale pre-revoke manifest can't be
   re-served (the gittuf-shaped ref-attestation effort ADR-0032 already
   defers).
+
+## P41 addendum — trusted private workspaces
+
+On a private branch with the recipient's identity selected, use the
+recipient ID printed by `sc keygen`. Keep the identity outside the checkout.
+
+```bash
+sc ws fork --name review --agents 1 --private-recipient "$id"
+sc ws run --session review 1 -- ./check
+sc ws harvest --session review --transcript ../conversation.txt --sign
+sc work --name patch --agents 1 --private-recipient "$id" -- ./fix
+```
+
+Each checkout needs a grant matching the active identity. Repeat the flag
+for multiple agents under that identity. Use separate named sessions for
+different identities. The CLI refuses an additional escrow recipient,
+secret delivery via environment, sparse or partial views and protected paths.
+On Unix, add `--with-secrets --secrets-fd 5 --secret NAME` to `ws run` or
+`--with-secrets --secrets-fd 5 --secret 1:NAME` to `work` to deliver a
+selected secret from the private snapshot to the first agent. Trusted
+children run with the operator's OS permissions.
+
+Harvest scans edits and creates a separate private branch per changed
+checkout (`review-1` and `patch-1` above). A fresh KEK wraps the new index
+for the selected recipient alone. The source branch stays untouched.
+Optional transcripts require a signing identity and are sealed to the same
+recipient, signed and indexed locally against the output manifest before
+the ref moves. Private transcripts and signatures stay local during sync.
+For a local drop, omit `--identity` from `sc transcript drop`.
+
+The session records the source manifest with a `private-` prefix so older
+readers reject it. A new run requires that exact tip. After a source change,
+harvest edits against the original base or use `sc ws refresh --session review`
+on clean workspaces. Refresh uses the existing checked file writer with
+RAM-only trees. Retry an interruption to finish the recorded target, then
+refresh again if the branch advanced. Run, refresh and harvest recheck
+current branch access. Use `sc ws abandon` to discard an interrupted fork
+or a revoked checkout. If interrupted after output publication, inspect
+the existing branch before abandoning the checkout. Retry refuses to
+overwrite an existing ref.

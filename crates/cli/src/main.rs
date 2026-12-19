@@ -16,6 +16,20 @@ use scl_core::{Backend, FileMode, SpillPolicy, Store, StoreConfig};
 use scl_repo::signatures::{PublicTrustConfig, SignerError, SignersSection};
 use scl_vfs::Repo;
 
+#[derive(clap::Args)]
+struct WorkspaceSecrets {
+    /// Inject all registered secrets into the environment unless --secrets-fd is set.
+    #[arg(long)]
+    with_secrets: bool,
+    /// Unix descriptor (3..=1023) for explicitly selected secrets only.
+    #[arg(long, requires_all = ["with_secrets", "secret"])]
+    secrets_fd: Option<i32>,
+    /// Repeat for each grant. Use INDEX:NAME for work (1-based), NAME for ws run.
+    /// Agents without grants receive EOF.
+    #[arg(long, requires = "secrets_fd")]
+    secret: Vec<String>,
+}
+
 #[derive(Parser)]
 #[command(name = "sc", version, about = "src-control: in-memory agent worktrees")]
 struct Cli {
@@ -291,15 +305,18 @@ enum Cmd {
         /// Number of workspaces to fork.
         #[arg(long, default_value_t = 2)]
         agents: usize,
+        /// For trusted private agents, repeat the identity's recipient ID once
+        /// per checkout. Sealed output branches go only to this recipient.
+        #[arg(long)]
+        private_recipient: Vec<String>,
         /// Branch/label base name (branches are `<name>-1..N`).
         #[arg(long, default_value = "work")]
         name: String,
         /// Memory budget for the session's shared object cache, in MiB.
         #[arg(long)]
         budget_mb: Option<usize>,
-        /// Decrypt registered secrets and inject them into each agent's env.
-        #[arg(long)]
-        with_secrets: bool,
+        #[command(flatten)]
+        secrets: WorkspaceSecrets,
         /// Identity file (protected-path checkout and --with-secrets;
         /// default ~/.sc/identity or $SC_IDENTITY).
         #[arg(long)]
@@ -831,6 +848,10 @@ enum WsOp {
         /// Number of workspaces to fork.
         #[arg(long, default_value_t = 2)]
         agents: u32,
+        /// For trusted private agents, repeat the identity's recipient ID once
+        /// per checkout. Sealed output branches go only to this recipient.
+        #[arg(long)]
+        private_recipient: Vec<String>,
         /// Identity file to decrypt protected paths at checkout (default
         /// ~/.sc/identity or $SC_IDENTITY; optional — unmatched protected
         /// paths are just skipped).
@@ -857,10 +878,8 @@ enum WsOp {
         session: Option<String>,
         /// Workspace index to run in.
         index: u32,
-        /// Decrypt and inject registered secrets into the command's environment
-        /// (requires --identity to be set).
-        #[arg(long)]
-        with_secrets: bool,
+        #[command(flatten)]
+        secrets: WorkspaceSecrets,
         /// Identity for --with-secrets decryption.
         #[arg(long)]
         identity: Option<PathBuf>,
@@ -1283,13 +1302,23 @@ fn real_main() -> Result<()> {
         } => run_run(identity, secrets_fd, cmd),
         Cmd::Work {
             agents,
+            private_recipient,
             name,
             budget_mb,
-            with_secrets,
+            secrets,
             identity,
             author,
             cmd,
-        } => run_work(agents, name, budget_mb, with_secrets, identity, author, cmd),
+        } => run_work(
+            agents,
+            name,
+            budget_mb,
+            secrets,
+            identity,
+            author,
+            cmd,
+            private_recipient,
+        ),
         Cmd::Doctor => {
             let sessions = open_repo()?.ws_sessions()?;
             println!("workspace locations OK ({} sessions)", sessions.len());
@@ -3649,17 +3678,53 @@ fn run_run(identity: Option<PathBuf>, secrets_fd: Option<i32>, cmd: Vec<String>)
     std::process::exit(code);
 }
 
+fn check_agent_escrow(repo: &scl_repo::Repo, grants: &[String]) -> Result<()> {
+    if let Some(id) = grants.first() {
+        if load_escrows(&repo.layout().dot_sc.join("recipients.toml"))?
+            .iter()
+            .any(|pk| pk.recipient_id().as_str() != id)
+        {
+            anyhow::bail!("private agent output would exclude an escrow key");
+        }
+    }
+    Ok(())
+}
+
 /// `sc work`: one-command agent-workspace session. Prints a per-workspace
 /// summary; exits non-zero if any agent failed or any harvest was rejected.
+#[allow(clippy::too_many_arguments)]
 fn run_work(
     agents: usize,
     name: String,
     budget_mb: Option<usize>,
-    with_secrets: bool,
+    secrets: WorkspaceSecrets,
     identity: Option<PathBuf>,
     author: Option<String>,
     cmd: Vec<String>,
+    grants: Vec<String>,
 ) -> Result<()> {
+    let WorkspaceSecrets {
+        with_secrets,
+        secrets_fd,
+        secret,
+    } = secrets;
+    let selection = if let Some(fd) = secrets_fd {
+        let mut grants = vec![Vec::new(); agents];
+        for grant in secret {
+            let (index, name) = grant
+                .split_once(':')
+                .context("--secret expects INDEX:NAME")?;
+            let index: usize = index.parse().context("invalid --secret agent index")?;
+            anyhow::ensure!(
+                (1..=agents).contains(&index),
+                "--secret agent index must be in 1..={agents}"
+            );
+            grants[index - 1].push(name.to_owned());
+        }
+        Some((fd, grants))
+    } else {
+        None
+    };
     let repo = match budget_mb {
         Some(mb) => scl_repo::Repo::open_with_budget(std::env::current_dir()?, mb * 1024 * 1024)?,
         None => open_repo()?,
@@ -3671,16 +3736,21 @@ fn run_work(
     } else {
         resolve_identity_opt(identity)?
     };
-    let outcomes = repo.work(scl_repo::WorkOptions {
-        agents,
-        base_name: name,
-        cmd,
-        author: resolve_author(author),
-        message: None,
-        identity: sk,
-        with_secrets,
-        session_root: None,
-    })?;
+    check_agent_escrow(&repo, &grants)?;
+    let outcomes = repo.work_with_delivery(
+        scl_repo::WorkOptions {
+            agents,
+            base_name: name,
+            cmd,
+            author: resolve_author(author),
+            message: None,
+            identity: sk,
+            with_secrets,
+            session_root: None,
+        },
+        selection,
+        &grants,
+    )?;
 
     let mut failed = false;
     println!("workspace        agent   result");
@@ -3715,7 +3785,7 @@ fn run_work(
         };
         println!("{:<16} {:<7} {result}", o.label, agent);
     }
-    if !failed {
+    if !failed && grants.is_empty() {
         println!("\nintegrate with: sc merge <branch>");
     }
     // Drop before exit so the RepoLock's Drop runs (process::exit skips
@@ -3733,18 +3803,30 @@ fn run_ws(op: WsOp) -> Result<()> {
             println!("workspace paths rebound to this checkout");
         }
         WsOp::Fork {
+            private_recipient,
             name,
             agents,
             identity,
             author,
         } => {
             let sk = resolve_identity_opt(identity)?;
-            let session = repo.ws_fork(
-                name.as_deref(),
-                agents,
-                &resolve_author(author),
-                sk.as_ref(),
-            )?;
+            check_agent_escrow(&repo, &private_recipient)?;
+            let session = if !private_recipient.is_empty() {
+                repo.ws_fork_private(
+                    name.as_deref(),
+                    agents,
+                    &resolve_author(author),
+                    sk.as_ref(),
+                    &private_recipient,
+                )?
+            } else {
+                repo.ws_fork(
+                    name.as_deref(),
+                    agents,
+                    &resolve_author(author),
+                    sk.as_ref(),
+                )?
+            };
             println!(
                 "forked {} workspace(s) from branch {} @ {}",
                 session.workspaces.len(),
@@ -3792,10 +3874,15 @@ fn run_ws(op: WsOp) -> Result<()> {
         WsOp::Run {
             session,
             index,
-            with_secrets,
+            secrets,
             identity,
             cmd,
         } => {
+            let WorkspaceSecrets {
+                with_secrets,
+                secrets_fd,
+                secret,
+            } = secrets;
             // Resolve identity: --with-secrets requires it (hard error);
             // otherwise it's optional and only decrypts protected paths.
             let sk = if with_secrets {
@@ -3803,7 +3890,13 @@ fn run_ws(op: WsOp) -> Result<()> {
             } else {
                 resolve_identity_opt(identity)?
             };
-            let plan = repo.ws_run_plan(session.as_deref(), index, with_secrets, sk.as_ref())?;
+            let plan = repo.ws_run_plan_with_delivery(
+                session.as_deref(),
+                index,
+                with_secrets,
+                sk.as_ref(),
+                secrets_fd.map(|fd| (fd, secret)),
+            )?;
             // Release the repo lock before the (possibly long) command runs, so
             // other sessions can be listed, harvested or abandoned meanwhile
             // (ADR-0056); process::exit would skip the RepoLock's Drop anyway.
@@ -3854,12 +3947,25 @@ fn run_ws(op: WsOp) -> Result<()> {
             sign,
         } => {
             let sk = resolve_identity_opt(identity.clone())?;
-            let outcomes = repo.ws_harvest(
-                session.as_deref(),
-                into.as_deref(),
-                author.as_deref(),
-                sk.as_ref(),
-            )?;
+            let private = repo
+                .ws_session(session.as_deref())?
+                .and_then(|s| s.private_recipient);
+            check_agent_escrow(&repo, private.as_slice())?;
+            let outcomes = if let (Some(_), Some(file)) = (&private, &transcript) {
+                if !sign || into.is_some() {
+                    anyhow::bail!("private transcripts require --sign and cannot use --into")
+                }
+                let id = load_identity_full(identity.clone())?;
+                let body = std::fs::read(file)?;
+                repo.ws_harvest_signed(session.as_deref(), author.as_deref(), &id, &body)?
+            } else {
+                repo.ws_harvest(
+                    session.as_deref(),
+                    into.as_deref(),
+                    author.as_deref(),
+                    sk.as_ref(),
+                )?
+            };
 
             // ws_harvest has already moved the landing refs by this point —
             // print the per-workspace landing status FIRST, unconditionally,
@@ -3870,6 +3976,17 @@ fn run_ws(op: WsOp) -> Result<()> {
             let mut failed = false;
             for o in &outcomes {
                 match o {
+                    scl_repo::WsHarvestOutcome::Private {
+                        index,
+                        branch,
+                        manifest,
+                        transcript,
+                    } => {
+                        println!("{index:<3} private branch {branch} @ {}", manifest.short());
+                        if let Some(id) = transcript {
+                            println!("{index:<3} signed transcript {}", id.short());
+                        }
+                    }
                     scl_repo::WsHarvestOutcome::Landed { index, merged_tip } => {
                         println!("{index:<3} landed @ {}", merged_tip.short());
                     }
@@ -3900,7 +4017,7 @@ fn run_ws(op: WsOp) -> Result<()> {
             // command and hide the landing status already printed — it's
             // warned to stderr and the loop continues to the next
             // workspace, mirroring `sc rewrap`'s skipped-entries handling.
-            if let Some(file) = &transcript {
+            if let (None, Some(file)) = (&private, &transcript) {
                 let recipients_path = repo.layout().dot_sc.join("recipients.toml");
                 let recips = transcript_recipients(&recipients_path)?;
                 // A missing/unreadable transcript file is a genuine user

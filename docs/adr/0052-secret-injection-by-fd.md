@@ -24,9 +24,12 @@
 - A secret name already present in the caller's environment is removed from the child's, so the descriptor holds the only value.
 - The decrypted values now stay in `Zeroizing` buffers from `secret_values` all the way to the pipe; the environment path converts them to `OsString` as before (the un-zeroizable hand-off the threat model already names).
 
-## Not decided here
+## Workspace commands (P41)
 
-`sc ws run --with-secrets` and `sc work --with-secrets` keep the environment, and there is no stdin variant (it would take the command's stdin). Both are additive and can follow if a user needs them.
+- `sc ws run 1 --with-secrets --secrets-fd 3 --secret DB_URL -- cmd` grants the command only `DB_URL`. Repeat `--secret NAME` for more. The plan resolves secrets under the repo lock, then releases the lock for execution and tracks the command PID as usual.
+- `sc work --agents 3 --with-secrets --secrets-fd 3 --secret 1:DB_URL --secret 2:API_KEY -- cmd` gives each agent its own pipe. Indices start at 1. Agent 3 receives EOF. Repeat a name at different indices to share it.
+- Both require at least one grant in descriptor mode. Every grant must name an allowed, registered secret that the identity can open. The registry is vetted as usual, only selected secrets are decrypted, and all payloads are framed before any agent starts. Each child loses inherited environment entries for all permitted registry names, including unselected ones.
+- Without `--secrets-fd`, `--with-secrets` retains strict all-secret environment injection. No stdin variant is provided.
 
 ## Consequences
 

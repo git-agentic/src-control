@@ -83,6 +83,8 @@ pub struct WsSession {
     /// (`.sc/ws-<name>`, ADR-0056). Derived from where the manifest lives and
     /// never stored in it, so the format is unchanged.
     pub name: Option<String>,
+    /// Private sessions pin the authorizing recipient and a manifest id.
+    pub private_recipient: Option<String>,
     /// The snapshot every workspace was forked from.
     pub base_snapshot: ObjectId,
     /// The branch `base_snapshot` was the tip of at fork time (display only).
@@ -183,6 +185,7 @@ struct EntryToml {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SessionToml {
+    private_recipient: Option<String>,
     base_snapshot: String,
     base_branch: String,
     author: String,
@@ -223,11 +226,14 @@ struct PendingWsToml {
 impl From<&WsSession> for SessionToml {
     fn from(s: &WsSession) -> Self {
         SessionToml {
+            private_recipient: s.private_recipient.clone(),
             // While a refresh is unfinished the real base lives in the marker and
             // this field is not an object id, so a binary that does not know the
             // marker fails to parse the manifest instead of harvesting a
             // half-refreshed checkout as clean.
-            base_snapshot: if s.pending_refresh.is_some() {
+            base_snapshot: if s.private_recipient.is_some() {
+                format!("private-{}", s.base_snapshot.to_hex())
+            } else if s.pending_refresh.is_some() {
                 PENDING_BASE.to_string()
             } else {
                 s.base_snapshot.to_hex()
@@ -269,6 +275,13 @@ impl SessionToml {
         let base_hex = match (&raw.pending_refresh, raw.base_snapshot.as_str()) {
             (Some(p), PENDING_BASE) => p.base.as_str(),
             (_, b) => b,
+        };
+        let base_hex = if raw.private_recipient.is_some() {
+            base_hex
+                .strip_prefix("private-")
+                .ok_or_else(|| bad("missing private manifest"))?
+        } else {
+            base_hex
         };
         let base_snapshot = ObjectId::from_str(base_hex)
             .map_err(|_| bad(format!("bad base_snapshot: {base_hex}")))?;
@@ -317,6 +330,7 @@ impl SessionToml {
         Ok(WsSession {
             name: name.map(str::to_string),
             base_snapshot,
+            private_recipient: raw.private_recipient,
             base_branch: raw.base_branch,
             author: raw.author,
             sparse: raw.sparse,
@@ -558,6 +572,7 @@ impl Repo {
         }
 
         let session = WsSession {
+            private_recipient: None,
             name: name.map(str::to_string),
             base_snapshot: tip,
             base_branch: branch,
@@ -678,6 +693,9 @@ impl Repo {
     /// manifest schema change beyond a label fix, and the common case
     /// (default landing branch) is unaffected.
     pub fn ws_status_label(&self, session: &WsSession, entry: &WsEntry) -> Result<String> {
+        if session.private_recipient.is_some() {
+            return Ok(if entry.live { "private" } else { "closed" }.to_string());
+        }
         if entry.live {
             return Ok(if self.ws_changed_for(session, entry)? {
                 "changed".to_string()
@@ -780,6 +798,19 @@ impl Repo {
         with_secrets: bool,
         identity: Option<&scl_crypto::SecretKey>,
     ) -> Result<WsRunPlan> {
+        self.ws_run_plan_with_delivery(name, index, with_secrets, identity, None)
+    }
+
+    /// Prepare a command under the lock, optionally delivering only the named
+    /// secrets on a Unix descriptor after the caller releases the lock.
+    pub fn ws_run_plan_with_delivery(
+        &self,
+        name: Option<&str>,
+        index: u32,
+        with_secrets: bool,
+        identity: Option<&scl_crypto::SecretKey>,
+        selection: Option<(i32, Vec<String>)>,
+    ) -> Result<WsRunPlan> {
         let session = open_session(self.layout(), name)?;
         // A command could delete a file the unfinished refresh wrote, a deletion
         // its retry could not see against the old base.
@@ -795,15 +826,25 @@ impl Repo {
             .find(|e| e.index == index && e.live)
             .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {index}")))?;
 
-        // Build secret env vars if requested (strict mode, mirroring `sc work`).
-        let envs = if with_secrets {
-            let sk = identity.ok_or_else(|| {
-                Error::InvalidArgument("--with-secrets requires an identity".into())
-            })?;
-            self.secret_env(sk, /*strict=*/ true)?
+        let private = if session.private_recipient.is_some() {
+            self.check_private_dir(&session, entry)?;
+            Some(self.private_session_base(&session, identity, true)?)
         } else {
-            Vec::new()
+            if self.manifest_at(&session.base_snapshot)?.is_some() {
+                return Err(bad("missing private recipient"));
+            }
+            None
         };
+        let delivery = self
+            .workspace_delivery(
+                identity,
+                with_secrets,
+                1,
+                selection.map(|(fd, names)| (fd, vec![names])),
+                private.as_ref(),
+            )?
+            .pop()
+            .expect("one workspace");
         // Mark the workspace busy until the command ends (see `running_path`).
         // Reserve before releasing the lock. A parent-only PID could be
         // judged stale after spawn while the orphan still owns the directory.
@@ -839,7 +880,7 @@ impl Repo {
             // Label matches the fallback-branch namespace a harvest would mint
             // (P13 parity: label == branch name).
             label: format!("{}-{}", label_prefix(name), entry.index),
-            envs,
+            delivery: Some(delivery),
         })
     }
 
@@ -1024,6 +1065,12 @@ impl Repo {
             )));
         }
 
+        if session.private_recipient.is_some() {
+            if into.is_some() {
+                return Err(Error::PrivateUnsupported("private harvest --into".into()));
+            }
+            return self.harvest_private_session(session, author, identity, None);
+        }
         // An explicit author wins; otherwise the one recorded at fork.
         let author = author.unwrap_or(&session.author).to_string();
         let author = author.as_str();
@@ -1332,7 +1379,7 @@ pub struct WsRunPlan {
     marker: PathBuf,
     dir: PathBuf,
     label: String,
-    envs: Vec<(String, std::ffi::OsString)>,
+    delivery: Option<crate::secrets::Delivery>,
 }
 
 pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<PathBuf> {
@@ -1352,7 +1399,7 @@ pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<PathBuf> {
 impl WsRunPlan {
     /// Spawn `cmd` in the workspace dir with `SC_WORKSPACE` and
     /// `SC_WORKSPACE_DIR` set and return its exit code.
-    pub fn run(self, cmd: &[String]) -> Result<i32> {
+    pub fn run(mut self, cmd: &[String]) -> Result<i32> {
         let (exe, args) = cmd
             .split_first()
             .ok_or_else(|| Error::InvalidArgument("empty command".into()))?;
@@ -1366,10 +1413,11 @@ impl WsRunPlan {
             )
             .env("SC_WORKSPACE", &self.label)
             .env("SC_WORKSPACE_DIR", &self.dir);
-        for (k, v) in &self.envs {
-            command.env(k, v);
-        }
-        let mut child = command.spawn()?;
+        let child = self
+            .delivery
+            .take()
+            .expect("plan consumed once")
+            .spawn(&mut command)?;
         // Record the child too: if `sc` is killed first, the orphan keeps the
         // workspace busy. A failed update leaves the busy launch marker.
         if let Err(e) = scl_core::fsutil::atomic_write_durable(
@@ -1391,6 +1439,13 @@ impl Drop for WsRunPlan {
 /// Outcome of harvesting one live workspace.
 #[derive(Debug)]
 pub enum WsHarvestOutcome {
+    /// Created a sealed output branch without changing the source.
+    Private {
+        index: u32,
+        branch: String,
+        manifest: ObjectId,
+        transcript: Option<ObjectId>,
+    },
     /// Landed cleanly onto the landing branch at `merged_tip`.
     Landed { index: u32, merged_tip: ObjectId },
     /// Conflicted (or an authorization shortfall on a protected path); kept
@@ -2478,6 +2533,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "edited-a\n").unwrap();
         let crashed = WsSession {
+            private_recipient: None,
             name: None,
             base_snapshot: session.base_snapshot,
             base_branch: session.base_branch.clone(),
