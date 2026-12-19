@@ -63,6 +63,8 @@ with tempfile.TemporaryDirectory() as tmp:
     sc("verify-execution", receipt, "--signer", signer, expected=1)
     sc(*box, "--secret", "UNDEFINED", "--", "true", expected=1)
     sc(*box[:-1], "busybox:latest", "--", "true", expected=1)
+    for cmd in (["missing-executable"], ["./payload"], ["sh", "-c", "exit 127"]):
+        assert not sc(*box, "--", *cmd, expected=1)
     raw = sc(*box, "--", "sh", "-c", 'test -z "$(cat <&3)" && exit 7', expected=7)
     assert json.loads(raw)["execution"]["exit"] == 7
     sc(*box, "--", "yes", expected=1)

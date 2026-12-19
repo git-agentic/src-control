@@ -51,7 +51,10 @@ dedicated disposable worker when a shared kernel is inappropriate.
 
 Standard output is one JSON receipt. A completed command returns its exit
 code, including nonzero exits. Setup errors, interruptions and output over 1 MiB fail the
-run without a receipt. The shell must confirm the exit status reported by Docker. The receipt contains command arguments, grant names, the image digest,
+run without a receipt. The shell must confirm the exit status reported by Docker.
+Exit codes 126 and 127 are reserved for launch failures. Even a program that
+deliberately returns either code gets no receipt and the CLI exits 1.
+The receipt contains command arguments, grant names, the image digest,
 archive hash, deadline, exit status and hex-encoded combined output. Treat
 it as sensitive, untrusted data. Review proposed patches before applying.
 The signature covers the BLAKE3 digest of the compact JSON execution struct

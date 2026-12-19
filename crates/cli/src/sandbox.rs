@@ -277,6 +277,11 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
         1 << 20,
     )?;
     drop(container);
+    // POSIX shells cannot distinguish these launch errors from explicit exits.
+    ensure!(
+        !matches!(exit, 126 | 127),
+        "sandbox command could not be confirmed (reserved exit {exit})"
+    );
     ensure!(
         control == format!("completed:{exit}").as_bytes(),
         "sandbox interrupted or Docker did not confirm completion"
