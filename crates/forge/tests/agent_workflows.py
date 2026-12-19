@@ -1,4 +1,4 @@
-"""Run with the built sc and sc-forge on PATH and a local busybox:latest image."""
+"""Run with the built sc and sc-forge on PATH and the pinned BusyBox image."""
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import tempfile
 import recovery as fixture
 from recovery import run
 
+image = "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 check = Path(__file__).resolve().parents[1] / "ci/check.sh"
 with tempfile.TemporaryDirectory() as tmp:
     data = Path(tmp) / "data"
@@ -81,7 +82,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(events["content"][0]["text"]) == [event] and denied["isError"]
         for command, expected in [('test -z "$SC_FORGE_TOKEN" && test ! -e .git && test -f README.md',
                                    "success"), ("exit 1", "failure")]:
-            result = subprocess.run([check, sha, "busybox:latest", "sh", "-ec", command],
+            result = subprocess.run([check, sha, image, "sh", "-ec", command],
                                     cwd=mirror, env=env, timeout=35)
             assert result.returncode == (0 if expected == "success" else 1)
             assert json.loads(sc("forge", "status", json.dumps({"sha": sha})))["state"] == expected
