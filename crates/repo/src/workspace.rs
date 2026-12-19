@@ -325,7 +325,7 @@ impl Repo {
         // Never extend the lifetime of injected secrets or decrypted checkouts.
         let recover = opts.session_root.is_none()
             && !opts.with_secrets
-            && (opts.identity.is_none() || self.snapshot(&tip)?.protection.prefixes.is_empty());
+            && (opts.identity.is_none() || self.snapshot(&tip)?.protection.wrapped.is_empty());
         let name = format!("recover-{}", scl_crypto::random_hex(8));
         let session_root = opts.session_root.clone().unwrap_or_else(|| {
             if recover {
@@ -405,6 +405,12 @@ impl Repo {
                     })
                     .collect(),
             };
+            for entry in &session.workspaces {
+                std::fs::write(
+                    crate::ws::running_path(self.layout(), Some(&name), entry.index),
+                    std::process::id().to_string(),
+                )?;
+            }
             crate::ws::write_manifest(self.layout(), &session)?;
             teardown.0 = None;
             recovery = Some(session);
@@ -422,7 +428,26 @@ impl Repo {
             for (k, v) in &secret_envs {
                 c.env(k, v);
             }
-            children.push((label.clone(), dir, cache, c.spawn()));
+            if recover {
+                c.env("GIT_CEILING_DIRECTORIES", &session_root);
+            }
+            let spawn = c.spawn();
+            if recover {
+                if let Ok(child) = &spawn {
+                    let marker = crate::ws::running_path(
+                        self.layout(),
+                        Some(&name),
+                        children.len() as u32 + 1,
+                    );
+                    if let Err(e) = scl_core::fsutil::atomic_write_durable(
+                        &marker,
+                        format!("{} {}", std::process::id(), child.id()).as_bytes(),
+                    ) {
+                        eprintln!("warning: could not record agent pid ({e})");
+                    }
+                }
+            }
+            children.push((label.clone(), dir, cache, spawn));
         }
 
         let mut outcomes = Vec::with_capacity(children.len());
@@ -458,6 +483,11 @@ impl Repo {
             if session.workspaces.iter().any(|e| e.live) {
                 crate::ws::write_manifest(self.layout(), &session)?;
                 for e in session.workspaces {
+                    std::fs::remove_file(crate::ws::running_path(
+                        self.layout(),
+                        Some(&name),
+                        e.index,
+                    ))?;
                     if e.live {
                         eprintln!("workspace {} retained locally (may contain plaintext): {}; fix then run `sc ws harvest --session {name}`", e.index, e.dir.display());
                     } else {

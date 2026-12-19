@@ -274,8 +274,14 @@ fn copied_checkout_never_uses_source_workspaces() {
 fn failed_public_harvest_survives_without_replaying_successes() {
     use std::os::unix::fs::PermissionsExt;
     let root = setup("recover");
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
     let out = sc(&root, &["work", "--agents", "2", "--", "sh", "-c",
-        "if test \"$SC_WORKSPACE\" = work-1; then echo AKIAIOSFODNN7EXAMPLE > draft; exit 3; else echo done > good; fi"]);
+        "test -s ../running-1 && ! git rev-parse --git-dir || exit 4; if test \"$SC_WORKSPACE\" = work-1; then echo AKIAIOSFODNN7EXAMPLE > draft; exit 3; else echo done > good; fi"]);
     assert!(!out.status.success());
     let doctor = ok(&root, &["doctor"]);
     let name = doctor.split_once("--session ").unwrap().1.trim();
@@ -331,4 +337,17 @@ fn moved_unnamed_session_refuses_busy_or_linked_state() {
     assert!(!session.exists());
     std::fs::remove_dir_all(&root).unwrap();
     assert!(!root.exists());
+}
+
+#[test]
+fn abandon_missing_checkout_keeps_sibling_usable() {
+    let root = setup("missing");
+    ok(&root, &["ws", "fork", "--agents", "2"]);
+    std::fs::remove_dir_all(root.join(".sc/ws/1")).unwrap();
+    assert!(!sc(&root, &["ws", "harvest"]).status.success());
+    ok(&root, &["ws", "abandon", "1"]);
+    ok(&root, &["ws", "list"]);
+    assert!(root.join(".sc/ws/2/shared.txt").exists());
+    ok(&root, &["ws", "abandon"]);
+    std::fs::remove_dir_all(root).unwrap();
 }

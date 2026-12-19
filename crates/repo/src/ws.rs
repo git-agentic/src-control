@@ -129,7 +129,7 @@ pub(crate) fn label_prefix(name: Option<&str>) -> &str {
 /// so harvest and abandon, which now work while the command runs, can refuse
 /// instead of landing a half-written checkout or deleting it under the agent.
 /// Beside the checkout dir, never inside it, like the stat cache.
-fn running_path(layout: &Layout, name: Option<&str>, i: u32) -> PathBuf {
+pub(crate) fn running_path(layout: &Layout, name: Option<&str>, i: u32) -> PathBuf {
     ws_dir(layout, name).join(format!("running-{i}"))
 }
 
@@ -255,7 +255,7 @@ impl From<&WsSession> for SessionToml {
                 .iter()
                 .map(|e| EntryToml {
                     index: e.index,
-                    dir: e.dir.display().to_string(),
+                    dir: binding(&e.dir),
                     live: e.live,
                     landed_tip: e.landed_tip.map(|t| t.to_hex()),
                 })
@@ -328,11 +328,23 @@ impl SessionToml {
 
 /// Read one session's manifest (`None` = the unnamed session), if open.
 pub(crate) fn read_manifest(layout: &Layout, name: Option<&str>) -> Result<Option<WsSession>> {
-    load_session(layout, name, false)
+    load_session(layout, name, Load::Normal)
+}
+
+enum Load {
+    Normal,
+    Relocate,
+    Abandon,
+}
+
+fn binding(dir: &std::path::Path) -> String {
+    dir.to_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("bytes:{:x?}", dir.as_os_str().as_encoded_bytes()))
 }
 
 // Never resolve or stat a stored path. Only the local session and index select a checkout.
-fn load_session(layout: &Layout, name: Option<&str>, relocate: bool) -> Result<Option<WsSession>> {
+fn load_session(layout: &Layout, name: Option<&str>, mode: Load) -> Result<Option<WsSession>> {
     if let Some(n) = name {
         // `--session` reaches here unchecked; a `..` must not leave `.sc/`.
         validate_session_name(n)?;
@@ -359,11 +371,16 @@ fn load_session(layout: &Layout, name: Option<&str>, relocate: bool) -> Result<O
             return Err(bad("invalid workspace index sequence"));
         }
         let local = root.join(entry.index.to_string());
-        if !relocate && entry.dir != local {
+        if !matches!(mode, Load::Relocate) && entry.dir != std::path::Path::new(&binding(&local)) {
             let flag = name.map(|n| format!(" --session {n}")).unwrap_or_default();
             return Err(bad(format!("workspace {} belongs to another location; verify the copy and run `sc ws relocate{flag}`", entry.index)));
         }
-        if entry.live && !worktree::lstat(&local)?.is_some_and(|m| m.is_dir()) {
+        if entry.live
+            && match worktree::lstat(&local)? {
+                Some(m) => !m.is_dir(),
+                None => !matches!(mode, Load::Abandon),
+            }
+        {
             return Err(bad(format!(
                 "missing or unsafe workspace {}; restore the local directory from backup",
                 local.display()
@@ -555,7 +572,7 @@ impl Repo {
 
     /// Rebind one moved session to its existing local checkouts, preserving refresh state.
     pub fn ws_relocate(&self, name: Option<&str>) -> Result<()> {
-        let session = load_session(self.layout(), name, true)?
+        let session = load_session(self.layout(), name, Load::Relocate)?
             .ok_or_else(|| Error::InvalidArgument("no such workspace session".into()))?;
         for e in session.workspaces.iter().filter(|e| e.live) {
             ensure_idle(self.layout(), name, e.index)?;
@@ -694,7 +711,10 @@ impl Repo {
     /// `.sc/ws/` entirely once no live workspace remains. Returns the
     /// remaining live count. No oplog record — fork never touched a ref.
     pub fn ws_abandon(&self, name: Option<&str>, index: Option<u32>) -> Result<usize> {
-        let mut session = open_session(self.layout(), name)?;
+        let mut session = match load_session(self.layout(), name, Load::Abandon)? {
+            Some(s) => s,
+            None => open_session(self.layout(), name)?,
+        };
         // Refuse before removing anything if an agent command is live.
         for e in session
             .workspaces
@@ -703,34 +723,28 @@ impl Repo {
         {
             ensure_idle(self.layout(), name, e.index)?;
         }
-        match index {
-            Some(i) => {
-                let entry = session
-                    .workspaces
-                    .iter_mut()
-                    .find(|e| e.index == i)
-                    .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {i}")))?;
-                if entry.live {
-                    let _ = std::fs::remove_dir_all(&entry.dir);
-                    // Drop the workspace's P33 stat cache too (sibling file,
-                    // not under the checkout dir) — P33 Task 7 item 3.
-                    let _ = std::fs::remove_file(
-                        self.layout().ws_cache_path(name, entry.index as usize),
-                    );
-                    entry.live = false;
-                }
-            }
-            None => {
-                for e in &mut session.workspaces {
-                    e.live = false;
-                }
+        if let Some(i) = index {
+            session
+                .workspaces
+                .iter_mut()
+                .find(|e| e.index == i)
+                .ok_or_else(|| Error::InvalidArgument(format!("no such workspace: {i}")))?
+                .live = false;
+        } else {
+            for e in &mut session.workspaces {
+                e.live = false;
             }
         }
         let remaining = session.workspaces.iter().filter(|e| e.live).count();
+        write_manifest(self.layout(), &session)?;
         if remaining == 0 {
-            let _ = std::fs::remove_dir_all(ws_dir(self.layout(), name));
-        } else {
-            write_manifest(self.layout(), &session)?;
+            std::fs::remove_dir_all(ws_dir(self.layout(), name))?;
+        } else if let Some(i) = index {
+            let dir = ws_dir(self.layout(), name).join(i.to_string());
+            if worktree::lstat(&dir)?.is_some() {
+                std::fs::remove_dir_all(dir)?;
+            }
+            let _ = std::fs::remove_file(self.layout().ws_cache_path(name, i as usize));
         }
         Ok(remaining)
     }
