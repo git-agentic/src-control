@@ -732,6 +732,7 @@ qualification still requires an independently trusted maintainer signature.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P43 — Agent orchestration** | Compare isolated proposals and accept one by digest | `sc agent` runs a pinned public snapshot in parallel and harvests reviewed replacements to a new branch. CLI and plan-scoped MCP. | [0063](docs/adr/0063-agent-orchestration.md) |
 | **P42 — Isolated agent execution** | Run checks without host writes | `sc ws sandbox` runs in disposable Linux Docker storage with bounded resources, selected secrets and signed output. Verify with `sc verify-execution`. | [0062](docs/adr/0062-isolated-agent-execution.md) |
 | **P41 — Private agent workspaces** | Keep agent results on private branches | Trusted agents use explicit recipient grants, selected Unix descriptor delivery and optional signed, sealed local transcripts. Harvest creates separate recipient-only branches. | [0044](docs/adr/0044-per-branch-access-control.md), [0052](docs/adr/0052-secret-injection-by-fd.md) |
 | **P39 — Git-carried bucket remotes** | Carry private branches, protected paths and secrets through a Git host | `sc remote add origin sc+git::<git-url>` (or `sc clone sc+git::<git-url> <dst>`): the bucket WAL as `refs/sc/*` in any Git repository; a private-branch push needs `--allow-private-branches`; a plain `git clone` of the same repo sees none of it; sc-forge accepts `refs/sc/`; proven by `demo/run_git_carrier_demo.sh` | [0060](docs/adr/0060-git-carried-bucket-remotes.md) |

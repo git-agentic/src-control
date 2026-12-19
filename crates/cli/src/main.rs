@@ -4,6 +4,7 @@
 //! worktrees in parallel, has each edit and check out independently, tears
 //! everything down, and proves no residual files remain on disk.
 
+mod agent;
 mod forge;
 mod sandbox;
 
@@ -40,6 +41,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run and review a pinned batch of isolated agent proposals.
+    Agent(agent::Args),
     /// Verify a sandbox receipt against a trusted scl-sig key before reading its output.
     VerifyExecution {
         receipt: PathBuf,
@@ -1240,6 +1243,7 @@ fn real_main() -> Result<()> {
         _ => None,
     })?;
     match cli.cmd {
+        Cmd::Agent(args) => agent::run(args),
         Cmd::Demo(args) => run_demo(args),
         Cmd::Import { repo } => run_import(repo),
         Cmd::Keygen { out } => run_keygen(out),

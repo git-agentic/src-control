@@ -248,7 +248,131 @@ impl Drop for Teardown {
     }
 }
 
+/// An isolated copy of the current committed public tree, never the user's files.
+pub struct AgentCheckout<'a> {
+    repo: &'a Repo,
+    tip: ObjectId,
+    dir: std::path::PathBuf,
+    _cleanup: Teardown,
+}
+
+impl AgentCheckout<'_> {
+    /// Archive this fresh checkout once for the whole batch.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Only existing ordinary files in the sandbox input can be replaced.
+    pub fn check_export(&self, path: &str) -> Result<()> {
+        if scl_core::check_tree_path(path, true).is_err()
+            || path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+            || worktree::under_symlink(&self.dir, path)
+            || !self.dir.join(path).symlink_metadata()?.is_file()
+        {
+            return Err(Error::InvalidArgument(
+                "expected an existing ordinary file".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply reviewed replacements in a disposable tree and create a new branch.
+    pub fn accept(
+        self,
+        files: &std::collections::BTreeMap<String, String>,
+        branch: &str,
+        author: &str,
+    ) -> Result<HarvestResult> {
+        if self.repo.merge_in_progress() {
+            return Err(Error::MergeInProgress);
+        }
+        if self.repo.pick_in_progress() {
+            return Err(Error::PickInProgress);
+        }
+        if self.repo.rebase_in_progress() {
+            return Err(Error::RebaseInProgress);
+        }
+        crate::repo::validate_branch_name(branch)?;
+        if self.repo.layout().ref_path(branch).try_exists()? {
+            return Err(Error::BadRef(format!("branch already exists: {branch}")));
+        }
+        for (path, text) in files {
+            self.check_export(path)?;
+            std::fs::write(self.dir.join(path), text)?;
+        }
+        harvest_workspace(
+            self.repo,
+            self.tip,
+            &self.dir,
+            branch,
+            author,
+            "Accept reviewed agent proposal",
+            &crate::sparse::Sparse::default(),
+            None,
+        )
+    }
+}
+
 impl Repo {
+    /// Pin the public base for both proposal generation and acceptance.
+    pub fn agent_checkout(&self, tip: ObjectId) -> Result<AgentCheckout<'_>> {
+        self.refuse_on_private("sc agent")?;
+        if self.head_tip()? != Some(tip)
+            || self.promisor()?.is_some()
+            || !self.snapshot(&tip)?.protection.prefixes.is_empty()
+        {
+            return Err(Error::InvalidArgument(
+                "agent plan requires the current public tip, a full clone and no protected paths"
+                    .into(),
+            ));
+        }
+        let dir = self
+            .layout()
+            .dot_sc
+            .join(format!("agent-checkout-{}", scl_crypto::random_hex(16)));
+        create_session_root(&dir)?;
+        let cleanup = Teardown(Some(dir.clone()));
+        materialize_workspace(
+            self,
+            tip,
+            &dir,
+            None,
+            &crate::sparse::Sparse::default(),
+            None,
+        )?;
+        Ok(AgentCheckout {
+            repo: self,
+            tip,
+            dir,
+            _cleanup: cleanup,
+        })
+    }
+
+    /// Resolve only explicitly named descriptor grants before starting a batch.
+    pub fn agent_grants(
+        &self,
+        key: &scl_crypto::SecretKey,
+        selections: Vec<Vec<String>>,
+    ) -> Result<Vec<scl_crypto::Zeroizing<Vec<u8>>>> {
+        use crate::secrets::Delivery;
+        self.refuse_on_private("sc agent")?;
+        let enabled = selections.iter().any(|s| !s.is_empty());
+        self.workspace_delivery(
+            Some(key),
+            enabled,
+            selections.len(),
+            enabled.then_some((3, selections)),
+            None,
+        )?
+        .into_iter()
+        .map(|d| match d {
+            Delivery::Fd(_, _, data) => Ok(data),
+            Delivery::Env(env) if env.is_empty() => Ok(scl_crypto::Zeroizing::new(Vec::new())),
+            _ => Err(Error::InvalidArgument("expected explicit grants".into())),
+        })
+        .collect()
+    }
+
     /// Run a one-command agent-workspace session: fork `agents` in-RAM
     /// workspaces from HEAD, materialize each to an ephemeral checkout, run
     /// `cmd` in each concurrently, and harvest changed workspaces to
