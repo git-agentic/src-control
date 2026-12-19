@@ -162,7 +162,7 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
     )?;
     drop(repo);
     let (dir, grants) = plan.sandbox_input()?;
-    let archive = archive(dir)?;
+    let archive = archive(dir, false)?;
     // After this copy the container has no relationship to the live checkout.
     let grants = scl_crypto::Zeroizing::new(grants.to_vec());
     drop(plan);
@@ -198,24 +198,26 @@ pub(crate) fn validate_image(image: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn archive(dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn archive(dir: &Path, snapshot: bool) -> Result<Vec<u8>> {
+    let mut tar = Command::new("/usr/bin/tar");
+    if snapshot {
+        // The committed mode carries only executability. Ignore the caller's umask.
+        tar.arg("--mode=u=rwX,go=rX");
+    }
     let (status, archive, _) = bounded(
-        Command::new("/usr/bin/tar")
-            .env_clear()
-            .current_dir(dir)
-            .args([
-                "--format=ustar",
-                "--owner=0",
-                "--group=0",
-                "--numeric-owner",
-                "--sort=name",
-                "--mtime=@0",
-                "--exclude=.sc",
-                "--exclude=.git",
-                "-cf",
-                "-",
-                ".",
-            ]),
+        tar.env_clear().current_dir(dir).args([
+            "--format=ustar",
+            "--owner=0",
+            "--group=0",
+            "--numeric-owner",
+            "--sort=name",
+            "--mtime=@0",
+            "--exclude=.sc",
+            "--exclude=.git",
+            "-cf",
+            "-",
+            ".",
+        ]),
         &[],
         64 << 20,
     )?;

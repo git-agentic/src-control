@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory() as tmp:
     plan.write_text(json.dumps(config))
     (repo / "payload").write_text("local")
     with subprocess.Popen(["sc", *agent, "run"], cwd=repo, env=env, stdout=subprocess.PIPE,
-                          text=True) as batch:
+                          text=True, umask=0o077) as batch:
         deadline = time.monotonic() + 15
         while len(containers(batch.pid).splitlines()) < 2:
             assert batch.poll() is None and time.monotonic() < deadline
@@ -167,7 +167,11 @@ with tempfile.TemporaryDirectory() as tmp:
     mcp("agent_accept", error=True)
     mcp("agent_run", error=True)
     mcp("agent_run", "--allow-run", arguments={"command": "ignored"}, error=True)
-    approved = json.loads(mcp("agent_accept", "--approve", first["digest"]))
+    previous = os.umask(0o022)
+    try:
+        approved = json.loads(mcp("agent_accept", "--approve", first["digest"]))
+    finally:
+        os.umask(previous)
     sc(*agent, "accept", first["digest"], expected=1)
     assert (repo / "payload").read_text() == "local" and not (repo / "escape").exists()
     sc("commit", "-m", "advance again")

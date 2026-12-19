@@ -46,9 +46,12 @@ in the signed execution. An empty file marks a setup failure without a receipt.
 Review shows verified replacements and flags differing proposals for the same
 path. Check all content before approving the full receipt digest. Output may
 disclose grants, and the secret scanner cannot detect every value. Acceptance
-verifies again, requires the current tip and archive to match, then uses the
-normal harvest scanner on a fresh checkout. Only a changed, accepted proposal
-creates a new public `agent-<digest>` branch. Merge separately.
+verifies again and requires the current tip and archive to match. Archive
+modes preserve executability across different umasks. After the repository
+scanner checks the replacements, only their blob IDs change in the pinned
+tree. Symlinks cannot be export targets. A changed, accepted proposal creates
+a new public `agent-<digest>` branch. Merge separately or use `sc undo` to
+reverse branch creation while it is the latest operation.
 
 `sc agent --plan "$PLAN" mcp` serves only this plan over stdio. Its
 `agent_status` and `agent_review` tools expose results to the client, so

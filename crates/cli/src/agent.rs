@@ -81,7 +81,7 @@ impl Batch {
                     checkout.check_export(path)?;
                 }
             }
-            let archive = sandbox::archive(checkout.path())?;
+            let archive = sandbox::archive(checkout.path(), true)?;
             let grants = repo.agent_grants(
                 &identity.enc,
                 p.agents.iter().map(|j| j.secrets.clone()).collect(),
@@ -223,7 +223,8 @@ impl Batch {
             let repo = super::open_repo()?;
             let checkout = repo.agent_checkout(self.plan.base.parse()?)?;
             ensure!(
-                ObjectId::of(&sandbox::archive(checkout.path())?).to_hex() == r.execution.archive,
+                ObjectId::of(&sandbox::archive(checkout.path(), true)?).to_hex()
+                    == r.execution.archive,
                 "input changed"
             );
             let branch = format!("agent-{digest}");
