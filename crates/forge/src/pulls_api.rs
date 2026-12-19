@@ -479,6 +479,7 @@ fn text_response(body: Vec<u8>) -> Resp {
         headers: vec![("content-type", "text/plain;charset=utf-8".into())],
         body,
         delay: Duration::ZERO,
+        wait_repo: None,
         hold: None,
     }
 }

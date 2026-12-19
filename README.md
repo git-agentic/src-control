@@ -26,7 +26,8 @@ in-memory clones. The workspace implements the following capabilities.
    browser](apps/desktop/README.md). **Implemented (Phases 3–37d).**
 5. **Git hosting and storage** — `sc-forge` hosts bare Git repositories over
    smart HTTP (Phase 38). Separately, `sc+git::` stores a native bucket remote
-   in a Git repository (Phase 39).
+   in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
+   add resumable events, MCP tools, sealed-tip reviews and an external CI check.
 
 The system builds on / interoperates with Git rather than replacing it: it
 imports an existing Git repo's `HEAD` in-process (via `gix`), exports history
@@ -34,7 +35,7 @@ back to Git commits, and reaches hosted Git (e.g. GitHub) through a spawned
 system-git mirror bridge.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design,
-[docs/adr/](docs/adr/) for the architecture decision records (0001–0060) behind
+[docs/adr/](docs/adr/) for the architecture decision records (0001–0061) behind
 every phase, and [CLAUDE.md](CLAUDE.md) for project conventions and the
 per-phase capability map. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
 development workflow. Before changing binaries, check the

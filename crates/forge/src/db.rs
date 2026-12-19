@@ -193,6 +193,7 @@ const MIGRATIONS: &[&str] = &[
     // 6: a repository migrated from another forge keeps its old pull request numbers retired: new
     // ones start above `pull_floor` (set by `sc-forge admin repo set-pull-floor`).
     "ALTER TABLE repos ADD COLUMN pull_floor INTEGER NOT NULL DEFAULT 0;",
+    include_str!("events.sql"),
 ];
 
 /// Every table the current schema creates; `/healthz` probes each, so a missing or unreadable one
@@ -210,6 +211,7 @@ pub const TABLES: &[&str] = &[
     "reviews",
     "issue_comments",
     "merge_intents",
+    "repo_events",
 ];
 
 /// Database failures a caller reports to the operator.
@@ -338,6 +340,25 @@ mod tests {
         let d = std::env::temp_dir().join(format!("scl-forge-db-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn upgrading_six_preserves_statuses_and_streams_only_new_writes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..6] {
+            db.execute_batch(sql).unwrap();
+        }
+        db.pragma_update(None, "user_version", 6).unwrap();
+        db.execute_batch("INSERT INTO users(login,lower_login,kind,created_unix) VALUES('a','a','user',0);
+            INSERT INTO repos(owner_id,name,lower_name,default_branch,state,created_unix,updated_unix)
+            VALUES(1,'r','r','main','live',0,0);").unwrap();
+        let post = "INSERT INTO commit_statuses(repo_id,sha,context,state,creator_id,created_unix,updated_unix)
+            VALUES(1,'abcd','ci','pending',1,0,0)";
+        db.execute(post, []).unwrap();
+        migrate(&mut db).unwrap();
+        db.execute(post, []).unwrap();
+        let counts: (i64,i64) = db.query_row("SELECT (SELECT count(*) FROM commit_statuses), count(*) FROM repo_events WHERE context='ci'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(counts, (2, 1));
     }
 
     #[test]

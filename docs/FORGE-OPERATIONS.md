@@ -37,7 +37,55 @@ references to them answer 404 instead of naming a new pull request (works while 
 sc-forge admin repo set-pull-floor --data-dir /data --owner <org> --name <repo> --floor <highest old number>
 ```
 
-This adds schema version 6 (the `pull_floor` column); an older binary refuses a data directory this build has opened.
+Schema 6 added `pull_floor`. This build upgrades to schema 7 for repository events.
+Take a stopped backup before upgrading. An older binary refuses the upgraded directory.
+
+## Agent workflows
+
+Install `sc` and curl on the client. Set `SC_FORGE_REPO=https://git.example.com/team/project`
+and supply `SC_FORGE_TOKEN` through the process environment. Use a scoped
+repository token. Only `http://127.0.0.1:PORT` permits plaintext. Allow
+more than 20 seconds for proxy response timeouts.
+
+```sh
+sc watch --once                  # one page of JSON lines
+sc watch --after 42              # continue after the last processed event
+sc forge list                    # tool names and argument schemas
+sc forge pull '{"number":17}'
+sc forge events '{"after":42,"wait":true}'
+sc mcp                           # MCP stdio, protocol 2025-06-18
+```
+
+The MCP client launches `sc mcp` with that environment. It can read events,
+pulls, a single pull, combined status and the local private tip. Use
+`sc mcp --allow-write` only for agents trusted to post both statuses and
+private verdicts. For retention, replay and HTTP routes see
+[ADR-0061](adr/0061-forge-agent-workflows.md).
+
+For private review, clone the same repository via `sc+git::` with Git credentials
+configured separately. Switch to the private branch with the reviewer's identity
+(`SC_IDENTITY`). Record the ID from `sc forge private_tip` before reviewing
+the local files and history. Submit that saved ID with
+`sc forge private_review '{"tip":"<64 hex digits>","state":"approve"}'`.
+Use `request_changes` to object. Consumers match `private_review` events to
+the current sealed tip. Verdicts expire with the event history.
+
+For CI, run [check.sh](../crates/forge/ci/check.sh) from a trusted local Git
+mirror containing the requested commit. The controller supplies a full Git
+SHA from the PR, a locally available image pinned by digest and the command.
+The worker needs Bash, GNU timeout, Docker and the client tools. The image
+needs /bin/sh and tar. Example for a project with an executable check script:
+
+```sh
+/path/to/crates/forge/ci/check.sh "$HEAD_SHA" "$IMAGE" ./ci/check
+```
+
+The job reads a Git archive in a temporary filesystem with no network or
+host mounts. It gets one CPU, 1 GiB memory, 128 processes and ten minutes.
+The controller posts pending and a final `sc/isolated` status. Reconcile
+pending statuses after worker loss. Run the disposable integration test
+with both binaries on PATH and a local busybox:latest image using
+`python3 -B crates/forge/tests/agent_workflows.py`.
 
 ## Serving
 

@@ -4,6 +4,8 @@
 //! worktrees in parallel, has each edit and check out independently, tears
 //! everything down, and proves no residual files remain on disk.
 
+mod forge;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,6 +25,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Stream repository events as JSON lines using SC_FORGE_REPO and SC_FORGE_TOKEN.
+    Watch {
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Return the current page without waiting.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Call a forge tool with a JSON object. Use "list" for schemas.
+    Forge {
+        tool: String,
+        #[arg(default_value = "{}")]
+        arguments: String,
+    },
+    /// Serve repository tools over MCP stdio (read-only by default).
+    Mcp {
+        #[arg(long)]
+        allow_write: bool,
+    },
     /// Spin up N parallel in-memory agent worktrees, edit + checkout each, then
     /// tear down and verify zero residual files on disk.
     Demo(DemoArgs),
@@ -1185,6 +1206,9 @@ fn real_main() -> Result<()> {
         Cmd::Import { repo } => run_import(repo),
         Cmd::Keygen { out } => run_keygen(out),
         Cmd::SecretDemo(args) => run_secret_demo(args),
+        Cmd::Watch { after, once } => forge::watch(after, once),
+        Cmd::Forge { tool, arguments } => forge::run(&tool, &arguments),
+        Cmd::Mcp { allow_write } => forge::mcp(allow_write),
         Cmd::Init => run_init(),
         Cmd::Commit {
             message,

@@ -71,6 +71,7 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0058](0058-sc-forge-gitea-compatible-git-forge.md) | sc-forge: a Gitea-compatible Git forge (bare Git, recorded API subset) | Accepted | 38 |
 | [0059](0059-locally-accepted-recipients.md) | Locally accepted recipients: a seal wraps only to keys this clone accepted (`sc policy`) | Accepted | hardening |
 | [0060](0060-git-carried-bucket-remotes.md) | Git-carried bucket remotes (`sc+git::<git-url>`): the bucket WAL stored as `refs/sc/*` in any Git repository | Accepted | 39 |
+| [0061](0061-forge-agent-workflows.md) | Repository events, MCP, private verdicts and external checks | Accepted | Forge |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,

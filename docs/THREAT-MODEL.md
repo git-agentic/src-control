@@ -1204,6 +1204,21 @@ protected paths, plaintext.
   (git treats them as informational); a Git symlink is ordinary Git content that
   git's own checkout and `fsck` handle.
 
+## Forge agent workflows
+
+Repository readers can see event metadata, including private manifest IDs,
+reviewer IDs and verdicts. The underlying Git carrier also exposes branch
+names and other metadata (ADR-0060). Anyone with repository write access and
+scope can post a verdict for an arbitrary ID or set a commit status. Neither
+proves possession of keys or successful execution. Keep MCP read-only unless
+the agent is trusted with these rights. Treat returned PR text as untrusted.
+
+The external Docker worker runs a Git archive with a read-only root, no
+network, no capabilities and no mounted host credentials. It shares the host
+kernel. Use a disposable isolated host for untrusted submissions. Keep the
+worker script and image selection outside the submission. Job output can
+contain repository data. Limit access to logs accordingly.
+
 ## sc-forge: authentication, tenancy, transport, resources — P38 F1/F2
 
 `sc-forge serve` is a separate trust domain from the `.sc/` features above: hosted repositories are plain

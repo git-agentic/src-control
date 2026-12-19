@@ -717,6 +717,10 @@ across every phase.
   sc-forge accepts the `refs/sc/` prefix. No format, wire or crypto change. Proven
   by `demo/run_git_carrier_demo.sh`. (ADR-0060.)
 
+- **Forge agent workflows ([#440](https://github.com/git-agentic/src-control/issues/440)).**
+  Resumable PR, review and status events, a shared CLI and MCP tool set,
+  client-side private reviews and an external Docker check. [ADR-0061](docs/adr/0061-forge-agent-workflows.md).
+
 ## Active
 
 No phase is currently active. Follow-up work is tracked under Deferred below.

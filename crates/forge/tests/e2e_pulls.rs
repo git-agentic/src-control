@@ -467,6 +467,25 @@ fn reviews_follow_the_recorded_rules() {
     );
     let pending = post(&alice, "BOGUS");
     assert_eq!(pending.json()["state"], "PENDING");
+    let events = w.as_(&bot, "GET", "/sc/events", None).json();
+    let reviews: Vec<_> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "review")
+        .collect();
+    assert_eq!(reviews.len(), 4);
+    assert!(reviews.iter().all(|e| e["state"] != "PENDING"));
+    assert_eq!(
+        w.as_(
+            &carol,
+            "POST",
+            "/sc/reviews",
+            Some(json!({"tip":"aa".repeat(32),"state":"approve"}))
+        )
+        .status,
+        403
+    );
     let inline = w.as_(&alice, "POST", "/pulls/1/reviews", Some(json!({"event": "COMMENT", "comments": [{"path": "r.txt", "body": "x", "new_position": 1}]})));
     assert_eq!(
         inline.status, 422,
@@ -791,4 +810,66 @@ fn branches_differing_only_in_case_are_two_heads_and_file_urls_are_encoded() {
         .unwrap()
         .contains("/contents/a%23b.txt?ref="));
     assert!(f[0]["raw_url"].as_str().unwrap().ends_with("/a%23b.txt"));
+}
+
+#[test]
+fn repository_events_replay_and_wake_for_sealed_reviews() {
+    let w = world();
+    let sha = w.commit("topic", "x", Some("main"));
+    w.open("topic");
+    let path = "/sc/events";
+    assert_eq!(w.as_("", "GET", path, None).status, 403);
+    let pull = w.api("GET", path, None).json();
+    assert_eq!(pull[0]["tip"], sha);
+    assert_eq!(pull[0]["kind"], "pull");
+    let r = w.api(
+        "POST",
+        &format!("/statuses/{sha}"),
+        Some(json!({"state":"success","context":"ci"})),
+    );
+    assert_eq!(r.status, 201);
+    let status = w.api("GET", "/sc/events?after=1", None).json();
+    assert_eq!(status.as_array().unwrap().len(), 1);
+    assert_eq!(status[0]["kind"], "status");
+    let tip = "ab".repeat(32);
+    let post = |id: &str| {
+        w.api(
+            "POST",
+            "/sc/reviews",
+            Some(json!({"tip":id,"state":"approve"})),
+        )
+    };
+    assert_eq!(post("bad").status, 422);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| w.api("GET", "/sc/events?after=2&wait=1", None));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(post(&tip).status, 201);
+        let events = waiter.join().unwrap().json();
+        assert_eq!(events[0]["tip"], tip);
+        assert_eq!(events[0]["kind"], "private_review");
+        assert!(events[0]["actor"].is_number());
+    });
+}
+
+#[test]
+fn repository_cursors_expire_and_do_not_cross_repositories() {
+    let w = world();
+    let conn = scl_forge::db::connect(&w.s.dir).unwrap();
+    conn.execute("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<4098)
+       INSERT INTO repo_events(repo_id,seq,kind,tip,state) SELECT ?,i,'status','abc','success' FROM seq",[w.id]).unwrap();
+    assert_eq!(w.api("GET", "/sc/events?after=1", None).status, 410);
+    assert_eq!(w.api("GET", "/sc/events?after=-1", None).status, 400);
+    let page = w.api("GET", "/sc/events", None).json();
+    assert_eq!(page.as_array().unwrap().len(), 100);
+    assert_eq!(page[0]["id"], 3);
+    assert_eq!(
+        w.s.post("/api/v1/user/repos", &w.auth, json!({"name":"other"}))
+            .status,
+        201
+    );
+    assert_eq!(
+        w.s.get("/api/v1/repos/siteadmin/other/sc/events", &w.auth)
+            .json(),
+        json!([])
+    );
 }

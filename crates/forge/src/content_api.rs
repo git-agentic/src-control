@@ -484,6 +484,7 @@ pub fn get_git_commit(ctx: &mut Ctx) -> Resp {
             headers: vec![("content-type", "text/plain;charset=utf-8".into())],
             body: bytes,
             delay: std::time::Duration::ZERO,
+            wait_repo: None,
             hold: None,
         };
         match form {
@@ -889,6 +890,7 @@ pub fn get_archive(ctx: &mut Ctx) -> Resp {
             ],
             body,
             delay: std::time::Duration::ZERO,
+            wait_repo: None,
             hold: Some(Box::new(slot)),
         }
     })
