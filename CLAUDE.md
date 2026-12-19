@@ -368,7 +368,7 @@ transport-adjacent. The rest, imperatively:
   paths, messages, DAG shape); only the branch name, sealed-object count/
   sizes, recipient ids, and public fork point leak. `commit`/`status`/`diff`/
   `log`/`switch` need `--identity`; every snapshot-assuming op (`amend`,
-  `protect`, `secret *`, `rewrap`, `sparse *`, `ws`/`work`, `transcript
+  `protect`, `secret *`, `rewrap`, `sparse *`, public `ws`/`work`, `transcript
   attach`, `sign`, creating a child branch) refuses on a private branch; and
   integrating a private branch INTO a public one (merge/cherry-pick/rebase
   from it, or git export/push) is refused everywhere except `sc branch
@@ -398,7 +398,10 @@ transport-adjacent. The rest, imperatively:
   `sc run --secrets-fd N` (ADR-0052, unix) keeps the secrets out of the
   environment (they arrive on fd N as NUL-terminated `NAME=VALUE` records,
   `SC_SECRETS_FD` names it): hygiene against env dumps and inheritance, still
-  not isolation. `sc ws run` and `sc work --with-secrets` use the environment.
+  not isolation. With `--with-secrets`, `sc ws run` and `sc work` default to
+  the environment on public branches. Private sessions require descriptor
+  mode. Descriptor mode requires explicit grants via `--secret NAME`
+  and `--secret INDEX:NAME` respectively.
 - **Sparse is checkout-only** (a spec set on a public branch still applies on a
   private one, where `sparse set` is refused), and a stopped merge/pick/rebase writes no
   conflict marker or sealing-input plaintext outside the view: an out-of-sparse
@@ -482,6 +485,10 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
+- **Private workspaces (P41, ADR-0044 addendum)** require one explicit
+  `--private-recipient <id>` per agent matching the active branch identity.
+  Use trusted commands only. Harvest creates separate recipient-only private
+  branches. Refresh requires clean checkouts and stays on the source branch.
 - **`sc ws run` releases the repo lock while the agent command runs
   (ADR-0056).** It resolves the workspace and secret environment under the lock,
   then spawns the command without it, so other sessions and `sc` commands stay

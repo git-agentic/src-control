@@ -216,7 +216,7 @@ pub struct WorkspaceOutcome {
 /// squat-attack scenario — a session must never adopt someone else's
 /// directory), and on unix creates it `0700` so it is not world-traversable
 /// (the session may hold decrypted protected-path plaintext on shared hosts).
-fn create_session_root(path: &Path) -> Result<()> {
+pub(crate) fn create_session_root(path: &Path) -> Result<()> {
     if path.exists() {
         return Err(Error::InvalidArgument(format!(
             "session root already exists (refusing to reuse it): {}",
@@ -257,7 +257,23 @@ impl Repo {
     /// scanner rejection, harvest error) never aborts its siblings. Public
     /// checkouts with a failed harvest remain in a named recovery session.
     pub fn work(&self, opts: WorkOptions) -> Result<Vec<WorkspaceOutcome>> {
-        self.refuse_on_private("sc work")?;
+        self.work_with_delivery(opts, None, &[])
+    }
+
+    /// Like `work`, optionally restricting delivery to one list of names per
+    /// agent, in index order, on the given Unix descriptor.
+    pub fn work_with_delivery(
+        &self,
+        opts: WorkOptions,
+        selection: Option<(i32, Vec<Vec<String>>)>,
+        grants: &[String],
+    ) -> Result<Vec<WorkspaceOutcome>> {
+        let private = if grants.is_empty() {
+            self.refuse_on_private("sc work")?;
+            None
+        } else {
+            Some(self.private_agent_base(opts.agents, grants, opts.identity.as_ref())?)
+        };
         if opts.agents == 0 || opts.agents > u32::MAX as usize {
             return Err(Error::InvalidArgument(
                 "agents must fit a positive workspace index".into(),
@@ -272,7 +288,7 @@ impl Repo {
         // `sc ws` workspaces do (ADR-0050), and its closure is filled first
         // (lazy, online clones) or fails with the gap error before anything
         // is written.
-        let view = if self.promisor()?.is_some() {
+        let view = if private.is_none() && self.promisor()?.is_some() {
             let view = self.sparse_spec()?;
             let tip_root = self.snapshot(&tip)?.root;
             self.ensure_view(tip_root, &view)?;
@@ -290,7 +306,7 @@ impl Repo {
         };
         // Unsafe tree paths refuse before the session root exists (a full
         // clone has no other check until the agents' checkouts are written).
-        {
+        if private.is_none() {
             let snapshot = self.snapshot(&tip)?;
             // A temporary checkout cannot retry harvest after the session ends.
             if !snapshot.protection.prefixes.is_empty() {
@@ -312,18 +328,17 @@ impl Repo {
                 return Err(Error::BadRef(format!("branch already exists: {label}")));
             }
         }
-        let secret_envs = match (opts.with_secrets, &opts.identity) {
-            (true, Some(sk)) => self.secret_env(sk, true)?,
-            (true, None) => {
-                return Err(Error::InvalidArgument(
-                    "--with-secrets requires an identity".into(),
-                ))
-            }
-            _ => Vec::new(),
-        };
+        let deliveries = self.workspace_delivery(
+            opts.identity.as_ref(),
+            opts.with_secrets,
+            opts.agents,
+            selection,
+            private.as_ref(),
+        )?;
 
         // Never extend the lifetime of injected secrets or decrypted checkouts.
-        let recover = opts.session_root.is_none()
+        let recover = private.is_none()
+            && opts.session_root.is_none()
             && !opts.with_secrets
             && (opts.identity.is_none() || self.snapshot(&tip)?.protection.wrapped.is_empty());
         let name = format!("recover-{}", scl_crypto::random_hex(8));
@@ -342,7 +357,9 @@ impl Repo {
         // tests). Held for the session's lifetime.
         let mut _forks = Vec::with_capacity(labels.len());
         for label in &labels {
-            _forks.push(self.vfs().fork(tip, label.clone())?);
+            if private.is_none() {
+                _forks.push(self.vfs().fork(tip, label.clone())?);
+            }
         }
 
         let message = opts.message.clone().unwrap_or_else(|| opts.cmd.join(" "));
@@ -369,14 +386,19 @@ impl Repo {
                 session_root.join(label)
             };
             let mut cache = crate::cache::ProtectedCache::open(key, dir.clone(), None);
-            let skipped = materialize_workspace(
-                self,
-                tip,
-                &dir,
-                opts.identity.as_ref(),
-                &view,
-                Some(&mut cache),
-            )?;
+            let skipped = if let Some(ctx) = &private {
+                self.checkout_agent(ctx, &dir)?;
+                vec![]
+            } else {
+                materialize_workspace(
+                    self,
+                    tip,
+                    &dir,
+                    opts.identity.as_ref(),
+                    &view,
+                    Some(&mut cache),
+                )?
+            };
             for path in &skipped {
                 eprintln!("workspace {label}: skipped (no key): {path}");
             }
@@ -392,6 +414,7 @@ impl Repo {
         if recover {
             let session = crate::ws::WsSession {
                 name: Some(name.clone()),
+                private_recipient: None,
                 base_snapshot: tip,
                 base_branch: refs::current_branch(self.layout())?,
                 author: opts.author.clone(),
@@ -422,19 +445,17 @@ impl Repo {
         // Spawn all agents first (they run concurrently), then await each. The
         // ephemeral cache travels alongside each (label, dir) into the harvest.
         let mut children = Vec::with_capacity(labels.len());
-        for ((label, dir), cache) in labels.iter().zip(dirs).zip(caches) {
+        for (((label, dir), cache), delivery) in labels.iter().zip(dirs).zip(caches).zip(deliveries)
+        {
             let mut c = std::process::Command::new(exe);
             c.args(args)
                 .current_dir(&dir)
                 .env("SC_WORKSPACE", label)
                 .env("SC_WORKSPACE_DIR", &dir);
-            for (k, v) in &secret_envs {
-                c.env(k, v);
-            }
             if let Some(root) = &ceiling {
                 c.env("GIT_CEILING_DIRECTORIES", root);
             }
-            let spawn = c.spawn();
+            let spawn = delivery.spawn(&mut c);
             if recover {
                 if let Ok(child) = &spawn {
                     let marker = crate::ws::running_path(
@@ -456,22 +477,38 @@ impl Repo {
         let mut outcomes = Vec::with_capacity(children.len());
         for (label, dir, mut cache, spawn) in children {
             let agent_exit = match spawn {
-                Ok(mut child) => child.wait().ok().and_then(|s| s.code()),
+                Ok(child) => child.wait().ok().and_then(|s| s.code()),
                 Err(e) => {
                     eprintln!("workspace {label}: failed to spawn agent: {e}");
                     None
                 }
             };
-            let harvest = harvest_workspace(
-                self,
-                tip,
-                &dir,
-                &label,
-                &opts.author,
-                &message,
-                &view,
-                Some(&mut cache),
-            );
+            let harvest = if let Some(ctx) = &private {
+                self.seal_agent(
+                    ctx,
+                    &dir,
+                    &label,
+                    &opts.author,
+                    opts.identity.as_ref().unwrap(),
+                )
+                .and_then(|result| {
+                    if let HarvestResult::Committed(mid) = &result {
+                        refs::write_branch_tip(self.layout(), &label, mid)?;
+                    }
+                    Ok(result)
+                })
+            } else {
+                harvest_workspace(
+                    self,
+                    tip,
+                    &dir,
+                    &label,
+                    &opts.author,
+                    &message,
+                    &view,
+                    Some(&mut cache),
+                )
+            };
             outcomes.push(WorkspaceOutcome {
                 label,
                 agent_exit,
@@ -498,7 +535,7 @@ impl Repo {
                     }
                 }
             } else {
-                std::fs::remove_dir_all(session_root)?;
+                std::fs::remove_dir_all(&session_root)?;
             }
         }
 
@@ -520,6 +557,10 @@ impl Repo {
             )?;
         }
 
+        if private.is_some() {
+            std::fs::remove_dir_all(&session_root)?;
+            teardown.0 = None;
+        }
         Ok(outcomes)
     }
 }

@@ -837,6 +837,34 @@ impl Repo {
         if self.manifest_at(&snapshot)?.is_some() {
             return Err(Error::PrivateUnsupported("sc transcript attach".into()));
         }
+        self.store_transcript(snapshot, agent, session, body, recipients, None)
+    }
+
+    pub(crate) fn attach_private_transcript(
+        &self,
+        manifest: ObjectId,
+        identity: &scl_crypto::Identity,
+        body: &[u8],
+    ) -> Result<ObjectId> {
+        self.store_transcript(
+            manifest,
+            "sc-ws",
+            "private",
+            body,
+            &[identity.enc.public()],
+            Some(identity),
+        )
+    }
+
+    fn store_transcript(
+        &self,
+        snapshot: ObjectId,
+        agent: &str,
+        session: &str,
+        body: &[u8],
+        recipients: &[scl_crypto::PublicKey],
+        signer: Option<&scl_crypto::Identity>,
+    ) -> Result<ObjectId> {
         crate::secrets::require_recipients(recipients)?;
 
         // P5 scan-and-WARN (never reject): the body is about to be sealed,
@@ -863,6 +891,9 @@ impl Repo {
             let mut store = arc.lock().unwrap();
             store.put(Object::Transcript(transcript))?
         };
+        if let Some(identity) = signer {
+            self.sign_transcript(id, identity)?;
+        }
         append_index(self.layout(), snapshot, id)?;
         Ok(id)
     }

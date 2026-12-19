@@ -723,12 +723,16 @@ across every phase.
 
 ## Active
 
-No phase is currently active. Follow-up work is tracked under Deferred below.
+**P40 — Recovery and release readiness** ([#442](https://github.com/git-agentic/src-control/issues/442)).
+Workspace relocation, rejected harvest recovery and recipient preflight accompany
+the schema 7 restore rehearsal and unsigned Linux build provenance. Release
+qualification still requires an independently trusted maintainer signature.
 
 ## Completed phases (usability-first ordering)
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P41 — Private agent workspaces** | Keep agent results on private branches | Trusted agents use explicit recipient grants, selected Unix descriptor delivery and optional signed, sealed local transcripts. Harvest creates separate recipient-only branches. | [0044](docs/adr/0044-per-branch-access-control.md), [0052](docs/adr/0052-secret-injection-by-fd.md) |
 | **P39 — Git-carried bucket remotes** | Carry private branches, protected paths and secrets through a Git host | `sc remote add origin sc+git::<git-url>` (or `sc clone sc+git::<git-url> <dst>`): the bucket WAL as `refs/sc/*` in any Git repository; a private-branch push needs `--allow-private-branches`; a plain `git clone` of the same repo sees none of it; sc-forge accepts `refs/sc/`; proven by `demo/run_git_carrier_demo.sh` | [0060](docs/adr/0060-git-carried-bucket-remotes.md) |
 | **P38 — sc-forge** | Configurable project Git host | Bare Git over smart HTTP, recorded Gitea API subset, protected merges and operations tooling; all 24 recorded scenarios and all six first-consumer acceptance scenarios pass. Local acceptance only; production migration is separate. | [0058](docs/adr/0058-sc-forge-gitea-compatible-git-forge.md) |
 | **P4 — Merge & conflict resolution** | Combine work from two branches | `sc merge <branch>` creates a merge snapshot; clean merges auto-resolve, conflicts are detected and reported | [0012](docs/adr/0012-three-way-merge.md) |
@@ -891,9 +895,8 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 - **`sc rewrap` on partial clones — refused (P37).** `Repo::rewrap` calls
   `refuse_on_partial`; a paths-only/streaming rebuild that would lift the
   refusal remains a possible follow-on.
-- **fd secret injection beyond `sc run` (ADR-0052 follow-on).** `sc run
-  --secrets-fd N` shipped. Not built: the same mode for `sc ws run` and
-  `sc work --with-secrets`, and a stdin variant.
+- **Secret injection on stdin (ADR-0052 follow-on).** Descriptor delivery
+  covers `sc run`, `sc ws run` and `sc work`. A stdin variant remains deferred.
 - **TLS session-resumption knobs (ADR-0042 follow-on).** Not evaluated; a later
   throughput pass if repeated short-lived connections to one host show
   handshake cost.

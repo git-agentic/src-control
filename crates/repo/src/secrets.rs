@@ -454,6 +454,16 @@ impl Repo {
         identity: &SecretKey,
         strict: bool,
     ) -> Result<Vec<(String, scl_crypto::Zeroizing<Vec<u8>>)>> {
+        self.open_selected(identity, strict, None, &self.registry()?)
+    }
+
+    fn open_selected(
+        &self,
+        identity: &SecretKey,
+        strict: bool,
+        selected: Option<&std::collections::BTreeSet<&str>>,
+        registry: &BTreeMap<String, ObjectId>,
+    ) -> Result<Vec<(String, scl_crypto::Zeroizing<Vec<u8>>)>> {
         // The registry is repository data any writer can edit, so nothing is
         // decrypted until every entry has been vetted. An entry whose name may
         // not be injected (planted, or registered by an older CLI that took any
@@ -461,7 +471,7 @@ impl Repo {
         // does not block `sc run`; one that points at a secret sealed under a
         // different name refuses the whole run.
         let mut entries = Vec::new();
-        for (name, id) in self.registry()? {
+        for (name, &id) in registry {
             let obj = {
                 let arc = self.store_arc();
                 let o = arc.lock().unwrap().get(&id)?;
@@ -473,7 +483,7 @@ impl Repo {
             };
             // The AEAD binds `secret.name`; without this check a value sealed
             // as `B` could be served under the registry key `A`.
-            if secret.name != name {
+            if &secret.name != name {
                 return Err(Error::InvalidArgument(format!(
                     "registry entry {name:?} points at a secret sealed as {:?}; refusing to run",
                     secret.name
@@ -481,11 +491,13 @@ impl Repo {
             }
             // Checked after the binding, so a relabeled entry refuses even
             // when its key is one that would be skipped.
-            if check_secret_name(&name).is_err() {
+            if check_secret_name(name).is_err() {
                 eprintln!("warning: secret name {name:?} is not allowed; skipping");
                 continue;
             }
-            entries.push((name, secret));
+            if selected.is_none_or(|names| names.contains(name.as_str())) {
+                entries.push((name.clone(), secret));
+            }
         }
         let mut out = Vec::new();
         for (name, secret) in entries {
@@ -556,20 +568,121 @@ impl Repo {
         cmd: &[String],
         fd: i32,
     ) -> Result<i32> {
-        use std::os::fd::{AsRawFd, OwnedFd};
-        use std::os::unix::process::CommandExt;
-
         self.refuse_on_private("sc run")?;
-        if !(3..=1023).contains(&fd) {
-            return Err(Error::InvalidArgument(format!(
-                "--secrets-fd must be between 3 and 1023 (0, 1 and 2 are stdin, stdout and stderr), got {fd}"
-            )));
-        }
+        check_fd(fd)?;
         let (exe, args) = cmd
             .split_first()
             .ok_or_else(|| Error::InvalidArgument("empty command".into()))?;
-
         let values = self.secret_values(identity, false)?;
+        let names = Arc::new(values.iter().map(|(name, _)| name.clone()).collect());
+        let delivery = Delivery::framed(fd, names, values.iter().collect())?;
+        let status = delivery.spawn(Command::new(exe).args(args))?.wait()?;
+        Ok(status.code().unwrap_or(1))
+    }
+
+    /// `--secrets-fd` needs POSIX file descriptors.
+    #[cfg(not(unix))]
+    pub fn run_with_secrets_fd(&self, _: &SecretKey, _: &[String], _: i32) -> Result<i32> {
+        Err(Error::InvalidArgument(
+            "--secrets-fd is only available on unix".into(),
+        ))
+    }
+
+    /// Prepare all agents before the first spawn. An unassigned agent gets EOF.
+    pub(crate) fn workspace_delivery(
+        &self,
+        identity: Option<&SecretKey>,
+        enabled: bool,
+        agents: usize,
+        selection: Option<(i32, Vec<Vec<String>>)>,
+        private: Option<&crate::private::PrivateCtx>,
+    ) -> Result<Vec<Delivery>> {
+        let Some((fd, selections)) = selection else {
+            if enabled && private.is_some() {
+                return Err(Error::PrivateUnsupported(
+                    "private workspaces require --secrets-fd and explicit --secret grants".into(),
+                ));
+            }
+            let env = if enabled {
+                self.secret_env(identity.ok_or_else(missing_identity)?, true)?
+            } else {
+                Vec::new()
+            };
+            let env = Arc::new(env);
+            return Ok((0..agents)
+                .map(|_| Delivery::Env(Arc::clone(&env)))
+                .collect());
+        };
+        check_fd(fd)?;
+        if !enabled || selections.len() != agents || selections.iter().all(Vec::is_empty) {
+            return Err(Error::InvalidArgument(
+                "--secrets-fd requires --with-secrets and explicit --secret selection".into(),
+            ));
+        }
+        let selected = selections.iter().flatten().map(String::as_str).collect();
+        let registry = match private {
+            Some(ctx) => self.agent_snapshot(ctx)?.secrets,
+            None => self.registry()?,
+        };
+        let values = self.open_selected(
+            identity.ok_or_else(missing_identity)?,
+            true,
+            Some(&selected),
+            &registry,
+        )?;
+        for name in selected {
+            if !values.iter().any(|(n, _)| n == name) {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown or disallowed secret {name:?}"
+                )));
+            }
+        }
+        // Scrub inherited copies even on agents excluded from a grant.
+        let names = Arc::new(
+            registry
+                .into_keys()
+                .filter(|n| check_secret_name(n).is_ok())
+                .collect(),
+        );
+        selections
+            .into_iter()
+            .map(|grant| {
+                let records = values.iter().filter(|(n, _)| grant.contains(n)).collect();
+                Delivery::framed(fd, Arc::clone(&names), records)
+            })
+            .collect()
+    }
+}
+
+fn missing_identity() -> Error {
+    Error::InvalidArgument("--with-secrets requires an identity".into())
+}
+
+fn check_fd(fd: i32) -> Result<()> {
+    if !cfg!(unix) {
+        return Err(Error::InvalidArgument(
+            "--secrets-fd is only available on unix".into(),
+        ));
+    }
+    if !(3..=1023).contains(&fd) {
+        return Err(Error::InvalidArgument(format!(
+            "--secrets-fd must be between 3 and 1023 (0, 1 and 2 are stdin, stdout and stderr), got {fd}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) enum Delivery {
+    Env(Arc<Vec<(String, OsString)>>),
+    Fd(i32, Arc<Vec<String>>, scl_crypto::Zeroizing<Vec<u8>>),
+}
+
+impl Delivery {
+    fn framed(
+        fd: i32,
+        names: Arc<Vec<String>>,
+        values: Vec<&(String, scl_crypto::Zeroizing<Vec<u8>>)>,
+    ) -> Result<Self> {
         // Names are framed as `NAME=`: an empty one, or one holding `=` or NUL,
         // would corrupt the record or forge another.
         if let Some((name, _)) = values
@@ -596,82 +709,131 @@ impl Repo {
             payload.extend_from_slice(value);
             payload.push(0);
         }
-        // The names delivered here must not also reach the child through an
-        // environment variable the caller already had set.
-        let delivered: Vec<String> = values.iter().map(|(n, _)| n.clone()).collect();
-        drop(values);
+        Ok(Self::Fd(fd, names, payload))
+    }
 
-        let (reader, writer) = std::io::pipe()?;
-        let reader: OwnedFd = reader.into();
-        let raw = reader.as_raw_fd();
-        // `fd` may be a descriptor `std` would pick for its own exec-error pipe
-        // while it spawns, which the pre_exec dup2 below would then clobber.
-        // Hold `fd` open (close-on-exec) across the spawn when it is free; when
-        // it is already taken the probe lands higher and nothing needs holding.
-        let _reserved = reserve_fd(fd);
-        let mut command = Command::new(exe);
-        command.args(args);
-        for name in &delivered {
-            command.env_remove(name);
+    pub(crate) fn spawn(self, command: &mut Command) -> Result<Running> {
+        match self {
+            Self::Env(env) => {
+                for (name, value) in env.iter() {
+                    command.env(name, value);
+                }
+                Ok(Running {
+                    child: command.spawn()?,
+                    #[cfg(unix)]
+                    feeder: None,
+                })
+            }
+            Self::Fd(fd, names, payload) => {
+                #[cfg(unix)]
+                {
+                    spawn_fd(command, fd, &names, payload)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (fd, names, payload);
+                    Err(Error::InvalidArgument(
+                        "--secrets-fd is only available on unix".into(),
+                    ))
+                }
+            }
         }
-        command.env("SC_SECRETS_FD", fd.to_string());
-        // SAFETY: the closure only calls dup2 and fcntl, both async-signal-safe.
-        // The pipe's read end is close-on-exec, so it needs to land on `fd`
-        // (dup2 clears the flag on the copy) or have the flag cleared where it
-        // already is; the write end is close-on-exec and never reaches the child.
-        unsafe {
-            command.pre_exec(move || {
-                if raw == fd {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                } else if libc::dup2(raw, fd) < 0 {
+    }
+}
+
+pub(crate) struct Running {
+    child: std::process::Child,
+    #[cfg(unix)]
+    feeder: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
+}
+
+impl Running {
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(crate) fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait();
+        #[cfg(unix)]
+        if let Some((done, feeder)) = self.feeder {
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let _ = feeder.join();
+        }
+        status
+    }
+}
+
+#[cfg(unix)]
+fn spawn_fd(
+    command: &mut Command,
+    fd: i32,
+    names: &[String],
+    payload: scl_crypto::Zeroizing<Vec<u8>>,
+) -> Result<Running> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    // `fd` may be a descriptor `std` would pick for its own exec-error pipe
+    // while it spawns, which the pre_exec dup2 below would then clobber.
+    // Hold `fd` open (close-on-exec) across the spawn when it is free; when
+    // it is already taken the probe lands higher and nothing needs holding.
+    // Reserve before allocating the pipe so an earlier agent's feeder cannot
+    // own this number and close it during a later spawn.
+    let _reserved = reserve_fd(fd);
+    let (reader, writer) = std::io::pipe()?;
+    let reader: OwnedFd = reader.into();
+    let raw = reader.as_raw_fd();
+    set_nonblocking(&writer)?;
+    for name in names {
+        command.env_remove(name);
+    }
+    command.env("SC_SECRETS_FD", fd.to_string());
+    // SAFETY: the closure only calls dup2 and fcntl, both async-signal-safe.
+    // The pipe's read end is close-on-exec, so it needs to land on `fd`
+    // (dup2 clears the flag on the copy) or have the flag cleared where it
+    // already is; the write end is close-on-exec and never reaches the child.
+    unsafe {
+        command.pre_exec(move || {
+            if raw == fd {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
-            });
-        }
-        let mut child = command.spawn()?;
-        // Only the child holds a read end now; a child that exits unread
-        // breaks the pipe and ends the writer instead of blocking it.
-        drop(reader);
-        drop(_reserved);
-        // The write end is non-blocking and fed by its own thread, so a payload
-        // larger than the pipe buffer cannot block the parent before the child
-        // has read it, and the thread stops once the child is gone even if a
-        // grandchild still holds the read end open (it is joined below, so the
-        // zeroizing buffer is wiped before this returns).
-        if set_nonblocking(&writer).is_err() {
+            } else if libc::dup2(raw, fd) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    // Only the child holds a read end now; a child that exits unread
+    // breaks the pipe and ends the writer instead of blocking it.
+    drop(reader);
+    drop(_reserved);
+    // The write end is non-blocking and fed by its own thread, so a payload
+    // larger than the pipe buffer cannot block the parent before the child
+    // has read it, and the thread stops once the child is gone even if a
+    // grandchild still holds the read end open (it is joined below, so the
+    // zeroizing buffer is wiped before this returns).
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_done = std::sync::Arc::clone(&done);
+    let spawned = std::thread::Builder::new()
+        .name("sc-secrets-fd".into())
+        .spawn(move || feed_pipe(writer, payload, &thread_done));
+    let feeder = match spawned {
+        Ok(h) => h,
+        Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::Io(std::io::Error::last_os_error()));
+            return Err(Error::Io(e));
         }
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread_done = std::sync::Arc::clone(&done);
-        let spawned = std::thread::Builder::new()
-            .name("sc-secrets-fd".into())
-            .spawn(move || feed_pipe(writer, payload, &thread_done));
-        let feeder = match spawned {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Io(e));
-            }
-        };
-        let status = child.wait();
-        done.store(true, std::sync::atomic::Ordering::Release);
-        let _ = feeder.join();
-        Ok(status?.code().unwrap_or(1))
-    }
-
-    /// `--secrets-fd` needs POSIX file descriptors.
-    #[cfg(not(unix))]
-    pub fn run_with_secrets_fd(&self, _: &SecretKey, _: &[String], _: i32) -> Result<i32> {
-        Err(Error::InvalidArgument(
-            "--secrets-fd is only available on unix".into(),
-        ))
-    }
+    };
+    Ok(Running {
+        child,
+        feeder: Some((done, feeder)),
+    })
 }
 
 /// Hold descriptor `fd` open (close-on-exec) if it is free: a probe at the
@@ -688,6 +850,9 @@ fn reserve_fd(fd: i32) -> Option<std::os::fd::OwnedFd> {
             return None;
         }
         let null = OwnedFd::from_raw_fd(null);
+        if std::os::fd::AsRawFd::as_raw_fd(&null) == fd {
+            return Some(null);
+        }
         let probe = libc::fcntl(
             std::os::fd::AsRawFd::as_raw_fd(&null),
             libc::F_DUPFD_CLOEXEC,
@@ -1256,6 +1421,27 @@ mod tests {
         assert_eq!(code, 0, "DB_URL was not injected for unauthorized identity");
         drop(repo);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn descriptor_preflight_requires_authority_only_for_requested_secrets() {
+        let root = tmp_root("fd-grants");
+        let (sk, pk) = scl_crypto::generate_keypair();
+        let (_, other) = scl_crypto::generate_keypair();
+        let repo = Repo::init(&root).unwrap();
+        repo.secret_add("MINE", b"mine", &[pk]).unwrap();
+        repo.secret_add("THEIRS", b"theirs", &[other]).unwrap();
+        let prepare = |name: &str| {
+            repo.workspace_delivery(Some(&sk), true, 1, Some((3, vec![vec![name.into()]])), None)
+        };
+        assert!(prepare("MINE").is_ok());
+        assert!(
+            matches!(prepare("THEIRS"), Err(Error::InvalidArgument(e)) if e.contains("not a recipient"))
+        );
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 
     #[test]

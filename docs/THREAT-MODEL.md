@@ -38,7 +38,11 @@ too, not just the src-control-side metadata.
   parent's copy stays in a zeroizing buffer. It is hygiene, not isolation: a
   same-user process can still read the child's descriptor table, and the child
   decides what to do with what it read. Env stays the default for `sc run`,
-  `sc work --with-secrets` and `sc ws run --with-secrets`.
+  public `sc work --with-secrets` and public `sc ws run --with-secrets`.
+  Private sessions allow descriptor delivery from the pinned private snapshot only. In workspace
+  descriptor mode, explicit `--secret INDEX:NAME` (`work`) or `--secret NAME`
+  (`ws run`) grants limit delivery. The identity still controls protected-file
+  checkout independently. A child can pass its descriptor on to descendants.
 - **The registry is repository data, so injection validates it.** `secret_add`
   needs no key: any writer can register a secret sealed to your public key under
   any name. A secret name must therefore match `[A-Za-z_][A-Za-z0-9_]*` and not
@@ -946,6 +950,14 @@ The bucket model above applies unchanged, with the Git repository as the bucket 
   view, or a result that must be sealed outside it, is refused before any ref,
   merge-state or working-tree change, so no conflict marker or sealing-input
   plaintext is written outside the view (the sparse boundary of ADR-0034).
+- **Private workspaces (P41)** authorize a local operator to materialize
+  plaintext and seal edits for that same identity. Run only trusted commands.
+  They inherit the caller's OS access and environment and can read sibling
+  checkouts and identity files. Revocation blocks subsequent authorized
+  operations but cannot recall plaintext already released or stop a child.
+  Session metadata includes the branch, recipient ID, author and directory.
+  Use bland names. Harvest or abandon durable checkouts after use. A killed
+  one-shot session can leave its owner-only temporary directory behind.
 - **A session on a partial clone sees the host's view and nothing else
   (ADR-0050).** An agent from `sc work` or `sc ws` cannot read or change what the
   clone does not hold, and a workspace commit grafts the out-of-view subtrees

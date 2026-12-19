@@ -171,7 +171,13 @@ cargo run --bin sc -- work --agents 3 [--name <base>] [--budget-mb <n>] -- <cmd>
                                                  # session's shared object cache
                                                  # (--with-secrets --identity <key> injects
                                                  # decrypted secrets into each agent env)
+cargo run --bin sc -- work --agents 2 --with-secrets --secrets-fd 3 --secret 1:DB_URL --secret 2:API_KEY -- <cmd>
+                                                 # Unix, one pipe per agent, unlisted agents get EOF
 bash demo/run_work_demo.sh                       # parallel-agents round-trip proof
+# Private branch, trusted agents only. Repeat the active identity's ID once per agent.
+cargo run --bin sc -- ws fork --agents 1 --name review --private-recipient <id>
+cargo run --bin sc -- ws run --session review 1 --with-secrets --secrets-fd 5 --secret DB_URL -- <cmd>
+cargo run --bin sc -- ws harvest --session review --transcript ../conversation.txt --sign
 cargo run --bin sc -- ws fork --agents N [--name <n>] [--identity <key>] [--author <a>]  # durable multi-invocation
                                               # (--agents default 2; --author is stored in the
                                               # manifest and is the harvest default; an explicit
@@ -189,6 +195,7 @@ cargo run --bin sc -- ws run [--session <n>] <i> [--with-secrets --identity <key
                                               # workspace i (SC_WORKSPACE/SC_WORKSPACE_DIR set);
                                               # the repo lock is released while <cmd> runs
                                               # (ADR-0056), so other sc commands stay usable
+cargo run --bin sc -- ws run 1 --with-secrets --secrets-fd 3 --secret DB_URL -- <cmd>  # Unix, repeat --secret for more
 cargo run --bin sc -- ws harvest [--session <n>] [--into <branch>] [--identity <key>]   # probe + auto-merge
                                               # every live workspace onto the landing branch
                                               # (default the session's base branch, which must

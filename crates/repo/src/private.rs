@@ -239,7 +239,7 @@ impl Repo {
     /// carried-set authority for the copy-on-write sealing decision: an id in
     /// here (and not in the index) is public content reachable from the base
     /// by induction, so referencing it never strands a peer.
-    fn inner_tree_closure(
+    pub(crate) fn inner_tree_closure(
         &self,
         store: &mut Store,
         ctx: &PrivateCtx,
@@ -273,7 +273,12 @@ impl Repo {
     }
 
     /// Inner blob bytes via the resolver.
-    fn inner_blob(&self, store: &mut Store, ctx: &PrivateCtx, id: &ObjectId) -> Result<Vec<u8>> {
+    pub(crate) fn inner_blob(
+        &self,
+        store: &mut Store,
+        ctx: &PrivateCtx,
+        id: &ObjectId,
+    ) -> Result<Vec<u8>> {
         match self.get_inner(store, ctx, id)? {
             Object::Blob(b) => Ok(b.to_vec()),
             other => Err(Error::BadRef(format!(
@@ -1050,7 +1055,7 @@ impl Repo {
     /// DEKs in `index`, and return the new inner tip id. The shared tail of
     /// `commit_private` and `merge_into_private`'s clean path.
     #[allow(clippy::too_many_arguments)]
-    fn seal_commit(
+    pub(crate) fn seal_commit(
         &self,
         store: &mut Store,
         ctx: &PrivateCtx,
@@ -1412,7 +1417,7 @@ impl Repo {
         Ok(new_mid)
     }
 
-    fn guard_states(&self) -> Result<()> {
+    pub(crate) fn guard_states(&self) -> Result<()> {
         if crate::merge_state::in_progress(&self.layout) {
             return Err(Error::MergeInProgress);
         }
@@ -1842,7 +1847,7 @@ impl Repo {
     /// Copy an inner tree closure (trees + blobs, decoded plaintext values)
     /// into a RAM-only store. Ids are content addresses of the decoded
     /// values, so the copy is a faithful CAS fragment.
-    fn copy_closure_inner(
+    pub(crate) fn copy_closure_inner(
         &self,
         store: &mut Store,
         ctx: &PrivateCtx,
@@ -2149,6 +2154,161 @@ mod tests {
                 obj.kind_name()
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn private_ws_signed_harvest_is_scoped_and_opaque() {
+        let (root, repo, _, (bob, pk)) = setup("private-ws");
+        let (_, id) = scl_crypto::generate_identity_v2();
+        let sk = &id.enc;
+        repo.branch_private("fix", sk, &[pk], &[]).unwrap();
+        repo.switch_with_identity("fix", Some(sk)).unwrap();
+        write(&root, "internal", "confidential input");
+        repo.commit_private("a", "input", Some(sk)).unwrap();
+        let grant = sk.public().recipient_id().to_string();
+        let name = Some("agent");
+        assert!(repo
+            .ws_fork_private(name, 2, "a", Some(sk), std::slice::from_ref(&grant))
+            .is_err());
+        assert!(repo
+            .ws_fork_private(name, 1, "a", Some(&bob), std::slice::from_ref(&grant))
+            .is_err());
+        let s = repo
+            .ws_fork_private(name, 1, "a", Some(sk), &[grant])
+            .unwrap();
+        let dir = &s.workspaces[0].dir;
+        assert_eq!(
+            std::fs::read(dir.join("internal")).unwrap(),
+            b"confidential input"
+        );
+        assert!(repo.ws_run_plan(name, 1, false, Some(&bob)).is_err());
+        assert!(repo.ws_run_plan(name, 1, true, Some(sk)).is_err());
+        assert!(repo.ws_harvest(name, None, None, Some(&bob)).is_err());
+        assert!(repo.ws_harvest(name, Some("main"), None, Some(sk)).is_err());
+        let plan = repo.ws_run_plan(name, 1, false, Some(sk)).unwrap();
+        assert!(repo.ws_harvest(name, None, None, Some(sk)).is_err());
+        assert_eq!(
+            plan.run(&[
+                "sh".into(),
+                "-c".into(),
+                "printf confidential-output > private-path".into()
+            ])
+            .unwrap(),
+            0
+        );
+        write(&root, "later", "host change");
+        repo.commit_private("a", "later", Some(sk)).unwrap();
+        let source = repo.head_tip().unwrap();
+        assert!(repo.ws_refresh(name, None, Some(sk)).is_err());
+        let out = repo
+            .ws_harvest_signed(name, None, &id, b"confidential transcript")
+            .unwrap();
+        let [crate::WsHarvestOutcome::Private {
+            branch,
+            manifest,
+            transcript: Some(tid),
+            ..
+        }] = out.as_slice()
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!(repo.head_tip().unwrap(), source);
+        assert!(!dir.parent().unwrap().exists());
+        assert!(!repo.can_open_private(branch, Some(&bob)).unwrap());
+        repo.gc(std::time::Duration::ZERO).unwrap();
+        assert_eq!(repo.transcripts_for(manifest).unwrap()[0].0, *tid);
+        assert_eq!(
+            repo.open_transcript(tid, sk).unwrap().as_slice(),
+            b"confidential transcript"
+        );
+        assert!(repo.open_transcript(tid, &bob).is_err());
+        let trusted = std::collections::HashMap::from([(
+            id.signing.as_ref().unwrap().public().to_bytes(),
+            "agent".into(),
+        )]);
+        assert_eq!(
+            repo.transcript_sig_status(tid, &trusted).unwrap(),
+            crate::signatures::SigStatus::Trusted("agent".into())
+        );
+        assert_opaque(&repo, b"confidential");
+        assert_opaque(&repo, b"private-path");
+        repo.switch_with_identity(branch, Some(sk)).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("private-path")).unwrap(),
+            b"confidential-output"
+        );
+        assert!(!root.join("later").exists());
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn private_ws_revoked_agent_can_only_clean_up() {
+        let (root, repo, (alice, pk), (bob, bpk)) = setup("private-revoke");
+        repo.branch_private("fix", &alice, std::slice::from_ref(&bpk), &[])
+            .unwrap();
+        repo.switch_with_identity("fix", Some(&alice)).unwrap();
+        let s = repo
+            .ws_fork_private(
+                None,
+                1,
+                "agent",
+                Some(&bob),
+                &[bpk.recipient_id().to_string()],
+            )
+            .unwrap();
+        let dir = &s.workspaces[0].dir;
+        write(dir, "out", "agent edits");
+        repo.branch_revoke("fix", &alice, &bpk.recipient_id(), &[pk])
+            .unwrap();
+        assert!(repo.ws_run_plan(None, 1, false, Some(&bob)).is_err());
+        assert!(repo.ws_refresh(None, None, Some(&bob)).is_err());
+        assert!(repo.ws_harvest(None, None, None, Some(&bob)).is_err());
+        assert!(dir.join("out").exists());
+        assert!(refs::read_branch_tip(repo.layout(), "work-1")
+            .unwrap()
+            .is_none());
+        repo.ws_abandon(None, None).unwrap();
+        assert!(!dir.parent().unwrap().exists());
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_ws_work_only_seals_authorized_outputs() {
+        let (root, repo, (sk, pk), (bob, _)) = setup("private-work");
+        repo.branch_private("fix", &sk, &[], &[]).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        let scratch = root.join("scratch");
+        let grant = pk.recipient_id().to_string();
+        let opts = crate::WorkOptions {
+            agents: 2,
+            base_name: "agent".into(),
+            cmd: vec!["sh".into(), "-c".into(), "echo private-result > out".into()],
+            author: "a".into(),
+            message: None,
+            identity: Some(sk),
+            with_secrets: false,
+            session_root: Some(scratch.clone()),
+        };
+        let outcomes = repo
+            .work_with_delivery(opts, None, &[grant.clone(), grant])
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        for o in outcomes {
+            assert!(matches!(o.harvest, Ok(crate::HarvestResult::Committed(_))));
+            assert!(repo.is_private_branch(&o.label).unwrap());
+            assert!(!repo.can_open_private(&o.label, Some(&bob)).unwrap());
+        }
+        assert!(!scratch.exists());
+        assert_opaque(&repo, b"private-result");
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 
     #[test]
