@@ -5,6 +5,7 @@
 //! everything down, and proves no residual files remain on disk.
 
 mod forge;
+mod sandbox;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Verify a sandbox receipt against a trusted scl-sig key before reading its output.
+    VerifyExecution {
+        receipt: PathBuf,
+        #[arg(long)]
+        signer: String,
+    },
     /// Stream repository events as JSON lines using SC_FORGE_REPO and SC_FORGE_TOKEN.
     Watch {
         #[arg(long, default_value_t = 0)]
@@ -831,6 +838,8 @@ enum PolicyOp {
 
 #[derive(Subcommand)]
 enum WsOp {
+    /// Execute on a disposable Linux Docker copy and emit a signed JSON receipt.
+    Sandbox(sandbox::Args),
     /// Rebind an existing session after copying or moving the whole repository.
     Relocate {
         /// Omit for the unnamed session.
@@ -1335,6 +1344,7 @@ fn real_main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::VerifyExecution { receipt, signer } => sandbox::verify(&receipt, &signer),
         Cmd::Ws { op } => run_ws(op),
         Cmd::Clone {
             src,
@@ -3798,6 +3808,7 @@ fn run_work(
 fn run_ws(op: WsOp) -> Result<()> {
     let repo = open_repo()?;
     match op {
+        WsOp::Sandbox(args) => std::process::exit(sandbox::run(repo, args)?),
         WsOp::Relocate { session } => {
             repo.ws_relocate(session.as_deref())?;
             println!("workspace paths rebound to this checkout");

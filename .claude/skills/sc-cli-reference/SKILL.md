@@ -174,6 +174,8 @@ cargo run --bin sc -- work --agents 3 [--name <base>] [--budget-mb <n>] -- <cmd>
 cargo run --bin sc -- work --agents 2 --with-secrets --secrets-fd 3 --secret 1:DB_URL --secret 2:API_KEY -- <cmd>
                                                  # Unix, one pipe per agent, unlisted agents get EOF
 bash demo/run_work_demo.sh                       # parallel-agents round-trip proof
+cargo run --bin sc -- ws sandbox 1 --image <repo@sha256:digest> [--secret NAME] -- <cmd>  # Linux, disposable copy, signed JSON on stdout
+cargo run --bin sc -- verify-execution <receipt.json> --signer <trusted-scl-sig-key>
 # Private branch, trusted agents only. Repeat the active identity's ID once per agent.
 cargo run --bin sc -- ws fork --agents 1 --name review --private-recipient <id>
 cargo run --bin sc -- ws run --session review 1 --with-secrets --secrets-fd 5 --secret DB_URL -- <cmd>

@@ -485,6 +485,9 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
+- **Disposable Linux jobs (P42, ADR-0062)** use `sc ws sandbox` on a copy
+  of a workspace. Signed output can contain private data. No edits return
+  automatically. The image and Docker daemon must be trusted.
 - **Private workspaces (P41, ADR-0044 addendum)** require one explicit
   `--private-recipient <id>` per agent matching the active branch identity.
   Use trusted commands only. Harvest creates separate recipient-only private

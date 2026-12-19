@@ -55,6 +55,7 @@ jobs:
           cargo build --locked -p scl-cli -p scl-forge
           docker pull busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
           PATH="$PWD/target/debug:$PATH" python3 -B crates/forge/tests/agent_workflows.py
+          PATH="$PWD/target/debug:$PATH" python3 -B crates/cli/tests/sandbox.py
       - name: doc
         run: cargo doc --workspace --no-deps
 
