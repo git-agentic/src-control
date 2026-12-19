@@ -268,7 +268,7 @@ impl AgentCheckout<'_> {
         use scl_core::FileMode;
         let root = self.repo.snapshot(&self.tip)?.root;
         let store = self.repo.vfs().store();
-        if scl_core::check_tree_path(path, true).is_err()
+        if scl_core::check_tree_path(path, cfg!(windows)).is_err()
             || path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
             || !matches!(
                 worktree::tree_entry_at(&mut store.lock().unwrap(), root, path, false)?,

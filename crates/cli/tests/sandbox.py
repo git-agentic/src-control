@@ -178,14 +178,20 @@ with tempfile.TemporaryDirectory() as tmp:
     sc(*agent, "accept", second["digest"], expected=1)
     sc("switch", approved["branch"])
     assert (repo / "payload").read_text() == "first"
-    config.update(run="new", base=approved["snapshot"], agents=[jobs[1]])
+    (repo / "report:final").write_text("draft")
+    sc("commit", "-m", "Unix filename")
+    report = job("""echo '{"report:final":"done"}'""")
+    report["write"] = ["report:final"]
+    config.update(run="new", base=json.loads(sc("log", "--json"))[0]["id"], agents=[report])
     plan.write_text(json.dumps(config))
     assert json.loads(mcp("agent_run", "--allow-run"))["agents"][0]["state"] == "verified"
     new = json.loads(sc(*agent, "review"))["agents"][0]
-    sc(*agent, "accept", new["digest"])
-    jobs[1]["write"] = ["../escape"]
+    accepted = json.loads(sc(*agent, "accept", new["digest"]))
+    report["write"] = ["../escape"]
     plan.write_text(json.dumps(config))
     sc(*agent, "run", expected=1)
+    sc("switch", accepted["branch"])
+    assert (repo / "report:final").read_text() == "done"
     assert not list((repo / ".sc").glob("agent-checkout-*"))
 
 assert not Path(tmp).exists()
