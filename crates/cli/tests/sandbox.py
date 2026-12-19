@@ -101,5 +101,98 @@ with tempfile.TemporaryDirectory() as tmp:
     sc("ws", "abandon")
     assert not (repo / ".sc/ws").exists()
 
+    # One immutable public input. The batch cannot see uncommitted changes.
+    plan = Path(tmp) / "plan.json"
+    agent = ["agent", "--plan", plan]
+    def job(script, grants=()):
+        return dict(command=["sh", "-ec", script], seconds=20, secrets=grants, write=["payload"])
+
+    jobs = [
+        job(r"""test "$(cat payload)" = different
+            test "$(tr '\000' '\n' <&3)" = FIRST=one
+            sleep 2
+            echo '{"payload":"first"}'""", ["FIRST"]),
+        job("""test -z "$(cat <&3)"
+            sleep 2
+            echo '{"payload":"second"}'"""),
+        job("""echo '{"../escape":"denied"}'"""),
+        job("exit 7"),
+        job("missing-executable"),
+        job("""echo '{"payload":"AKIAIOSFODNN7EXAMPLE"}'"""),
+    ]
+    base = json.loads(sc("log", "--json"))[0]["id"]
+    config = dict(run="trial", base=base, signer=signer, image=IMAGE, agents=jobs)
+    plan.write_text(json.dumps(config))
+    (repo / "payload").write_text("local")
+    with subprocess.Popen(["sc", *agent, "run"], cwd=repo, env=env, stdout=subprocess.PIPE,
+                          text=True, umask=0o077) as batch:
+        deadline = time.monotonic() + 15
+        while len(containers(batch.pid).splitlines()) < 2:
+            assert batch.poll() is None and time.monotonic() < deadline
+            time.sleep(.1)
+        assert "pending" in sc(*agent, "status")
+        status = json.loads(batch.communicate(timeout=25)[0])
+        assert batch.returncode == 0
+    assert "files" not in status["agents"][0]
+    assert not list((repo / ".sc").glob("agent-checkout-*"))
+    sc(*agent, "run", expected=1)
+    review = json.loads(sc(*agent, "review"))
+    assert review["conflicts"] == {"payload": [1, 2, 6]}, review
+    first, second, forbidden, failed, missing, flagged = review["agents"]
+    assert first["files"] == {"payload": "first"} and second["files"] == {"payload": "second"}
+    assert forbidden["error"] == "undeclared export" and failed["exit"] == 7
+    assert missing["error"] == "execution failed"
+    result = repo / ".sc" / ("agent-" + status["batch"]) / "1"
+    original = result.read_bytes()
+    result.write_bytes(result.with_name("2").read_bytes())
+    sc(*agent, "accept", first["digest"], expected=1)
+    result.write_bytes(original)
+    sc(*agent, "accept", "0" * 64, expected=1)
+    sc(*agent, "accept", flagged["digest"], expected=1)
+    assert not (repo / ".sc/refs/heads" / ("agent-" + flagged["digest"])).exists()
+    stopped = repo / ".sc/MERGE_HEAD"
+    stopped.write_text(base)
+    sc(*agent, "accept", first["digest"], expected=1)
+    stopped.unlink()
+
+    def mcp(tool, *flags, arguments=None, error=False):
+        req = dict(jsonrpc="2.0", id=1, method="tools/call",
+                   params=dict(name=tool, arguments=arguments or {}))
+        response = json.loads(sc(*agent, "mcp", *flags, data=json.dumps(req)+"\n"))["result"]
+        assert response["isError"] == error, response
+        return response["content"][0]["text"]
+
+    assert json.loads(mcp("agent_review")) == review
+    assert json.loads(mcp("agent_status")) == status
+    mcp("agent_accept", error=True)
+    mcp("agent_run", error=True)
+    mcp("agent_run", "--allow-run", arguments={"command": "ignored"}, error=True)
+    previous = os.umask(0o022)
+    try:
+        approved = json.loads(mcp("agent_accept", "--approve", first["digest"]))
+    finally:
+        os.umask(previous)
+    sc(*agent, "accept", first["digest"], expected=1)
+    assert (repo / "payload").read_text() == "local" and not (repo / "escape").exists()
+    sc("commit", "-m", "advance again")
+    sc(*agent, "accept", second["digest"], expected=1)
+    sc("switch", approved["branch"])
+    assert (repo / "payload").read_text() == "first"
+    (repo / "report:final").write_text("draft")
+    sc("commit", "-m", "Unix filename")
+    report = job("""echo '{"report:final":"done"}'""")
+    report["write"] = ["report:final"]
+    config.update(run="new", base=json.loads(sc("log", "--json"))[0]["id"], agents=[report])
+    plan.write_text(json.dumps(config))
+    assert json.loads(mcp("agent_run", "--allow-run"))["agents"][0]["state"] == "verified"
+    new = json.loads(sc(*agent, "review"))["agents"][0]
+    accepted = json.loads(sc(*agent, "accept", new["digest"]))
+    report["write"] = ["../escape"]
+    plan.write_text(json.dumps(config))
+    sc(*agent, "run", expected=1)
+    sc("switch", accepted["branch"])
+    assert (repo / "report:final").read_text() == "done"
+    assert not list((repo / ".sc").glob("agent-checkout-*"))
+
 assert not Path(tmp).exists()
 print("sandbox checks passed")

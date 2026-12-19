@@ -4,6 +4,7 @@
 //! persistent store is the backing tier — forks share one Arc'd blob cache and
 //! eviction is always safe (every object is reconstructible from `.sc/objects`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use scl_core::ObjectId;
@@ -248,7 +249,193 @@ impl Drop for Teardown {
     }
 }
 
+/// An isolated copy of the current committed public tree, never the user's files.
+pub struct AgentCheckout<'a> {
+    repo: &'a Repo,
+    tip: ObjectId,
+    dir: std::path::PathBuf,
+    _cleanup: Teardown,
+}
+
+impl AgentCheckout<'_> {
+    /// Archive this fresh checkout once for the whole batch.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// A Git symlink materializes as text. Check the original entry instead.
+    pub fn check_export(&self, path: &str) -> Result<()> {
+        use scl_core::FileMode;
+        let root = self.repo.snapshot(&self.tip)?.root;
+        let store = self.repo.vfs().store();
+        if scl_core::check_tree_path(path, cfg!(windows)).is_err()
+            || path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+            || !matches!(
+                worktree::tree_entry_at(&mut store.lock().unwrap(), root, path, false)?,
+                Some((_, FileMode::FILE | FileMode::EXEC, 0))
+            )
+        {
+            return Err(Error::InvalidArgument(
+                "expected an existing ordinary file".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scan reviewed replacements and change only their blob IDs on a new branch.
+    pub fn accept(
+        self,
+        files: &BTreeMap<String, String>,
+        branch: &str,
+        author: &str,
+    ) -> Result<HarvestResult> {
+        if self.repo.merge_in_progress() {
+            return Err(Error::MergeInProgress);
+        }
+        if self.repo.pick_in_progress() {
+            return Err(Error::PickInProgress);
+        }
+        if self.repo.rebase_in_progress() {
+            return Err(Error::RebaseInProgress);
+        }
+        crate::repo::validate_branch_name(branch)?;
+        if self.repo.layout().ref_path(branch).try_exists()? {
+            return Err(Error::BadRef(format!("branch already exists: {branch}")));
+        }
+        let mut edits = Vec::new();
+        for (path, text) in files {
+            self.check_export(path)?;
+            edits.push((
+                path.clone(),
+                text.as_bytes().to_vec(),
+                scl_core::FileMode::FILE,
+            ));
+        }
+        let report = self.repo.scan_files(&edits)?;
+        if !report.is_empty() {
+            return Ok(HarvestResult::Rejected(report));
+        }
+        let snap = self.repo.snapshot(&self.tip)?;
+        let root = {
+            let store = self.repo.vfs().store();
+            let mut store = store.lock().unwrap();
+            let mut replacements = BTreeMap::new();
+            for (path, bytes, _) in edits {
+                replacements.insert(path, store.put(scl_core::Object::blob(bytes))?);
+            }
+            replace_blobs(&mut store, snap.root, "", &replacements)?
+        };
+        if root == snap.root {
+            return Ok(HarvestResult::Unchanged);
+        }
+        let id = self.repo.build_snapshot(
+            root,
+            vec![self.tip],
+            snap.secrets,
+            snap.protection,
+            author,
+            "Accept reviewed agent proposal",
+        )?;
+        let layout = self.repo.layout();
+        let head = refs::current_branch(layout)?;
+        refs::write_branch_tip(layout, branch, &id)?;
+        crate::oplog::record(
+            layout,
+            &format!("agent accept {branch}"),
+            &head,
+            &head,
+            &[(branch.to_owned(), None, Some(id))],
+        )?;
+        Ok(HarvestResult::Committed(id))
+    }
+}
+
+// Rewrite only ancestors of approved paths, retaining directory and file metadata.
+fn replace_blobs(
+    store: &mut scl_core::Store,
+    root: ObjectId,
+    prefix: &str,
+    edits: &BTreeMap<String, ObjectId>,
+) -> Result<ObjectId> {
+    let mut tree = store.get_tree(&root)?;
+    for entry in &mut tree.entries {
+        let path = format!("{prefix}{}", entry.name);
+        if entry.kind == scl_core::EntryKind::Tree {
+            let sub = format!("{path}/");
+            if edits
+                .range(sub.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&sub))
+            {
+                entry.id = replace_blobs(store, entry.id, &sub, edits)?;
+            }
+        } else if let Some(id) = edits.get(&path) {
+            entry.id = *id;
+        }
+    }
+    Ok(store.put(scl_core::Object::Tree(tree))?)
+}
+
 impl Repo {
+    /// Pin the public base for both proposal generation and acceptance.
+    pub fn agent_checkout(&self, tip: ObjectId) -> Result<AgentCheckout<'_>> {
+        self.refuse_on_private("sc agent")?;
+        if self.head_tip()? != Some(tip)
+            || self.promisor()?.is_some()
+            || !self.snapshot(&tip)?.protection.prefixes.is_empty()
+        {
+            return Err(Error::InvalidArgument(
+                "agent plan requires the current public tip, a full clone and no protected paths"
+                    .into(),
+            ));
+        }
+        let dir = self
+            .layout()
+            .dot_sc
+            .join(format!("agent-checkout-{}", scl_crypto::random_hex(16)));
+        create_session_root(&dir)?;
+        let cleanup = Teardown(Some(dir.clone()));
+        materialize_workspace(
+            self,
+            tip,
+            &dir,
+            None,
+            &crate::sparse::Sparse::default(),
+            None,
+        )?;
+        Ok(AgentCheckout {
+            repo: self,
+            tip,
+            dir,
+            _cleanup: cleanup,
+        })
+    }
+
+    /// Resolve only explicitly named descriptor grants before starting a batch.
+    pub fn agent_grants(
+        &self,
+        key: &scl_crypto::SecretKey,
+        selections: Vec<Vec<String>>,
+    ) -> Result<Vec<scl_crypto::Zeroizing<Vec<u8>>>> {
+        use crate::secrets::Delivery;
+        self.refuse_on_private("sc agent")?;
+        let enabled = selections.iter().any(|s| !s.is_empty());
+        self.workspace_delivery(
+            Some(key),
+            enabled,
+            selections.len(),
+            enabled.then_some((3, selections)),
+            None,
+        )?
+        .into_iter()
+        .map(|d| match d {
+            Delivery::Fd(_, _, data) => Ok(data),
+            Delivery::Env(env) if env.is_empty() => Ok(scl_crypto::Zeroizing::new(Vec::new())),
+            _ => Err(Error::InvalidArgument("expected explicit grants".into())),
+        })
+        .collect()
+    }
+
     /// Run a one-command agent-workspace session: fork `agents` in-RAM
     /// workspaces from HEAD, materialize each to an ephemeral checkout, run
     /// `cmd` in each concurrently, and harvest changed workspaces to
@@ -591,6 +778,53 @@ mod tests {
         let base = root.parent().unwrap();
         std::fs::remove_dir_all(base).unwrap();
         assert!(!base.exists());
+    }
+
+    #[test]
+    fn proposal_preserves_imported_links_and_modes_and_is_undoable() {
+        use scl_core::FileMode;
+        let (root, _) = setup("agent-modes");
+        let repo = Repo::open(&root).unwrap();
+        let tree = repo
+            .vfs()
+            .write_tree(&[
+                ("link".into(), b"bin/run".to_vec(), FileMode(0o120000)),
+                ("bin/run".into(), b"old".to_vec(), FileMode::EXEC),
+            ])
+            .unwrap();
+        let tip = repo
+            .commit_snapshot(
+                tree,
+                vec![],
+                Default::default(),
+                Default::default(),
+                "test",
+                "import",
+            )
+            .unwrap();
+        let checkout = repo.agent_checkout(tip).unwrap();
+        assert!(checkout.check_export("link").is_err());
+        let edits = BTreeMap::from([("bin/run".into(), "new".into())]);
+        let HarvestResult::Committed(id) = checkout.accept(&edits, "proposal", "test").unwrap()
+        else {
+            panic!("expected branch")
+        };
+        let entries = |root| {
+            worktree::tree_file_entries_with_perms(&mut repo.vfs().store().lock().unwrap(), root)
+                .unwrap()
+        };
+        let after = entries(repo.snapshot(&id).unwrap().root);
+        assert_eq!(after["link"], entries(tree)["link"]);
+        assert_eq!(after["bin/run"].1, FileMode::EXEC);
+        assert_ne!(after["bin/run"].0, entries(tree)["bin/run"].0);
+        repo.undo().unwrap();
+        assert_eq!(
+            refs::read_branch_tip(repo.layout(), "proposal").unwrap(),
+            None
+        );
+        assert_eq!(repo.head_tip().unwrap(), Some(tip));
+        drop(repo);
+        teardown(&root);
     }
 
     #[test]

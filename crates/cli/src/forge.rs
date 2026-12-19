@@ -260,7 +260,9 @@ pub fn run(name: &str, args: &str) -> Result<()> {
     Ok(())
 }
 
-fn rpc(msg: Value, write: bool) -> Option<Value> {
+type Handler<'a> = dyn Fn(&str, &Value) -> Result<Value> + 'a;
+
+fn rpc(msg: Value, available: &[Value], handler: &Handler) -> Option<Value> {
     let id = &msg["id"];
     let error = |code: i32, message: &str| {
         Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
@@ -275,16 +277,16 @@ fn rpc(msg: Value, write: bool) -> Option<Value> {
             json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sc","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools(write)}),
+        "tools/list" => json!({"tools":available}),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return error(-32602, "Missing tool name");
             };
-            let (failed, text) =
-                match call(name, params.get("arguments").unwrap_or(&json!({})), write) {
-                    Ok(v) => (false, v.to_string()),
-                    Err(e) => (true, e.to_string()),
-                };
+            let (failed, text) = match handler(name, params.get("arguments").unwrap_or(&json!({})))
+            {
+                Ok(v) => (false, v.to_string()),
+                Err(e) => (true, e.to_string()),
+            };
             json!({"isError":failed,"content":[{"type":"text","text":text}]})
         }
         _ => return error(-32601, "Method not found"),
@@ -293,6 +295,10 @@ fn rpc(msg: Value, write: bool) -> Option<Value> {
 }
 
 pub fn mcp(write: bool) -> Result<()> {
+    serve(&tools(write), &|name, args| call(name, args, write))
+}
+
+pub(crate) fn serve(available: &[Value], handler: &Handler) -> Result<()> {
     let mut input = std::io::stdin().lock();
     loop {
         let mut line = Vec::new();
@@ -301,7 +307,7 @@ pub fn mcp(write: bool) -> Result<()> {
         }
         ensure!(line.len() <= 65536, "MCP request exceeds 64 KiB");
         let response = match serde_json::from_slice(&line) {
-            Ok(msg) => rpc(msg, write),
+            Ok(msg) => rpc(msg, available, handler),
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -335,7 +341,8 @@ mod tests {
         }
         assert!(rpc(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            false
+            &[],
+            &|_, _| unreachable!()
         )
         .is_none());
     }

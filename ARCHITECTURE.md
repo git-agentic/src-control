@@ -7,6 +7,11 @@ founding wedges and the full collaborative VCS grown around them across 36
 vertical-slice phases plus the P37 partial-clone series (37a-37d). The rationale behind each major decision is recorded as an
 ADR in [`docs/adr/`](docs/adr/), and a compact per-phase appendix closes this doc.
 
+For isolated agent batches, [ADR-0063](docs/adr/0063-agent-orchestration.md)
+describes the boundary between signed guest output and repository writes.
+The CLI shares one snapshot archive across jobs. Only explicit acceptance
+invokes repository harvest on a fresh copy.
+
 ## Thesis and MVP scope
 
 The long-term bet is that Git's two structural limitations — an all-or-nothing
