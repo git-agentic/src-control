@@ -1397,6 +1397,22 @@ pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<PathBuf> {
 }
 
 impl WsRunPlan {
+    /// Reserve the checkout while a sandbox runner copies it. Only explicit
+    /// descriptor grants can cross this boundary, never the default environment.
+    pub fn sandbox_input(&self) -> Result<(&std::path::Path, &[u8])> {
+        use crate::secrets::Delivery;
+        let payload = match &self.delivery {
+            Some(Delivery::Fd(_, _, bytes)) => bytes.as_slice(),
+            Some(Delivery::Env(env)) if env.is_empty() => &[],
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "sandbox requires explicit grants".into(),
+                ))
+            }
+        };
+        Ok((&self.dir, payload))
+    }
+
     /// Spawn `cmd` in the workspace dir with `SC_WORKSPACE` and
     /// `SC_WORKSPACE_DIR` set and return its exit code.
     pub fn run(mut self, cmd: &[String]) -> Result<i32> {

@@ -950,6 +950,12 @@ The bucket model above applies unchanged, with the Git repository as the bucket 
   view, or a result that must be sealed outside it, is refused before any ref,
   merge-state or working-tree change, so no conflict marker or sealing-input
   plaintext is written outside the view (the sparse boundary of ADR-0034).
+- **[Disposable checks](adr/0062-isolated-agent-execution.md)** copy a workspace
+  into Linux Docker without host mounts or external networking. Trust the daemon,
+  shared kernel and pinned image. All checkout content including untracked files
+  and decrypted paths can reach the agent. Its signed output can disclose inputs.
+  Keep identities outside the workspace and protect receipts. Signing proves
+  who reported the result, without independently attesting the runtime.
 - **Private workspaces (P41)** authorize a local operator to materialize
   plaintext and seal edits for that same identity. Run only trusted commands.
   They inherit the caller's OS access and environment and can read sibling

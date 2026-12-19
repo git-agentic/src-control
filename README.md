@@ -28,6 +28,9 @@ in-memory clones. The workspace implements the following capabilities.
    smart HTTP (Phase 38). Separately, `sc+git::` stores a native bucket remote
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.
+6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run
+   on a Linux Docker copy of a workspace with no external network, explicit
+   secret grants and a signed receipt. Changes stay inside the container.
 
 The system builds on / interoperates with Git rather than replacing it: it
 imports an existing Git repo's `HEAD` in-process (via `gix`), exports history

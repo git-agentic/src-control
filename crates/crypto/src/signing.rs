@@ -198,6 +198,16 @@ pub fn verify_transcript_sig(signer: &[u8; 32], id: &[u8; 32], sig: &[u8; 64]) -
     verify_id(TRANSCRIPT_SIG_DOMAIN, signer, id, sig)
 }
 
+/// Sign the digest of a sandbox execution record, separately from repository objects.
+pub fn sign_execution(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
+    sign_id(b"sc-execution-v1", key, digest)
+}
+
+/// Verify an execution record against an independently selected signer.
+pub fn verify_execution(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify_id(b"sc-execution-v1", &key.to_bytes(), digest, sig)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +288,14 @@ mod tests {
         let sk = id.signing.as_ref().unwrap();
         let idb = [7u8; 32];
         let tsig = sign_transcript_id(sk, &idb);
+        assert!(!verify_execution(&sk.public(), &idb, &tsig));
+        let execution = sign_execution(sk, &idb);
+        assert!(verify_execution(&sk.public(), &idb, &execution));
+        assert!(!verify_snapshot_sig(
+            &sk.public().to_bytes(),
+            &idb,
+            &execution
+        ));
         // A transcript signature verifies under the transcript domain,
         assert!(verify_transcript_sig(&sk.public().to_bytes(), &idb, &tsig));
         // but NOT under the snapshot domain (domain separation).
