@@ -19,6 +19,8 @@ pub(crate) struct Args {
 enum Action {
     /// Execute once. Change the plan's run identifier for a new attempt.
     Run,
+    /// Send this locally generated sealed proposal to the opted-in sc+git origin.
+    Push,
     /// Check completion and signatures without showing proposed content.
     Status,
     /// Show replacements, differing edits to shared paths and approval digests.
@@ -29,6 +31,9 @@ enum Action {
     Mcp {
         #[arg(long)]
         allow_run: bool,
+        /// Allow pushing this private proposal to origin.
+        #[arg(long)]
+        allow_push: bool,
         /// Allow only this previously reviewed receipt to be accepted.
         #[arg(long)]
         approve: Option<String>,
@@ -43,6 +48,14 @@ struct Plan {
     signer: String,
     image: String,
     agents: Vec<Job>,
+    private: Option<Private>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Private {
+    proposal: String,
+    reviewer: String,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +66,7 @@ struct Job {
     #[serde(default)]
     secrets: Vec<String>,
     write: Vec<String>,
+    private_recipient: Option<String>,
 }
 
 struct Batch {
@@ -62,6 +76,24 @@ struct Batch {
 }
 
 type Files = BTreeMap<String, String>;
+
+impl Private {
+    fn reviewer(
+        &self,
+        repo: &scl_repo::Repo,
+        runner: &scl_crypto::SecretKey,
+    ) -> Result<scl_crypto::PublicKey> {
+        let reviewer = scl_crypto::PublicKey::from_key_string(&self.reviewer)?;
+        let recipients = [runner.public().recipient_id(), reviewer.recipient_id()];
+        ensure!(
+            super::load_escrows(&repo.layout().dot_sc.join("recipients.toml"))?
+                .iter()
+                .all(|key| recipients.contains(&key.recipient_id())),
+            "private agent output would exclude an escrow key"
+        );
+        Ok(reviewer)
+    }
+}
 
 impl Batch {
     fn start(&self) -> Result<Value> {
@@ -75,14 +107,31 @@ impl Batch {
         );
         let (archive, grants) = {
             let repo = super::open_repo()?;
-            let checkout = repo.agent_checkout(p.base.parse()?)?;
+            let checkout = if let Some(private) = &p.private {
+                let grants = p
+                    .agents
+                    .iter()
+                    .filter_map(|j| j.private_recipient.clone())
+                    .collect::<Vec<_>>();
+                ensure!(
+                    grants.len() == p.agents.len(),
+                    "private grant required for each agent"
+                );
+                repo.check_proposal_reviewer(
+                    &private.proposal,
+                    &private.reviewer(&repo, &identity.enc)?,
+                )?;
+                repo.private_agent_checkout(p.base.parse()?, &identity.enc, &grants)?
+            } else {
+                repo.agent_checkout(p.base.parse()?)?
+            };
             for job in &p.agents {
                 for path in &job.write {
                     checkout.check_export(path)?;
                 }
             }
             let archive = sandbox::archive(checkout.path(), true)?;
-            let grants = repo.agent_grants(
+            let grants = checkout.agent_grants(
                 &identity.enc,
                 p.agents.iter().map(|j| j.secrets.clone()).collect(),
             )?;
@@ -90,7 +139,7 @@ impl Batch {
         };
         fs::create_dir(&self.dir)
             .context("cannot claim batch directory, use a fresh run identifier")?;
-        std::thread::scope(|scope| -> Result<()> {
+        let results = std::thread::scope(|scope| -> Result<Vec<_>> {
             let archive = &archive;
             let workers = p
                 .agents
@@ -98,7 +147,7 @@ impl Batch {
                 .zip(grants)
                 .enumerate()
                 .map(|(i, (job, grant))| {
-                    scope.spawn(move || -> Result<()> {
+                    scope.spawn(move || -> Result<_> {
                         let result = sandbox::execute(
                             archive,
                             &grant,
@@ -116,30 +165,84 @@ impl Batch {
                                 Vec::new()
                             }
                         };
-                        scl_core::fsutil::atomic_write_durable_owner_only(
-                            &self.dir.join((i + 1).to_string()),
-                            &bytes,
-                        )?;
-                        Ok(())
+                        if p.private.is_none() {
+                            scl_core::fsutil::atomic_write_durable_owner_only(
+                                &self.dir.join((i + 1).to_string()),
+                                &bytes,
+                            )?;
+                            return Ok(String::new());
+                        }
+                        Ok(String::from_utf8(bytes)?)
                     })
                 })
                 .collect::<Vec<_>>();
-            for worker in workers {
-                worker.join().expect("agent thread panicked")?;
-            }
-            Ok(())
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("agent thread panicked"))
+                .collect()
         })?;
+        if let Some(private) = &p.private {
+            let repo = super::open_repo()?;
+            let mid = repo.seal_proposal(
+                p.base.parse()?,
+                &private.proposal,
+                &identity.enc,
+                private.reviewer(&repo, &identity.enc)?,
+                serde_json::to_vec(&results)?,
+            )?;
+            scl_core::fsutil::atomic_write_durable_owner_only(
+                &self.dir.join("manifest"),
+                mid.to_hex().as_bytes(),
+            )?;
+        }
         self.inspect(false)
     }
 
-    fn receipt(&self, index: usize) -> Result<Option<Receipt>> {
-        let path = self.dir.join(index.to_string());
-        if !path.try_exists()? {
+    fn push(&self) -> Result<Value> {
+        let private = self
+            .plan
+            .private
+            .as_ref()
+            .context("requires a private plan")?;
+        let mid = fs::read_to_string(self.dir.join("manifest"))?.parse()?;
+        let repo = super::open_repo()?;
+        let identity = super::load_identity_full(None)?;
+        repo.open_proposal(self.plan.base.parse()?, &private.proposal, &identity.enc)?
+            .context("missing proposal")?;
+        Ok(json!({"manifest":repo.push_proposal(&private.proposal,mid)?.to_hex()}))
+    }
+
+    fn bundle(&self) -> Result<Option<Vec<String>>> {
+        let Some(private) = &self.plan.private else {
             return Ok(None);
-        }
-        let bytes = fs::read(path)?;
+        };
+        let repo = super::open_repo()?;
+        let identity = super::load_identity_full(None)?;
+        let Some(bytes) =
+            repo.open_proposal(self.plan.base.parse()?, &private.proposal, &identity.enc)?
+        else {
+            return Ok(None);
+        };
+        let rows: Vec<String> = serde_json::from_slice(&bytes)?;
+        ensure!(rows.len() == self.plan.agents.len(), "wrong batch size");
+        Ok(Some(rows))
+    }
+
+    fn receipt(&self, index: usize, bundle: Option<&[String]>) -> Result<Option<Receipt>> {
+        let local;
+        let bytes = if self.plan.private.is_some() {
+            let Some(rows) = bundle else { return Ok(None) };
+            rows[index - 1].as_bytes()
+        } else {
+            let path = self.dir.join(index.to_string());
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            local = fs::read(path)?;
+            &local
+        };
         ensure!(!bytes.is_empty(), "execution failed");
-        let receipt: Receipt = serde_json::from_slice(&bytes)?;
+        let receipt: Receipt = serde_json::from_slice(bytes)?;
         receipt.check(&self.plan.signer)?;
         ensure!(
             receipt.execution.batch == Some((self.id.clone(), index)),
@@ -170,9 +273,10 @@ impl Batch {
             "not started"
         };
         let mut edits: BTreeMap<String, Vec<(usize, ObjectId)>> = BTreeMap::new();
+        let bundle = self.bundle()?;
         for index in 1..=self.plan.agents.len() {
             let mut row = json!({"agent":index});
-            match self.receipt(index) {
+            match self.receipt(index, bundle.as_deref()) {
                 Ok(None) => row["state"] = json!(missing),
                 Err(err) => row["error"] = json!(err.to_string()),
                 Ok(Some(r)) => {
@@ -212,8 +316,9 @@ impl Batch {
     }
 
     fn accept(&self, digest: &str) -> Result<Value> {
+        let bundle = self.bundle()?;
         for index in 1..=self.plan.agents.len() {
-            let Ok(Some(r)) = self.receipt(index) else {
+            let Ok(Some(r)) = self.receipt(index, bundle.as_deref()) else {
                 continue;
             };
             if ObjectId::of(&serde_json::to_vec(&r)?).to_hex() != digest {
@@ -221,13 +326,24 @@ impl Batch {
             }
             let files = self.proposal(index, &r)?;
             let repo = super::open_repo()?;
-            let checkout = repo.agent_checkout(self.plan.base.parse()?)?;
+            let identity;
+            let checkout = if self.plan.private.is_some() {
+                identity = super::load_identity_full(None)?;
+                let grant = [identity.enc.public().recipient_id().as_str().to_owned()];
+                super::check_agent_escrow(&repo, &grant)?;
+                repo.private_agent_checkout(self.plan.base.parse()?, &identity.enc, &grant)?
+            } else {
+                repo.agent_checkout(self.plan.base.parse()?)?
+            };
             ensure!(
                 ObjectId::of(&sandbox::archive(checkout.path(), true)?).to_hex()
                     == r.execution.archive,
                 "input changed"
             );
-            let branch = format!("agent-{digest}");
+            let branch = match &self.plan.private {
+                Some(private) => format!("{}-{index}", private.proposal),
+                None => format!("agent-{digest}"),
+            };
             return match checkout.accept(&files, &branch, &super::resolve_author(None))? {
                 scl_repo::HarvestResult::Committed(id) => {
                     Ok(json!({"branch":branch,"snapshot":id.to_hex()}))
@@ -254,6 +370,18 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 .all(|j| !j.command.is_empty() && (1..=600).contains(&j.seconds)),
         "expected run id and 1-8 commands with 1-600 second deadlines"
     );
+    if let Some(private) = &plan.private {
+        ensure!(
+            private.proposal.len() == 32 && private.proposal.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected 32 hex characters for proposal"
+        );
+        scl_crypto::PublicKey::from_key_string(&private.reviewer)?;
+    } else {
+        ensure!(
+            plan.agents.iter().all(|j| j.private_recipient.is_none()),
+            "private grants require private plan"
+        );
+    }
     let id = ObjectId::of(&bytes).to_hex();
     let dir = scl_repo::layout::Layout::discover(std::env::current_dir()?)?
         .dot_sc
@@ -262,13 +390,21 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let value =
         match args.action {
             Action::Run => batch.start()?,
+            Action::Push => batch.push()?,
             Action::Status => batch.inspect(false)?,
             Action::Review => batch.inspect(true)?,
             Action::Accept { digest } => batch.accept(&digest)?,
-            Action::Mcp { allow_run, approve } => {
+            Action::Mcp {
+                allow_run,
+                allow_push,
+                approve,
+            } => {
                 let mut names = vec!["agent_status", "agent_review"];
                 if allow_run {
                     names.push("agent_run")
+                }
+                if allow_push && batch.plan.private.is_some() {
+                    names.push("agent_push")
                 }
                 if approve.is_some() {
                     names.push("agent_accept")
@@ -280,6 +416,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 return super::forge::serve(&tools, &|name, args| {
                     ensure!(args == &json!({}), "no arguments allowed");
                     match name {
+                        "agent_push" if allow_push => batch.push(),
                         "agent_status" => batch.inspect(false),
                         "agent_review" => batch.inspect(true),
                         "agent_run" if allow_run => batch.start(),

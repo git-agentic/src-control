@@ -676,15 +676,32 @@ impl Repo {
     /// the pack, so the remote receives no transcript object or index entry
     /// from this push. This is the one command that saves bandwidth.
     pub fn push_opts(&self, remote: &str, no_transcripts: bool) -> Result<ObjectId> {
-        let cfg = RemoteConfig::load(&self.layout)?;
-        let url = cfg
-            .url(remote)
-            .ok_or_else(|| Error::NoSuchRemote(remote.to_string()))?;
         // Read the branch and its tip once: the gate below judges, and the push
         // below sends, exactly this tip (a concurrent switch cannot swap a
         // private branch in between).
         let branch = refs::current_branch(&self.layout)?;
+        self.push_named(remote, branch, no_transcripts, None)
+    }
+
+    pub(crate) fn push_named(
+        &self,
+        remote: &str,
+        branch: String,
+        no_transcripts: bool,
+        expected: Option<ObjectId>,
+    ) -> Result<ObjectId> {
+        let cfg = RemoteConfig::load(&self.layout)?;
+        let url = cfg
+            .url(remote)
+            .ok_or_else(|| Error::NoSuchRemote(remote.to_string()))?;
         let tip = refs::read_branch_tip(&self.layout, &branch)?;
+        if expected.is_some()
+            && (tip != expected || !crate::bucket_transport::is_git_bucket_url(url))
+        {
+            return Err(Error::InvalidArgument(
+                "expected pinned proposal and sc+git remote".into(),
+            ));
+        }
         // Before any bucket I/O: a private branch only goes to a Git-hosted
         // store when the remote opted in (ADR-0060).
         if crate::bucket_transport::is_git_bucket_url(url) {

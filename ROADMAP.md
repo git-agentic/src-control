@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P44 — Private agent proposals** | Share signed results without exposing edits to the forge | Run on a private manifest, push sealed receipts and accept a reviewed digest on a private branch through CLI or MCP. | [0064](docs/adr/0064-private-agent-proposals.md) |
 | **P43 — Agent orchestration** | Compare isolated proposals and accept one by digest | `sc agent` runs a pinned public snapshot in parallel and harvests reviewed replacements to a new branch. CLI and plan-scoped MCP. | [0063](docs/adr/0063-agent-orchestration.md) |
 | **P42 — Isolated agent execution** | Run checks without host writes | `sc ws sandbox` runs in disposable Linux Docker storage with bounded resources, selected secrets and signed output. Verify with `sc verify-execution`. | [0062](docs/adr/0062-isolated-agent-execution.md) |
 | **P41 — Private agent workspaces** | Keep agent results on private branches | Trusted agents use explicit recipient grants, selected Unix descriptor delivery and optional signed, sealed local transcripts. Harvest creates separate recipient-only branches. | [0044](docs/adr/0044-per-branch-access-control.md), [0052](docs/adr/0052-secret-injection-by-fd.md) |

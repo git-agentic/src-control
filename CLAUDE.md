@@ -485,7 +485,10 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
-- **Agent orchestration (P43, ADR-0063)** uses a trusted operator plan and
+- **Private proposals (P44, ADR-0064)** pin a source manifest, grant each
+  job explicitly and seal receipts to the runner and reviewer. Push the
+  bundle without checkout. Acceptance creates a reviewer-only private branch.
+- **Public agent orchestration (P43, ADR-0063)** uses a trusted operator plan and
   an isolated public snapshot. Review output as sensitive data. Acceptance
   creates a separate public branch by verified receipt digest.
 - **Disposable Linux jobs (P42, ADR-0062)** use `sc ws sandbox` on a copy

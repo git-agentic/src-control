@@ -956,6 +956,14 @@ The bucket model above applies unchanged, with the Git repository as the bucket 
   and decrypted paths can reach the agent. Its signed output can disclose inputs.
   Keep identities outside the workspace and protect receipts. Signing proves
   who reported the result, without independently attesting the runtime.
+- **[Private proposals](adr/0064-private-agent-proposals.md)** trust the
+  operator plan, runner, reviewer, local Docker and MCP client. The runner
+  and reviewer can see all output, including any disclosed grants. The
+  source copy for archiving lives under an owner-only Linux tmpfs directory
+  in `/dev/shm`. A crash can leave that copy behind. Protect swap and crash
+  dumps. The Git host sees public history, branch names, object sizes and
+  recipient IDs. It can withhold or replay data. Check the source manifest
+  independently. Changing access cannot recall copies already shared.
 - **Private workspaces (P41)** authorize a local operator to materialize
   plaintext and seal edits for that same identity. Run only trusted commands.
   They inherit the caller's OS access and environment and can read sibling

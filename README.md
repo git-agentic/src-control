@@ -31,6 +31,10 @@ in-memory clones. The workspace implements the following capabilities.
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run
    on a Linux Docker copy of a workspace with no external network, explicit
    secret grants and a signed receipt. Changes stay inside the container.
+7. **[Private agent proposals](docs/adr/0064-private-agent-proposals.md)**
+   let a collaborator review parallel jobs locally and accept one result
+   on a private branch. The forge stores encrypted receipts. This feature
+   landed after the [Linux developer preview](https://github.com/git-agentic/src-control/releases/tag/v0.1.0).
 
 The system builds on / interoperates with Git rather than replacing it: it
 imports an existing Git repo's `HEAD` in-process (via `gix`), exports history

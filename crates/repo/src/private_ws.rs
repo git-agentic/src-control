@@ -1,8 +1,8 @@
 //! Private agent checkouts never pass through the public snapshot pipeline.
 use std::{collections::BTreeMap, fs, path::Path};
 
-use scl_core::{BranchManifest, Object, Snapshot, PROTECTED};
-use scl_crypto::{Identity, SecretKey};
+use scl_core::{BranchManifest, Object, ObjectId, Snapshot, PROTECTED};
+use scl_crypto::{Identity, PublicKey, SecretKey};
 
 use crate::{
     error::{Error, Result},
@@ -205,6 +205,20 @@ impl Repo {
             blobs.entry(id).or_insert(bytes);
             entries.insert(path, (id, mode, 0));
         }
+        self.seal_agent_tree(ctx, snap, entries, blobs, branch, author, sk)
+            .map(HarvestResult::Committed)
+    }
+
+    pub(crate) fn seal_agent_tree(
+        &self,
+        ctx: &PrivateCtx,
+        snap: Snapshot,
+        entries: BTreeMap<String, (ObjectId, scl_core::FileMode, u8)>,
+        blobs: BTreeMap<ObjectId, Vec<u8>>,
+        branch: &str,
+        author: &str,
+        sk: &SecretKey,
+    ) -> Result<ObjectId> {
         let arc = self.vfs().store();
         let mut store = arc.lock().unwrap();
         let carried = self.inner_tree_closure(&mut store, ctx, snap.root)?;
@@ -236,7 +250,143 @@ impl Repo {
         drop(store);
         self.accept_keys(&crate::accepted::branch_scope(branch), &[sk.public()])?;
 
-        Ok(HarvestResult::Committed(mid))
+        Ok(mid)
+    }
+
+    pub(crate) fn check_proposal_tip(&self, local: ObjectId, base: ObjectId) -> Result<()> {
+        if local != base {
+            return Err(Error::InvalidArgument("private branch moved".into()));
+        }
+        let branch = refs::current_branch(self.layout())?;
+        if let Some(remote) = refs::read_remote_tip(self.layout(), "origin", &branch)? {
+            if remote != base
+                && !crate::merge::is_ancestor(
+                    &mut self.vfs().store().lock().unwrap(),
+                    remote,
+                    base,
+                )?
+            {
+                return Err(Error::InvalidArgument(
+                    "fetched origin supersedes or diverges from private base".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn proposal_base(&self, base: ObjectId, sk: &SecretKey) -> Result<PrivateCtx> {
+        let ctx = self.open_private_branch(&refs::current_branch(self.layout())?, Some(sk))?;
+        self.check_proposal_tip(ctx.manifest_id, base)?;
+        Ok(ctx)
+    }
+
+    /// Check before allocating a batch and again before committing its results.
+    pub fn check_proposal_reviewer(&self, branch: &str, reviewer: &PublicKey) -> Result<()> {
+        let (_, _, manifest) = self
+            .head_private()?
+            .ok_or_else(|| Error::InvalidArgument("expected private source".into()))?;
+        if refs::read_branch_tip(self.layout(), branch)?.is_some()
+            || refs::read_remote_tip(self.layout(), "origin", branch)?.is_some()
+            || !crate::private::wrapped_ids(&manifest).contains(reviewer.recipient_id().as_str())
+        {
+            return Err(Error::InvalidArgument(
+                "proposal exists or reviewer missing from base".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The bundle has a fresh index and no access to the private source history.
+    pub fn seal_proposal(
+        &self,
+        base: ObjectId,
+        branch: &str,
+        sk: &SecretKey,
+        reviewer: PublicKey,
+        bytes: Vec<u8>,
+    ) -> Result<ObjectId> {
+        self.guard_states()?;
+        let ctx = self.proposal_base(base, sk)?;
+        self.check_proposal_reviewer(branch, &reviewer)?;
+        let mut keys = vec![sk.public()];
+        if reviewer.recipient_id() != keys[0].recipient_id() {
+            keys.push(reviewer);
+        }
+        let mut index = scl_crypto::BranchIndex {
+            inner_tip: None,
+            entries: BTreeMap::new(),
+        };
+        let id = Object::blob(bytes.clone()).id();
+        let arc = self.vfs().store();
+        let mut store = arc.lock().unwrap();
+        self.seal_commit(
+            &mut store,
+            &ctx,
+            &mut index,
+            &Default::default(),
+            BTreeMap::from([("receipts".into(), (id, scl_core::FileMode::FILE, 0))]),
+            BTreeMap::from([(id, bytes)]),
+            vec![ctx.manifest.base],
+            Default::default(),
+            Default::default(),
+            "agent",
+            "sealed receipts",
+        )?;
+        let kek = scl_crypto::generate_kek();
+        let mid = store.put(Object::Manifest(BranchManifest {
+            base: ctx.manifest.base,
+            prev: None,
+            anchors: vec![],
+            closure: index.entries.values().map(|e| e.sealed).collect(),
+            index_ct: index.encrypt(&kek),
+            kek_wraps: keys
+                .iter()
+                .map(|k| scl_crypto::wrap_kek_for(&kek, k))
+                .collect(),
+        }))?;
+        drop(store);
+        self.accept_keys(&crate::accepted::branch_scope(branch), &keys)?;
+        self.record_agent_branch(branch, mid)?;
+        Ok(mid)
+    }
+
+    /// Read a local or fetched bundle without switching branches.
+    pub fn open_proposal(
+        &self,
+        base: ObjectId,
+        branch: &str,
+        sk: &SecretKey,
+    ) -> Result<Option<Vec<u8>>> {
+        self.proposal_base(base, sk)?;
+        let Some(mid) = refs::read_branch_tip(self.layout(), branch)?.or(refs::read_remote_tip(
+            self.layout(),
+            "origin",
+            branch,
+        )?) else {
+            return Ok(None);
+        };
+        let manifest = self
+            .manifest_at(&mid)?
+            .ok_or_else(|| Error::NotPrivateBranch(branch.into()))?;
+        let ctx = self.open_private(branch, mid, manifest, Some(sk))?;
+        let arc = self.vfs().store();
+        let mut store = arc.lock().unwrap();
+        let root = self
+            .get_inner_snapshot(&mut store, &ctx, &ctx.inner_tip()?)?
+            .root;
+        let entries = self.inner_tree_files(&mut store, &ctx, root)?;
+        let (id, _, _) = entries
+            .get("receipts")
+            .ok_or_else(|| Error::InvalidArgument("missing receipts".into()))?;
+        Ok(Some(self.inner_blob(&mut store, &ctx, id)?))
+    }
+
+    /// Push only the exact manifest recorded locally after execution.
+    pub fn push_proposal(&self, branch: &str, mid: ObjectId) -> Result<ObjectId> {
+        if self.manifest_at(&mid)?.is_none() {
+            return Err(Error::NotPrivateBranch(branch.into()));
+        }
+        self.push_named("origin", branch.into(), true, Some(mid))
     }
 
     /// Attach a signed, recipient-only transcript to each private output manifest.
