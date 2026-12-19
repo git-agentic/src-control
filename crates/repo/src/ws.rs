@@ -134,7 +134,7 @@ pub(crate) fn running_path(layout: &Layout, name: Option<&str>, i: u32) -> PathB
 }
 
 /// Refuse if a `sc ws run` command is still live in workspace `i`. The marker
-/// names the `sc` process and, once spawned, its child (an orphaned child keeps
+/// reserves launch, then names both parent and child (an orphaned child keeps
 /// the workspace busy after `sc` is killed). It is cleared only when every
 /// recorded pid is provably dead (the repo lock's probe); an unreadable or
 /// empty marker counts as busy.
@@ -805,8 +805,8 @@ impl Repo {
             Vec::new()
         };
         // Mark the workspace busy until the command ends (see `running_path`).
-        // The marker names this process, which outlives the repo handle: the
-        // CLI keeps running the command after dropping the lock.
+        // Reserve before releasing the lock. A parent-only PID could be
+        // judged stale after spawn while the orphan still owns the directory.
         ensure_idle(self.layout(), name, index)?;
         let marker = running_path(self.layout(), name, index);
         // Exclusive, so two plans for one workspace cannot both hold it.
@@ -816,9 +816,7 @@ impl Repo {
             .open(&marker)
         {
             Ok(mut f) => {
-                if let Err(e) =
-                    std::io::Write::write_all(&mut f, std::process::id().to_string().as_bytes())
-                {
+                if let Err(e) = std::io::Write::write_all(&mut f, b"launching") {
                     // An empty marker would read as busy forever.
                     let _ = std::fs::remove_file(&marker);
                     return Err(e.into());
@@ -1335,7 +1333,8 @@ pub struct WsRunPlan {
     envs: Vec<(String, std::ffi::OsString)>,
 }
 
-pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<&std::path::Path> {
+pub(crate) fn git_ceiling(root: &std::path::Path) -> Result<PathBuf> {
+    let root = std::path::absolute(root)?;
     if root
         .as_os_str()
         .as_encoded_bytes()
@@ -1368,7 +1367,6 @@ impl WsRunPlan {
         for (k, v) in &self.envs {
             command.env(k, v);
         }
-        scl_core::fsutil::atomic_write_durable(&self.marker, b"launching")?;
         let mut child = command.spawn()?;
         // Record the child too: if `sc` is killed first, the orphan keeps the
         // workspace busy. A failed update leaves the busy launch marker.
@@ -2904,6 +2902,10 @@ mod tests {
         fork_and_edit(&repo, Some("b"), "file-b.txt", "B\n");
 
         let plan = repo.ws_run_plan(Some("a"), 1, false, None).unwrap();
+        assert_eq!(std::fs::read(&plan.marker).unwrap(), b"launching");
+        assert!(git_ceiling(std::path::Path::new("."))
+            .unwrap()
+            .is_absolute());
         let busy = |e: Error| match e {
             Error::InvalidArgument(m) => assert!(m.contains("still running"), "{m}"),
             other => panic!("{other:?}"),

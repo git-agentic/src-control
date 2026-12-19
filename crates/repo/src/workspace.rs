@@ -385,6 +385,9 @@ impl Repo {
         }
 
         // Publish before spawning so a failed manifest write cannot lose agent edits.
+        let ceiling = recover
+            .then(|| crate::ws::git_ceiling(&session_root))
+            .transpose()?;
         let mut recovery = None;
         if recover {
             let session = crate::ws::WsSession {
@@ -405,7 +408,6 @@ impl Repo {
                     })
                     .collect(),
             };
-            crate::ws::git_ceiling(&session_root)?;
             for entry in &session.workspaces {
                 scl_core::fsutil::atomic_write_durable(
                     &crate::ws::running_path(self.layout(), Some(&name), entry.index),
@@ -429,8 +431,8 @@ impl Repo {
             for (k, v) in &secret_envs {
                 c.env(k, v);
             }
-            if recover {
-                c.env("GIT_CEILING_DIRECTORIES", &session_root);
+            if let Some(root) = &ceiling {
+                c.env("GIT_CEILING_DIRECTORIES", root);
             }
             let spawn = c.spawn();
             if recover {
