@@ -101,7 +101,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(row.get("state") == "verified" for row in status["agents"]), status
         assert marker not in str(status)
         claim = work / ".sc" / ("agent-" + status["batch"])
-        assert list(claim.iterdir()) == [claim / "manifest"]
+        assert {p.name for p in claim.iterdir()} == {"manifest", "done-1", "done-2", "done-3"}
+        assert all(not p.read_bytes() for p in claim.glob("done-*"))
         tool("agent_push", error=True)
         pinned = (claim / "manifest").read_text()
         (claim / "manifest").write_text(tip)
@@ -147,6 +148,81 @@ with tempfile.TemporaryDirectory() as tmp:
         env["SC_IDENTITY"] = tmp + "/identity"
         denied("switch", accepted["branch"])
         env["SC_IDENTITY"] = tmp + "/bob"
+        # Set up, share and receive a separate operator-approved plan.
+        work = Path(tmp) / "work"
+        env["SC_IDENTITY"] = tmp + "/identity"
+        generated = Path(tmp) / "generated.json"
+        creator = ["agent", "--plan", generated]
+        setup = ["setup", "--reviewer", bob, "--image", image, "--write", "payload",
+                 "--job", job("quick")["command"][-1],
+                 "--job", "sleep 3; " + job("delayed")["command"][-1]]
+        denied("agent", "--plan", work / "invalid", *setup)
+        git_dir = Path(tmp) / "git-tree"
+        run("git", "init", "-q", git_dir)
+        denied("agent", "--plan", git_dir / "invalid", *setup)
+        assert not (git_dir / "invalid").exists()
+        created = json.loads(sc(*creator, *setup))
+        assert generated.stat().st_mode & 0o077 == 0
+        denied(*creator, *setup)
+        shared = json.loads(sc(*creator, "share"))
+        assert shared["batch"] == created["batch"] and shared == json.loads(sc(*creator, "share"))
+        denied(*creator, "run")
+        denied(*creator, "run", "--approve-plan", "0"*64)
+        watch = ["watch", "--plan", generated]
+        assert not json.loads(sc(*watch, "--once"))["started"]
+        req = dict(jsonrpc="2.0", id=1, method="tools/call",
+                   params=dict(name="agent_run", arguments={}, _meta=dict(progressToken="trial")))
+        assert json.loads(sc(*creator, "mcp", "--allow-run", input=json.dumps(req)+"\n"))["result"]["isError"]
+        with subprocess.Popen(["sc", *watch], cwd=work, env=env, text=True, stdout=subprocess.PIPE) as stream:
+            try:
+                lines = sc(*creator, "mcp", "--allow-run", "--approve-plan", created["batch"],
+                           input=json.dumps(req)+"\n").splitlines()
+                progress, done, response = map(json.loads, lines)
+                assert progress["method"] == "notifications/progress"
+                assert progress["params"] == dict(progressToken="trial", progress=1, total=2)
+                assert done["params"]["progress"] == 2 and not response["result"]["isError"]
+                snapshots = list(map(json.loads, stream.communicate(timeout=10)[0].splitlines()))
+                assert any(row["finished"] == [1] for row in snapshots)
+                assert snapshots[-1]["finished"] == [1, 2]
+            finally:
+                if stream.poll() is None:
+                    stream.kill()
+        # No reader remains when the first MCP progress notification is sent.
+        offline = ["agent", "--plan", Path(tmp) / "offline.json"]
+        approved = json.loads(sc(*offline, *setup[:-2]))
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        with os.fdopen(write_end, "wb") as disconnected:
+            subprocess.run(["sc", *offline, "mcp", "--allow-run", "--approve-plan", approved["batch"]],
+                           input=json.dumps(req)+"\n", text=True, env=env, cwd=work,
+                           stdout=disconnected, check=True, timeout=30)
+        assert json.loads(sc(*offline, "review"))["agents"][0]["files"] == {"payload": "quick"}
+        sc(*creator, "push")
+        work = Path(tmp) / "reviewer"
+        env["SC_IDENTITY"] = tmp + "/other"
+        sc("fetch", "origin")
+        imported = Path(tmp) / "received.json"
+        reader = ["agent", "--plan", imported]
+        receive = [*reader, "receive", created["proposal"], "--digest"]
+        denied(*receive, created["batch"])
+        env["SC_IDENTITY"] = tmp + "/bob"
+        denied(*receive, "0"*64)
+        assert not imported.exists()
+        linked = Path(tmp) / "linked"
+        linked.mkdir()
+        (linked / ".git").write_text(f"gitdir: {git_dir}/.git/worktrees/linked\n")
+        denied("agent", "--plan", linked / "invalid", "receive", created["proposal"], "--digest", created["batch"])
+        assert not (linked / "invalid").exists()
+        assert json.loads(sc(*receive, created["batch"])) == created
+        assert imported.read_bytes() == generated.read_bytes()
+        denied(*receive, created["batch"])
+        denied(*reader, "run", "--approve-plan", created["batch"])
+        report = json.loads(sc(*reader, "review", "--compare"))
+        assert report["originals"] == {"payload": "restricted"}
+        assert report["conflicts"] == {"payload": [1, 2]}
+        display = sc(*reader, "review", "--interactive", input="1\nq\n")
+        assert "restricted" in display and "quick" in display and report["agents"][0]["digest"] in display
+        assert (work / "payload").read_text() == "restricted"
         verdict = json.dumps({"tip": tip, "state": "approve"})
         sc("forge", "private_review", verdict)
         # Fetch a newer source while keeping the reviewer's checkout pinned.

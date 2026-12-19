@@ -100,14 +100,20 @@ function ChangeSurface({ change }: { change: FileChangeView }) {
       {change.kind === "added" ? "Empty file added" : change.kind === "deleted" ? "Empty file deleted" : "No text changes"}
     </div>;
   }
+  return <TextComparison path={change.path} before={before} after={after} />;
+}
+
+export function TextComparison({ path, before, after, split = false }: {
+  path: string; before: string; after: string; split?: boolean;
+}) {
   return (
     <div className="pierre-file-surface" data-pierre-diff>
       <MultiFileDiff
-        oldFile={{ name: change.path, contents: before }}
-        newFile={{ name: change.path, contents: after }}
+        oldFile={{ name: path, contents: before }}
+        newFile={{ name: path, contents: after }}
         options={{
           theme: { dark: "github-dark", light: "github-light" },
-          diffStyle: "unified",
+          diffStyle: split ? "split" : "unified",
         }}
         disableWorkerPool
       />

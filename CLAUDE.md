@@ -485,6 +485,9 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
+- **Plan sharing (P45, ADR-0065)** seals plans separately from receipts.
+  Pin the batch digest for execution and the receipt digest for acceptance.
+  Desktop comparison consumes a sensitive report on stdin in read-only mode.
 - **Private proposals (P44, ADR-0064)** pin a source manifest, grant each
   job explicitly and seal receipts to the runner and reviewer. Push the
   bundle without checkout. Acceptance creates a reviewer-only private branch.

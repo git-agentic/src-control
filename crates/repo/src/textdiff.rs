@@ -155,9 +155,78 @@ fn edit_script(o: &[&str], n: &[&str]) -> Vec<Op> {
     script
 }
 
+/// Align replacement runs while retaining exact line endings for review.
+pub struct Comparison<'a> {
+    pub rows: Vec<(&'a str, &'a str)>,
+    pub positional: bool,
+}
+
+pub fn side_by_side<'a>(old: &'a str, new: &'a str) -> Comparison<'a> {
+    let left: Vec<_> = old.split_inclusive('\n').collect();
+    let right: Vec<_> = new.split_inclusive('\n').collect();
+    let prefix = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
+    let suffix = left[prefix..]
+        .iter()
+        .rev()
+        .zip(right[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rows: Vec<_> = left[..prefix].iter().map(|&line| (line, line)).collect();
+    let tail = &left[left.len() - suffix..];
+    let left = &left[prefix..left.len() - suffix];
+    let right = &right[prefix..right.len() - suffix];
+    let positional = left.len().saturating_mul(right.len()) > LCS_BUDGET;
+    let (mut i, mut j, mut paired) = (0, 0, prefix);
+    for op in edit_script(left, right) {
+        match op {
+            Op::Keep => {
+                rows.push((left[i], right[j]));
+                i += 1;
+                j += 1;
+                paired = rows.len();
+            }
+            Op::Del => {
+                rows.push((left[i], ""));
+                i += 1;
+            }
+            Op::Add => {
+                if paired < rows.len() {
+                    rows[paired].1 = right[j];
+                } else {
+                    rows.push(("", right[j]));
+                }
+                paired += 1;
+                j += 1;
+            }
+        }
+    }
+    rows.extend(tail.iter().map(|&line| (line, line)));
+    Comparison { rows, positional }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_changed_lines() {
+        assert_eq!(
+            side_by_side("a\nb\nc\n", "new\na\nx\nc").rows,
+            vec![("", "new\n"), ("a\n", "a\n"), ("b\n", "x\n"), ("c\n", "c")]
+        );
+    }
+
+    #[test]
+    fn align_large_insertion_and_flag_unaligned_replacements() {
+        let old = "line\n".repeat(2000);
+        let new = format!("inserted\n{old}");
+        let comparison = side_by_side(&old, &new);
+        assert!(!comparison.positional);
+        assert_eq!(comparison.rows[0], ("", "inserted\n"));
+        assert_eq!(comparison.rows.len(), 2001);
+        assert!(comparison.rows[1..].iter().all(|(a, b)| a == b));
+        assert!(side_by_side(&old, &"changed\n".repeat(2001)).positional);
+    }
 
     #[test]
     fn equal_inputs_diff_empty() {

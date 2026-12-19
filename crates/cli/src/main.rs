@@ -51,6 +51,9 @@ enum Cmd {
     },
     /// Stream repository events as JSON lines using SC_FORGE_REPO and SC_FORGE_TOKEN.
     Watch {
+        /// Follow a local agent plan instead of the forge feed.
+        #[arg(long, conflicts_with = "after")]
+        plan: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         after: u64,
         /// Return the current page without waiting.
@@ -1248,7 +1251,16 @@ fn real_main() -> Result<()> {
         Cmd::Import { repo } => run_import(repo),
         Cmd::Keygen { out } => run_keygen(out),
         Cmd::SecretDemo(args) => run_secret_demo(args),
-        Cmd::Watch { after, once } => forge::watch(after, once),
+        Cmd::Watch {
+            plan: Some(path),
+            once,
+            ..
+        } => agent::watch(path, once),
+        Cmd::Watch {
+            plan: None,
+            after,
+            once,
+        } => forge::watch(after, once),
         Cmd::Forge { tool, arguments } => forge::run(&tool, &arguments),
         Cmd::Mcp { allow_write } => forge::mcp(allow_write),
         Cmd::Init => run_init(),

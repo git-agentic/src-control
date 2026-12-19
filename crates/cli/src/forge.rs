@@ -260,7 +260,7 @@ pub fn run(name: &str, args: &str) -> Result<()> {
     Ok(())
 }
 
-type Handler<'a> = dyn Fn(&str, &Value) -> Result<Value> + 'a;
+type Handler<'a> = dyn Fn(&str, &Value, Option<&Value>) -> Result<Value> + 'a;
 
 fn rpc(msg: Value, available: &[Value], handler: &Handler) -> Option<Value> {
     let id = &msg["id"];
@@ -282,8 +282,13 @@ fn rpc(msg: Value, available: &[Value], handler: &Handler) -> Option<Value> {
             let Some(name) = params["name"].as_str() else {
                 return error(-32602, "Missing tool name");
             };
-            let (failed, text) = match handler(name, params.get("arguments").unwrap_or(&json!({})))
-            {
+            let (failed, text) = match handler(
+                name,
+                params.get("arguments").unwrap_or(&json!({})),
+                params["_meta"]
+                    .get("progressToken")
+                    .filter(|v| v.is_string() || v.is_number()),
+            ) {
                 Ok(v) => (false, v.to_string()),
                 Err(e) => (true, e.to_string()),
             };
@@ -295,7 +300,7 @@ fn rpc(msg: Value, available: &[Value], handler: &Handler) -> Option<Value> {
 }
 
 pub fn mcp(write: bool) -> Result<()> {
-    serve(&tools(write), &|name, args| call(name, args, write))
+    serve(&tools(write), &|name, args, _| call(name, args, write))
 }
 
 pub(crate) fn serve(available: &[Value], handler: &Handler) -> Result<()> {
@@ -342,7 +347,7 @@ mod tests {
         assert!(rpc(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             &[],
-            &|_, _| unreachable!()
+            &|_, _, _| unreachable!()
         )
         .is_none());
     }

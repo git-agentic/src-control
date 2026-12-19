@@ -2,7 +2,9 @@
 use crate::sandbox::{self, Receipt};
 use anyhow::{ensure, Context, Result};
 use scl_core::ObjectId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+mod plans;
+mod review;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -17,20 +19,43 @@ pub(crate) struct Args {
 
 #[derive(clap::Subcommand)]
 enum Action {
+    /// Create a private plan. Repeat --job for parallel shell scripts.
+    Setup(plans::Setup),
+    /// Seal and push this plan to the opted-in origin without executing it.
+    Share,
+    /// Save a fetched plan after checking its independently obtained batch digest.
+    Receive {
+        proposal: String,
+        #[arg(long)]
+        digest: String,
+    },
     /// Execute once. Change the plan's run identifier for a new attempt.
-    Run,
+    Run {
+        /// Full batch digest required for shared plans.
+        #[arg(long)]
+        approve_plan: Option<String>,
+    },
     /// Send this locally generated sealed proposal to the opted-in sc+git origin.
     Push,
     /// Check completion and signatures without showing proposed content.
     Status,
     /// Show replacements, differing edits to shared paths and approval digests.
-    Review,
+    Review {
+        /// Include original text for a local desktop comparison.
+        #[arg(long, conflicts_with = "interactive")]
+        compare: bool,
+        /// Inspect one proposal at a time without accepting it.
+        #[arg(long)]
+        interactive: bool,
+    },
     /// Harvest one reviewed receipt by its full approval digest.
     Accept { digest: String },
     /// Serve only this plan. No execution or acceptance by default.
     Mcp {
         #[arg(long)]
         allow_run: bool,
+        #[arg(long, requires = "allow_run")]
+        approve_plan: Option<String>,
         /// Allow pushing this private proposal to origin.
         #[arg(long)]
         allow_push: bool,
@@ -40,7 +65,7 @@ enum Action {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     run: String,
@@ -51,14 +76,16 @@ struct Plan {
     private: Option<Private>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Private {
     proposal: String,
     reviewer: String,
+    #[serde(default)]
+    require_approval: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
     command: Vec<String>,
@@ -96,7 +123,19 @@ impl Private {
 }
 
 impl Batch {
-    fn start(&self) -> Result<Value> {
+    fn start(&self, approval: Option<&str>, token: Option<&Value>) -> Result<Value> {
+        if approval.is_some()
+            || self
+                .plan
+                .private
+                .as_ref()
+                .is_some_and(|p| p.require_approval)
+        {
+            ensure!(
+                approval == Some(self.id.as_str()),
+                "inspect the plan and pass --approve-plan with its exact batch digest"
+            );
+        }
         let p = &self.plan;
         sandbox::validate_image(&p.image)?;
         let identity = super::load_identity_full(None)?;
@@ -139,8 +178,10 @@ impl Batch {
         };
         fs::create_dir(&self.dir)
             .context("cannot claim batch directory, use a fresh run identifier")?;
+        let completed = std::sync::Mutex::new(0usize);
         let results = std::thread::scope(|scope| -> Result<Vec<_>> {
             let archive = &archive;
+            let completed = &completed;
             let workers = p
                 .agents
                 .iter()
@@ -170,9 +211,27 @@ impl Batch {
                                 &self.dir.join((i + 1).to_string()),
                                 &bytes,
                             )?;
-                            return Ok(String::new());
+                        } else {
+                            let marker = self.dir.join(format!("done-{}", i + 1));
+                            scl_core::fsutil::atomic_write_durable_owner_only(&marker, b"")?;
                         }
-                        Ok(String::from_utf8(bytes)?)
+                        if let Some(token) = token {
+                            let mut count = completed.lock().unwrap();
+                            *count += 1;
+                            let event = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {"progressToken": token, "progress": *count, "total": p.agents.len()}
+                            });
+                            // A disconnected observer must not interrupt sealing.
+                            use std::io::Write;
+                            let _ = writeln!(std::io::stdout().lock(), "{event}");
+                        }
+                        Ok(if p.private.is_some() {
+                            String::from_utf8(bytes)?
+                        } else {
+                            String::new()
+                        })
                     })
                 })
                 .collect::<Vec<_>>();
@@ -277,7 +336,15 @@ impl Batch {
         for index in 1..=self.plan.agents.len() {
             let mut row = json!({"agent":index});
             match self.receipt(index, bundle.as_deref()) {
-                Ok(None) => row["state"] = json!(missing),
+                Ok(None) => {
+                    row["state"] = json!(if self.plan.private.is_some()
+                        && self.dir.join(format!("done-{index}")).try_exists()?
+                    {
+                        "awaiting seal"
+                    } else {
+                        missing
+                    })
+                }
                 Err(err) => row["error"] = json!(err.to_string()),
                 Ok(Some(r)) => {
                     row["exit"] = json!(r.execution.exit);
@@ -358,9 +425,8 @@ impl Batch {
     }
 }
 
-pub(crate) fn run(args: Args) -> Result<()> {
-    let bytes = fs::read(args.plan)?;
-    let plan: Plan = serde_json::from_slice(&bytes)?;
+fn load(bytes: &[u8]) -> Result<Batch> {
+    let plan: Plan = serde_json::from_slice(bytes)?;
     ensure!(
         !plan.run.is_empty()
             && (1..=8).contains(&plan.agents.len())
@@ -382,20 +448,68 @@ pub(crate) fn run(args: Args) -> Result<()> {
             "private grants require private plan"
         );
     }
-    let id = ObjectId::of(&bytes).to_hex();
+    let id = ObjectId::of(bytes).to_hex();
     let dir = scl_repo::layout::Layout::discover(std::env::current_dir()?)?
         .dot_sc
         .join(format!("agent-{id}"));
-    let batch = Batch { plan, id, dir };
+    Ok(Batch { plan, id, dir })
+}
+
+pub(crate) fn watch(path: PathBuf, once: bool) -> Result<()> {
+    let batch = load(&fs::read(path)?)?;
+    let mut previous = Value::Null;
+    loop {
+        // A watch must never contend with the writer's repository lock at seal time.
+        let mut finished = vec![];
+        for slot in 1..=batch.plan.agents.len() {
+            let name = if batch.plan.private.is_some() {
+                format!("done-{slot}")
+            } else {
+                slot.to_string()
+            };
+            if batch.dir.join(name).try_exists()? {
+                finished.push(slot);
+            }
+        }
+        let total = batch.plan.agents.len();
+        let status = json!({"batch":batch.id,"finished":finished,"total":total,"started":batch.dir.try_exists()?});
+        if status != previous {
+            super::print_line(&status.to_string());
+            previous = status;
+        }
+        if once || finished.len() == total {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+pub(crate) fn run(args: Args) -> Result<()> {
+    let action = match args.action {
+        Action::Setup(setup) => return setup.save(&args.plan),
+        Action::Receive { proposal, digest } => {
+            return plans::receive(&args.plan, &proposal, &digest)
+        }
+        other => other,
+    };
+    let bytes = fs::read(args.plan)?;
+    let batch = load(&bytes)?;
     let value =
-        match args.action {
-            Action::Run => batch.start()?,
+        match action {
+            Action::Setup(_) | Action::Receive { .. } => unreachable!(),
+            Action::Share => batch.share(bytes)?,
+            Action::Run { approve_plan } => batch.start(approve_plan.as_deref(), None)?,
             Action::Push => batch.push()?,
             Action::Status => batch.inspect(false)?,
-            Action::Review => batch.inspect(true)?,
+            Action::Review {
+                interactive: true, ..
+            } => return review::interactive(&batch.compare()?),
+            Action::Review { compare: true, .. } => batch.compare()?,
+            Action::Review { .. } => batch.inspect(true)?,
             Action::Accept { digest } => batch.accept(&digest)?,
             Action::Mcp {
                 allow_run,
+                approve_plan,
                 allow_push,
                 approve,
             } => {
@@ -413,13 +527,13 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 "name":name,
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
             })).collect::<Vec<_>>();
-                return super::forge::serve(&tools, &|name, args| {
+                return super::forge::serve(&tools, &|name, args, token| {
                     ensure!(args == &json!({}), "no arguments allowed");
                     match name {
                         "agent_push" if allow_push => batch.push(),
                         "agent_status" => batch.inspect(false),
                         "agent_review" => batch.inspect(true),
-                        "agent_run" if allow_run => batch.start(),
+                        "agent_run" if allow_run => batch.start(approve_plan.as_deref(), token),
                         "agent_accept" if approve.is_some() => {
                             batch.accept(approve.as_deref().unwrap())
                         }

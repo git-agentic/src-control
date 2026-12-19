@@ -1,3 +1,4 @@
+use std::io::{IsTerminal, Read};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, State};
@@ -121,18 +122,65 @@ async fn compare_first_parent(
     .map_err(task_error)?
 }
 
-/// Build and run the Tauri shell with the narrow Phase 35 command set.
+const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_report(source: impl Read) -> Result<String, ()> {
+    let mut report = String::new();
+    source
+        .take(MAX_REPORT_BYTES + 1)
+        .read_to_string(&mut report)
+        .map_err(|_| ())?;
+    if report.is_empty() || report.len() as u64 > MAX_REPORT_BYTES {
+        return Err(());
+    }
+    Ok(report)
+}
+
+struct Review(Option<Mutex<Option<String>>>);
+
+/// Never let the WebView initiate a read from stdin or replay the report.
+#[tauri::command]
+fn agent_review(state: State<'_, Review>) -> Result<Option<String>, ()> {
+    state
+        .0
+        .as_ref()
+        .map(|report| report.lock().map_err(|_| ())?.take().ok_or(()))
+        .transpose()
+}
+
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![
-            choose_repository,
-            select_reference,
-            snapshot_details,
-            read_file,
-            compare_first_parent
-        ])
-        .run(tauri::generate_context!())
-        .expect("failed to run src-control desktop");
+    let mut context = tauri::generate_context!();
+    let app = tauri::Builder::default();
+    let app = if std::env::args_os().skip(1).eq(["--agent-review"]) {
+        context.config_mut().app.windows[0].incognito = true;
+        // A development server must never receive local proposal contents.
+        let report = if tauri::is_dev() || std::io::stdin().is_terminal() {
+            None
+        } else {
+            read_report(std::io::stdin().lock()).ok()
+        };
+        app.manage(Review(Some(Mutex::new(report))))
+            .invoke_handler(tauri::generate_handler![agent_review])
+    } else {
+        app.plugin(tauri_plugin_dialog::init())
+            .manage(AppState::default())
+            .manage(Review(None))
+            .invoke_handler(tauri::generate_handler![
+                agent_review,
+                choose_repository,
+                select_reference,
+                snapshot_details,
+                read_file,
+                compare_first_parent
+            ])
+    };
+    app.run(context).expect("failed to run src-control desktop");
+}
+
+#[test]
+fn only_nonempty_bounded_utf8_reports_cross_ipc() {
+    assert_eq!(read_report("✓".as_bytes()).unwrap(), "✓");
+    assert!(read_report(&[][..]).is_err());
+    assert!(read_report(&[0xff][..]).is_err());
+    assert!(read_report(std::io::repeat(b'x')).is_err());
 }
