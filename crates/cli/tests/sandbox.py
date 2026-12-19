@@ -81,7 +81,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert containers(child.pid)
             if crash:
                 child.kill()
-            child.communicate(timeout=10)
+            stdout, _ = child.communicate(timeout=10)
+            assert not stdout, "interrupted jobs must not produce signed receipts"
             assert child.returncode != 0
             while containers(child.pid) and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -90,6 +91,8 @@ with tempfile.TemporaryDirectory() as tmp:
     sc("switch", "main")
     sc("ws", "fork", "--agents", "1")
     sc(*box, "--", "test", "-f", "payload")
+    if os.environ.get("SC_TEST_GNU_IMAGE"):
+        sc(*box[:-1], os.environ["SC_TEST_GNU_IMAGE"], "--", "test", "-f", "payload")
     (repo / "payload").write_text("different")
     sc("commit", "-m", "advance")
     sc(*box, "--secret", "FIRST", "--", "true", expected=1)

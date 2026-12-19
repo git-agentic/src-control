@@ -85,11 +85,18 @@ impl Drop for Container {
     }
 }
 
-fn bounded(cmd: &mut Command, input: &[u8], limit: u64) -> Result<(i32, Vec<u8>)> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+fn bounded(cmd: &mut Command, input: &[u8], limit: u64) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let mut output = Vec::new();
+    let mut control = Vec::new();
+    let stderr = child.stderr.take().unwrap();
     std::thread::scope(|scope| -> Result<()> {
+        let reader = scope.spawn(|| stderr.take(1024).read_to_end(&mut control));
         let writer = scope.spawn(move || stdin.write_all(input));
         let result = child
             .stdout
@@ -109,6 +116,7 @@ fn bounded(cmd: &mut Command, input: &[u8], limit: u64) -> Result<(i32, Vec<u8>)
                 return Err(e.into());
             }
         }
+        reader.join().unwrap()?;
         Ok(())
     })?;
     Ok((
@@ -117,6 +125,7 @@ fn bounded(cmd: &mut Command, input: &[u8], limit: u64) -> Result<(i32, Vec<u8>)
             .code()
             .context("sandbox process interrupted")?,
         output,
+        control,
     ))
 }
 
@@ -158,7 +167,7 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
     )?;
     drop(repo);
     let (dir, grants) = plan.sandbox_input()?;
-    let (status, archive) = bounded(
+    let (status, archive, _) = bounded(
         Command::new("/usr/bin/tar")
             .env_clear()
             .current_dir(dir)
@@ -242,18 +251,25 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
         test "$(cat memory.max)" = 536870912
         test "$(cat memory.swap.max)" = 0
         test "$(cat pids.max)" = 64
-        cd /work
+        mkdir /work/checkout
+        cd /work/checkout
         exec /bin/tar xf -
     "#;
-    let (status, _) = bounded(exec().args(["/bin/sh", "-ec", setup]), &archive, 4096)?;
+    let (status, _, _) = bounded(exec().args(["/bin/sh", "-ec", setup]), &archive, 4096)?;
     ensure!(status == 0, "sandbox cgroup check or checkout failed");
-    let (exit, output) = bounded(
+    // The guest shell confirms completion on a separate channel. Docker
+    // errors and timeouts alone must never produce a signed command result.
+    let (exit, output, control) = bounded(
         exec()
-            .stderr(Stdio::null())
             .args([
                 "/bin/sh",
                 "-c",
-                r#"export SC_SECRETS_FD=3; exec "$@" 3<&0 </dev/null 2>&1"#,
+                r#"cd /work/checkout || exit 1
+                export SC_SECRETS_FD=3
+                (exec "$@") 3<&0 </dev/null 2>&1
+                code=$?
+                printf "completed:%s" "$code" >&2
+                exit "$code""#,
                 "sc",
             ])
             .args(&args.cmd),
@@ -261,6 +277,10 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
         1 << 20,
     )?;
     drop(container);
+    ensure!(
+        control == format!("completed:{exit}").as_bytes(),
+        "sandbox interrupted or Docker did not confirm completion"
+    );
     let execution = Execution {
         image: args.image,
         archive: ObjectId::of(&archive).to_hex(),

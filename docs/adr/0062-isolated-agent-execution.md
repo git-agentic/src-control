@@ -36,7 +36,7 @@ Private grants require the pinned source tip and current authorization.
 Revocation cannot recall input already copied. Never put secrets in arguments.
 The agent can disclose any input through its output.
 
-The image must provide /bin/sleep, /bin/sh, cat and /bin/tar, declare no
+The image must provide /bin/sleep, /bin/sh, cat, mkdir and /bin/tar, declare no
 volumes and contain no credentials. PID 1 sleeps as root for the deadline
 (300 seconds by default, maximum 600). The agent runs as UID/GID 65534.
 The root filesystem is read-only. Docker disables external networking, drops
@@ -50,8 +50,8 @@ dedicated disposable worker when a shared kernel is inappropriate.
 ## Evidence
 
 Standard output is one JSON receipt. A completed command returns its exit
-code, including nonzero exits. Setup errors or output over 1 MiB fail the
-run. The receipt contains command arguments, grant names, the image digest,
+code, including nonzero exits. Setup errors, interruptions and output over 1 MiB fail the
+run without a receipt. The shell must confirm the exit status reported by Docker. The receipt contains command arguments, grant names, the image digest,
 archive hash, deadline, exit status and hex-encoded combined output. Treat
 it as sensitive, untrusted data. Review proposed patches before applying.
 The signature covers the BLAKE3 digest of the compact JSON execution struct
