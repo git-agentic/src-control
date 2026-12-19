@@ -1,8 +1,8 @@
 # src-control desktop development
 
 The desktop app is a Tauri v2 browser for native `.sc` repositories. The
-Rust backend calls the workspace crates directly; the TypeScript frontend uses
-only the five typed commands documented in
+Rust backend calls the workspace crates directly. Repository browsing uses
+the five typed commands documented in
 [`docs/design/phase-35-desktop-app.md`](../../docs/design/phase-35-desktop-app.md).
 
 ## Prerequisites
@@ -54,6 +54,25 @@ In the directory picker, choose the repository root (the printed path for
 the sample). Leave `.sc` inside that folder. For the sample, select `main`
 then “First snapshot” → “Files” → `README.md` to see the greeting. The app
 reads the repository through the Rust library without invoking `sc`.
+
+## Review agent proposals
+
+Pipe the comparison directly to the installed app on a trusted machine.
+
+```sh
+sc agent --plan "$PLAN" review --compare | scl-desktop --agent-review
+```
+
+Select an agent and a file to compare the original and proposed text.
+Conflict labels identify files with different proposals. The desktop displays
+the supplied report as local data. Verify the plan and full receipt digest
+with the CLI before accepting. A different program can fabricate a report.
+
+This mode reads one UTF-8 report (up to 16 MiB and 4,096 paths) from stdin
+before launch. It uses a private WebView session and a one-time report command.
+Repository commands and the folder picker are unavailable. The app does not
+save the report or load an identity. Treat the plaintext as sensitive and
+avoid redirecting it to files. The development server cannot receive reports.
 
 ## Checks and production build
 

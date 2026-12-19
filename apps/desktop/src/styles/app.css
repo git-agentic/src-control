@@ -132,6 +132,17 @@ button:focus-visible, [tabindex]:focus-visible {
 @keyframes loading { to { background-position: -200% 0; } }
 .toast-error { position: fixed; right: 16px; bottom: 16px; max-width: 420px; padding: 11px 14px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: 9px; background: var(--panel); color: var(--danger); box-shadow: 0 14px 38px rgba(0,0,0,.15); font-size: 13px; }
 
+.proposal-layout { min-height: 0; display: grid; grid-template-columns: minmax(210px, 22%) minmax(0, 1fr); overflow-wrap: anywhere; }
+.proposal-layout .reference-group { padding-bottom: 14px; }
+.proposal-layout .reference-row { padding-block: 11px; }
+.proposal-layout .reference-row small { color: var(--muted); }
+.proposal-layout .reference-row .proposal-conflict, .proposal-conflict { color: var(--danger); }
+.proposal-summary { padding: 22px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.proposal-summary h1, .proposal-summary code { color: var(--ink); }
+.proposal-summary code { margin-left: 6px; font-size: 12px; }
+.proposal-summary p { margin: 10px 0 0; }
+.titlebar .privacy-note { margin: 0; }
+
 @media (prefers-color-scheme: dark) {
   :root { --bg: #161816; --panel: #1d201e; --panel-muted: #191c1a; --ink: #e8ebe6; --muted: #9ba19a; --line: #2b302c; --line-strong: #383e39; --accent: #79ae9e; --accent-soft: #263b35; --danger: #e0877e; --focus: #8fc8b7; }
   .brand-mark { color: #15231f; background: #8fc2b2; }

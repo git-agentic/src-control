@@ -177,13 +177,17 @@ bash demo/run_work_demo.sh                       # parallel-agents round-trip pr
 cargo run --bin sc -- ws sandbox 1 --image <repo@sha256:digest> [--secret NAME] -- <cmd>  # Linux, disposable copy, signed JSON on stdout
 cargo run --bin sc -- verify-execution <receipt.json> --signer <trusted-scl-sig-key>
 # Operator-owned plan outside the repo. See docs/adr/0063-agent-orchestration.md.
-cargo run --bin sc -- agent --plan <plan.json> run
+cargo run --bin sc -- agent --plan <plan.json> setup --reviewer <scl-pk-key> --image <pinned-image> --write <path> --job <script>
+cargo run --bin sc -- agent --plan <plan.json> share
+cargo run --bin sc -- agent --plan <new-plan.json> receive <proposal> --digest <trusted-batch>
+cargo run --bin sc -- agent --plan <plan.json> run [--approve-plan <batch>]
+cargo run --bin sc -- watch --plan <plan.json> [--once]
 cargo run --bin sc -- agent --plan <plan.json> status
-cargo run --bin sc -- agent --plan <plan.json> review
+cargo run --bin sc -- agent --plan <plan.json> review [--interactive | --compare]
 cargo run --bin sc -- agent --plan <plan.json> accept <reviewed-digest>
 # Private plans only, opted-in sc+git origin. See docs/adr/0064-private-agent-proposals.md.
 cargo run --bin sc -- agent --plan <plan.json> push
-cargo run --bin sc -- agent --plan <plan.json> mcp [--allow-run] [--allow-push] [--approve <reviewed-digest>]
+cargo run --bin sc -- agent --plan <plan.json> mcp [--allow-run --approve-plan <batch>] [--allow-push] [--approve <reviewed-digest>]
 # Private branch, trusted agents only. Repeat the active identity's ID once per agent.
 cargo run --bin sc -- ws fork --agents 1 --name review --private-recipient <id>
 cargo run --bin sc -- ws run --session review 1 --with-secrets --secrets-fd 5 --secret DB_URL -- <cmd>

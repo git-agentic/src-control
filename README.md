@@ -34,7 +34,9 @@ in-memory clones. The workspace implements the following capabilities.
 7. **[Private agent proposals](docs/adr/0064-private-agent-proposals.md)**
    let a collaborator review parallel jobs locally and accept one result
    on a private branch. The forge stores encrypted receipts. This feature
-   landed after the [Linux developer preview](https://github.com/git-agentic/src-control/releases/tag/v0.1.0).
+   landed after the [first Linux developer preview](https://github.com/git-agentic/src-control/releases/tag/v0.1.0).
+   On main, [set up and share an encrypted plan](docs/adr/0065-agent-review-workflow.md),
+   follow progress and compare proposed edits in the terminal or desktop.
 
 The system builds on / interoperates with Git rather than replacing it: it
 imports an existing Git repo's `HEAD` in-process (via `gix`), exports history

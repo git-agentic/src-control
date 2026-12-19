@@ -956,6 +956,11 @@ The bucket model above applies unchanged, with the Git repository as the bucket 
   and decrypted paths can reach the agent. Its signed output can disclose inputs.
   Keep identities outside the workspace and protect receipts. Signing proves
   who reported the result, without independently attesting the runtime.
+- **[Shared plans](adr/0065-agent-review-workflow.md)** require an independent
+  digest and local execution approval. Protect local plan files and the
+  plaintext comparison pipe. The desktop displays untrusted data and cannot
+  authorize acceptance. Local completion markers and MCP progress disclose
+  timing and job counts. The forge sees the plan branch name and recipients.
 - **[Private proposals](adr/0064-private-agent-proposals.md)** trust the
   operator plan, runner, reviewer, local Docker and MCP client. The runner
   and reviewer can see all output, including any disclosed grants. The
