@@ -249,12 +249,19 @@ impl Drop for Teardown {
     }
 }
 
-/// An isolated copy of the current committed public tree, never the user's files.
+/// An isolated copy of the current committed tree, never the user's files.
 pub struct AgentCheckout<'a> {
     repo: &'a Repo,
     tip: ObjectId,
     dir: std::path::PathBuf,
+    private: Option<PrivateInput<'a>>,
     _cleanup: Teardown,
+}
+
+struct PrivateInput<'a> {
+    ctx: crate::private::PrivateCtx,
+    key: &'a scl_crypto::SecretKey,
+    entries: BTreeMap<String, (ObjectId, scl_core::FileMode, u8)>,
 }
 
 impl AgentCheckout<'_> {
@@ -266,15 +273,18 @@ impl AgentCheckout<'_> {
     /// A Git symlink materializes as text. Check the original entry instead.
     pub fn check_export(&self, path: &str) -> Result<()> {
         use scl_core::FileMode;
-        let root = self.repo.snapshot(&self.tip)?.root;
+        let valid = scl_core::check_tree_path(path, cfg!(windows)).is_ok()
+            && !path.split('/').any(|p| p.eq_ignore_ascii_case(".git"));
         let store = self.repo.vfs().store();
-        if scl_core::check_tree_path(path, cfg!(windows)).is_err()
-            || path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
-            || !matches!(
-                worktree::tree_entry_at(&mut store.lock().unwrap(), root, path, false)?,
-                Some((_, FileMode::FILE | FileMode::EXEC, 0))
-            )
-        {
+        let entry = if !valid {
+            None
+        } else if let Some(input) = &self.private {
+            input.entries.get(path).copied()
+        } else {
+            let root = self.repo.snapshot(&self.tip)?.root;
+            worktree::tree_entry_at(&mut store.lock().unwrap(), root, path, false)?
+        };
+        if !matches!(entry, Some((_, FileMode::FILE | FileMode::EXEC, 0))) {
             return Err(Error::InvalidArgument(
                 "expected an existing ordinary file".into(),
             ));
@@ -289,15 +299,7 @@ impl AgentCheckout<'_> {
         branch: &str,
         author: &str,
     ) -> Result<HarvestResult> {
-        if self.repo.merge_in_progress() {
-            return Err(Error::MergeInProgress);
-        }
-        if self.repo.pick_in_progress() {
-            return Err(Error::PickInProgress);
-        }
-        if self.repo.rebase_in_progress() {
-            return Err(Error::RebaseInProgress);
-        }
+        self.repo.guard_states()?;
         crate::repo::validate_branch_name(branch)?;
         if self.repo.layout().ref_path(branch).try_exists()? {
             return Err(Error::BadRef(format!("branch already exists: {branch}")));
@@ -314,6 +316,31 @@ impl AgentCheckout<'_> {
         let report = self.repo.scan_files(&edits)?;
         if !report.is_empty() {
             return Ok(HarvestResult::Rejected(report));
+        }
+        if let Some(PrivateInput {
+            ctx,
+            key: sk,
+            mut entries,
+        }) = self.private
+        {
+            let snap = self.repo.agent_snapshot(&ctx)?;
+            let mut blobs = BTreeMap::new();
+            for (path, bytes, _) in edits {
+                let id = scl_core::Object::blob(bytes.clone()).id();
+                let entry = entries.get_mut(&path).expect("checked export");
+                if entry.0 != id {
+                    entry.0 = id;
+                    blobs.insert(id, bytes);
+                }
+            }
+            if blobs.is_empty() {
+                return Ok(HarvestResult::Unchanged);
+            }
+            let id = self
+                .repo
+                .seal_agent_tree(&ctx, snap, entries, blobs, branch, author, sk)?;
+            self.repo.record_agent_branch(branch, id)?;
+            return Ok(HarvestResult::Committed(id));
         }
         let snap = self.repo.snapshot(&self.tip)?;
         let root = {
@@ -336,17 +363,23 @@ impl AgentCheckout<'_> {
             author,
             "Accept reviewed agent proposal",
         )?;
-        let layout = self.repo.layout();
+        self.repo.record_agent_branch(branch, id)?;
+        Ok(HarvestResult::Committed(id))
+    }
+}
+
+impl Repo {
+    pub(crate) fn record_agent_branch(&self, branch: &str, id: ObjectId) -> Result<()> {
+        let layout = self.layout();
         let head = refs::current_branch(layout)?;
         refs::write_branch_tip(layout, branch, &id)?;
         crate::oplog::record(
             layout,
-            &format!("agent accept {branch}"),
+            &format!("agent {branch}"),
             &head,
             &head,
             &[(branch.to_owned(), None, Some(id))],
-        )?;
-        Ok(HarvestResult::Committed(id))
+        )
     }
 }
 
@@ -407,10 +440,60 @@ impl Repo {
             repo: self,
             tip,
             dir,
+            private: None,
             _cleanup: cleanup,
         })
     }
 
+    /// Materialize only in an owner-only directory on Linux shared memory.
+    pub fn private_agent_checkout<'a>(
+        &'a self,
+        tip: ObjectId,
+        sk: &'a scl_crypto::SecretKey,
+        grants: &[String],
+    ) -> Result<AgentCheckout<'a>> {
+        let ctx = self.private_agent_base(grants.len(), grants, Some(sk))?;
+        self.check_proposal_tip(ctx.manifest_id, tip)?;
+        let snap = self.agent_snapshot(&ctx)?;
+        let store = self.vfs().store();
+        let entries = self.inner_tree_files(&mut store.lock().unwrap(), &ctx, snap.root)?;
+        // A flat rebuild must preserve even directory metadata and empty subtrees.
+        if crate::private::build_tree_objects(&entries)?.0 != snap.root {
+            return Err(Error::PrivateUnsupported(
+                "noncanonical agent input tree".into(),
+            ));
+        }
+        let root = Path::new("/dev/shm");
+        if !cfg!(target_os = "linux")
+            || root.canonicalize()? != root
+            || !std::fs::read_to_string("/proc/self/mountinfo")?
+                .lines()
+                .any(|line| {
+                    line.split_whitespace().nth(4) == Some("/dev/shm") && line.contains(" - tmpfs ")
+                })
+        {
+            return Err(Error::PrivateUnsupported("requires /dev/shm tmpfs".into()));
+        }
+        let root = root.join(format!("sc-agent-{}", scl_crypto::random_hex(16)));
+        create_session_root(&root)?;
+        let dir = root.join("tree");
+        let cleanup = Teardown(Some(root));
+        self.checkout_agent(&ctx, &dir)?;
+        Ok(AgentCheckout {
+            repo: self,
+            tip,
+            dir,
+            private: Some(PrivateInput {
+                ctx,
+                key: sk,
+                entries,
+            }),
+            _cleanup: cleanup,
+        })
+    }
+}
+
+impl AgentCheckout<'_> {
     /// Resolve only explicitly named descriptor grants before starting a batch.
     pub fn agent_grants(
         &self,
@@ -418,24 +501,26 @@ impl Repo {
         selections: Vec<Vec<String>>,
     ) -> Result<Vec<scl_crypto::Zeroizing<Vec<u8>>>> {
         use crate::secrets::Delivery;
-        self.refuse_on_private("sc agent")?;
         let enabled = selections.iter().any(|s| !s.is_empty());
-        self.workspace_delivery(
-            Some(key),
-            enabled,
-            selections.len(),
-            enabled.then_some((3, selections)),
-            None,
-        )?
-        .into_iter()
-        .map(|d| match d {
-            Delivery::Fd(_, _, data) => Ok(data),
-            Delivery::Env(env) if env.is_empty() => Ok(scl_crypto::Zeroizing::new(Vec::new())),
-            _ => Err(Error::InvalidArgument("expected explicit grants".into())),
-        })
-        .collect()
+        self.repo
+            .workspace_delivery(
+                Some(key),
+                enabled,
+                selections.len(),
+                enabled.then_some((3, selections)),
+                self.private.as_ref().map(|input| &input.ctx),
+            )?
+            .into_iter()
+            .map(|d| match d {
+                Delivery::Fd(_, _, data) => Ok(data),
+                Delivery::Env(env) if env.is_empty() => Ok(scl_crypto::Zeroizing::new(Vec::new())),
+                _ => Err(Error::InvalidArgument("expected explicit grants".into())),
+            })
+            .collect()
     }
+}
 
+impl Repo {
     /// Run a one-command agent-workspace session: fork `agents` in-RAM
     /// workspaces from HEAD, materialize each to an ephemeral checkout, run
     /// `cmd` in each concurrently, and harvest changed workspaces to

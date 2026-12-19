@@ -181,7 +181,9 @@ cargo run --bin sc -- agent --plan <plan.json> run
 cargo run --bin sc -- agent --plan <plan.json> status
 cargo run --bin sc -- agent --plan <plan.json> review
 cargo run --bin sc -- agent --plan <plan.json> accept <reviewed-digest>
-cargo run --bin sc -- agent --plan <plan.json> mcp [--allow-run] [--approve <reviewed-digest>]
+# Private plans only, opted-in sc+git origin. See docs/adr/0064-private-agent-proposals.md.
+cargo run --bin sc -- agent --plan <plan.json> push
+cargo run --bin sc -- agent --plan <plan.json> mcp [--allow-run] [--allow-push] [--approve <reviewed-digest>]
 # Private branch, trusted agents only. Repeat the active identity's ID once per agent.
 cargo run --bin sc -- ws fork --agents 1 --name review --private-recipient <id>
 cargo run --bin sc -- ws run --session review 1 --with-secrets --secrets-fd 5 --secret DB_URL -- <cmd>
