@@ -41,6 +41,36 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
    python3 release/candidate.py verify "$DIR" "$SHA" --allowed-signers "$TRUST"
    ```
 
+   If the key lives on a separate trusted signing device, keep it there.
+   After step 2, check the unsigned inventory on the Linux workstation
+   from the clean checkout of `SHA` and record its manifest digest.
+
+   ```bash
+   test "$(git rev-parse HEAD)" = "$SHA" && git diff --exit-code HEAD &&
+   python3 -B - "$DIR" "$SHA" <<'PY'
+   from pathlib import Path
+   import sys, tomllib
+   from release.candidate import check, digest
+   directory = Path(sys.argv[1])
+   version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+   check(directory, sys.argv[2], version)
+   print(digest(directory / "provenance.json"))
+   PY
+   ```
+
+   Transfer only `provenance.json` to an empty directory on the signing
+   device. Compare its SHA-256 with the recorded digest and confirm the
+   revision before signing. Stop on any mismatch. In the signing device's
+   shell, set `KEY` to the absolute path of the authorized private key on
+   that device. Run this command from the directory containing the manifest.
+
+   ```bash
+   ssh-keygen -Y sign -f "$KEY" -n src-control-candidate provenance.json
+   ```
+
+   Return only `provenance.json.sig` to `DIR` and run the same
+   `candidate.py verify` command above with the independent trust file.
+
    Keep the resulting detached `provenance.json.sig` beside the manifest.
    Verification checks the release principal and namespace, source revision,
    lockfile hashes, expected filenames, SBOM identities, versions and bytes.

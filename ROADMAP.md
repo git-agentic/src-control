@@ -721,13 +721,6 @@ across every phase.
   Resumable PR, review and status events, a shared CLI and MCP tool set,
   client-side private reviews and an external Docker check. [ADR-0061](docs/adr/0061-forge-agent-workflows.md).
 
-## Active
-
-**P40 — Recovery and release readiness** ([#442](https://github.com/git-agentic/src-control/issues/442)).
-Workspace relocation, rejected harvest recovery and recipient preflight accompany
-the schema 7 restore rehearsal and unsigned Linux build provenance. Release
-qualification still requires an independently trusted maintainer signature.
-
 ## Completed phases (usability-first ordering)
 
 | Phase | Goal | Demoable outcome | ADR |
@@ -735,6 +728,7 @@ qualification still requires an independently trusted maintainer signature.
 | **P43 — Agent orchestration** | Compare isolated proposals and accept one by digest | `sc agent` runs a pinned public snapshot in parallel and harvests reviewed replacements to a new branch. CLI and plan-scoped MCP. | [0063](docs/adr/0063-agent-orchestration.md) |
 | **P42 — Isolated agent execution** | Run checks without host writes | `sc ws sandbox` runs in disposable Linux Docker storage with bounded resources, selected secrets and signed output. Verify with `sc verify-execution`. | [0062](docs/adr/0062-isolated-agent-execution.md) |
 | **P41 — Private agent workspaces** | Keep agent results on private branches | Trusted agents use explicit recipient grants, selected Unix descriptor delivery and optional signed, sealed local transcripts. Harvest creates separate recipient-only branches. | [0044](docs/adr/0044-per-branch-access-control.md), [0052](docs/adr/0052-secret-injection-by-fd.md) |
+| **P40 — Recovery and release readiness** | Recover agent edits and verify Linux candidates | Workspace relocation, rejected harvest recovery, recipient preflight and schema 7 restore rehearsal. The [Linux candidate at 17d3a9b](https://github.com/git-agentic/src-control/actions/runs/50503406256) passed independent manifest signature verification and installed CLI and desktop checks on a fresh Ubuntu 24.04 amd64 VM. Publication remains separate. | [Qualification record](https://github.com/git-agentic/src-control/issues/442) |
 | **P39 — Git-carried bucket remotes** | Carry private branches, protected paths and secrets through a Git host | `sc remote add origin sc+git::<git-url>` (or `sc clone sc+git::<git-url> <dst>`): the bucket WAL as `refs/sc/*` in any Git repository; a private-branch push needs `--allow-private-branches`; a plain `git clone` of the same repo sees none of it; sc-forge accepts `refs/sc/`; proven by `demo/run_git_carrier_demo.sh` | [0060](docs/adr/0060-git-carried-bucket-remotes.md) |
 | **P38 — sc-forge** | Configurable project Git host | Bare Git over smart HTTP, recorded Gitea API subset, protected merges and operations tooling; all 24 recorded scenarios and all six first-consumer acceptance scenarios pass. Local acceptance only; production migration is separate. | [0058](docs/adr/0058-sc-forge-gitea-compatible-git-forge.md) |
 | **P4 — Merge & conflict resolution** | Combine work from two branches | `sc merge <branch>` creates a merge snapshot; clean merges auto-resolve, conflicts are detected and reported | [0012](docs/adr/0012-three-way-merge.md) |
