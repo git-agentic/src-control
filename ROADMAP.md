@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P46 — Guided agent workflow** | Try and manage local jobs | Prepare plans interactively, discover approvals and results, watch progress on desktop and retry one signed failure. | [0066](docs/adr/0066-guided-agent-workflow.md) |
 | **P45 — Agent collaboration** | Prepare and review private work locally | Share sealed plans, approve execution by digest, watch local and MCP progress, and compare proposals in the terminal or desktop. | [0065](docs/adr/0065-agent-review-workflow.md) |
 | **P44 — Private agent proposals** | Share signed results without exposing edits to the forge | Run on a private manifest, push sealed receipts and accept a reviewed digest on a private branch through CLI or MCP. | [0064](docs/adr/0064-private-agent-proposals.md) |
 | **P43 — Agent orchestration** | Compare isolated proposals and accept one by digest | `sc agent` runs a pinned public snapshot in parallel and harvests reviewed replacements to a new branch. CLI and plan-scoped MCP. | [0063](docs/adr/0063-agent-orchestration.md) |

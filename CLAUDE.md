@@ -485,6 +485,9 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
+- **Guided jobs (P46, ADR-0066)** keep plans outside the checkout. Retry
+  prepares one authenticated failure under a new digest for approval.
+  Desktop progress consumes local markers only, never verified outcomes.
 - **Plan sharing (P45, ADR-0065)** seals plans separately from receipts.
   Pin the batch digest for execution and the receipt digest for acceptance.
   Desktop comparison consumes a sensitive report on stdin in read-only mode.

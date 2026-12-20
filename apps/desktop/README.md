@@ -55,7 +55,22 @@ the sample). Leave `.sc` inside that folder. For the sample, select `main`
 then “First snapshot” → “Files” → `README.md` to see the greeting. The app
 reads the repository through the Rust library without invoking `sc`.
 
-## Review agent proposals
+## Watch and review agent proposals
+
+On the runner, pipe progress from one local plan to the installed app.
+Start the run separately. Closing the window does not stop the jobs.
+
+```sh
+sc watch --plan "$PLAN" | scl-desktop --agent-watch
+```
+
+The view shows the batch prefix and each agent's completion marker. A
+marker can represent a failure and can arrive before private results are
+sealed. An interrupted stream leaves unfinished slots unknown. Wait for
+the run to exit and use `sc agent --plan "$PLAN" status` to check results.
+Only the CLI verifies receipts. The watch window accepts up to ten UTF-8
+JSON lines of 512 bytes each, including newlines, in a private WebView
+session with no repository or execution commands.
 
 Pipe the comparison directly to the installed app on a trusted machine.
 
@@ -68,11 +83,11 @@ Conflict labels identify files with different proposals. The desktop displays
 the supplied report as local data. Verify the plan and full receipt digest
 with the CLI before accepting. A different program can fabricate a report.
 
-This mode reads one UTF-8 report (up to 16 MiB and 4,096 paths) from stdin
-before launch. It uses a private WebView session and a one-time report command.
+Review mode reads one UTF-8 report (up to 16 MiB and 4,096 paths) from stdin
+at launch. It uses a private WebView session and a one-time report command.
 Repository commands and the folder picker are unavailable. The app does not
 save the report or load an identity. Treat the plaintext as sensitive and
-avoid redirecting it to files. The development server cannot receive reports.
+avoid redirecting it to files. The development server cannot receive reports or progress.
 
 ## Checks and production build
 

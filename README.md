@@ -37,6 +37,8 @@ in-memory clones. The workspace implements the following capabilities.
    landed after the [first Linux developer preview](https://github.com/git-agentic/src-control/releases/tag/v0.1.0).
    On main, [set up and share an encrypted plan](docs/adr/0065-agent-review-workflow.md),
    follow progress and compare proposed edits in the terminal or desktop.
+   Try the [disposable demo](docs/adr/0066-guided-agent-workflow.md) with
+   `bash demo/run_agent_demo.sh`, or use `sc agent start` for guided setup.
 
 The system builds on / interoperates with Git rather than replacing it: it
 imports an existing Git repo's `HEAD` in-process (via `gix`), exports history
