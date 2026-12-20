@@ -1320,6 +1320,12 @@ unless said otherwise).
 - **Password verification.** Argon2 checks run under a global gate (`--argon2-concurrency`); a check waits at most 2 s for a
   slot, then answers 503 + `Retry-After: 5` and hands its per-source attempt back, so a burst of logins cannot pin the
   blocking pool or count against honest sources (`a_busy_password_gate_answers_503_and_refunds_the_attempt`).
+  Failed attempts remain charged when a client leaves before the delayed response. IPv4, mapped IPv4
+  and the well-known NAT64 prefix `64:ff9b::/96` share the embedded IPv4 key. Other IPv6 addresses
+  share a /64, including custom translation prefixes. At 10,000 source keys, new addresses share 256
+  randomized overflow buckets until drained. Collisions can cause 429s for unrelated clients.
+  Live counters survive saturation. The separate login delay table retains the latest 17 failures
+  per key and uses maximum delay for new failed logins at capacity.
 - **Client address behind a proxy.** The forwarded-for header is read only from a trusted peer, from the right: addresses
   of our own proxies are skipped, entries may carry a port (`ip:port`, `[v6]:port`), and the first entry that does not
   parse ends the walk on the last trusted hop instead of falling through to text the client chose
@@ -1331,8 +1337,8 @@ unless said otherwise).
 - **Cache policy.** Everything served is authenticated, so nothing may be cached publicly: git's `public,
   max-age=31536000` on loose objects and packs is replaced with Gitea's private policy and its `Expires` dropped, and RPC
   results and 401s carry the same private policy (`authenticated_object_reads_are_never_publicly_cacheable`).
-- **Resource exhaustion.** Admission before any process exists: a per-repository slot, then a global slot, both under one
-  `--admission-wait` deadline (503 + `Retry-After`; per-repository first so a flood on one repository cannot hold global
+- **Resource exhaustion.** Admission before any process exists: an optional account slot, a per-repository slot and a global slot, all under one
+  `--admission-wait` deadline (503 + `Retry-After`; repository before global so a flood on one repository cannot hold global
   slots while it waits). Pushes reserve disk (`--min-free-bytes` floor, `--push-reserve` up front, grown in 64 MiB
   steps as bytes arrive); an unreservable push is 507 before it starts, or aborted mid-stream. The reservation is
   accounting, not enforcement: a push can write more than it reserved up to `--max-pack-size`
@@ -1349,8 +1355,10 @@ unless said otherwise).
   `a_full_disk_reserve_refuses_pushes_with_507_but_not_reads`). Remaining exposure: any authenticated user with read
   access can hold transport slots, for `--git-timeout` (30 minutes) each by trickling a byte just inside the idle
   deadline, and a user who can create repositories gets 16 slots per repository, so one account can fill the 64 global
-  slots and make everyone else wait out `--admission-wait` (503). There are no per-user quotas yet (F5; a per-user
-  limit would also throttle Engine, whose clones come from one service account, so it needs a deliberate budget).
+  slots and make everyone else wait out `--admission-wait` (503). Set `--max-transports-per-user` below the global limit
+  to bound this, accounting for shared CI identities. The optional `--owner-storage-bytes` checks
+  live repository sizes and in-flight reservations before creation, push, contents writes and merge.
+  Both default to disabled. See [operations](FORGE-OPERATIONS.md#sharing-the-forge) for cost and limits.
   A push's growth check credits its own written bytes back, but other pushes in flight are still counted twice (free space has dropped and they still hold the bytes), so it
   errs on the side of refusing. A killed push gets SIGTERM first (git removes its lock files and quarantine directory
   from its signal handlers; we wait up to one second for the leader to exit and stderr to close) and then SIGKILL. A push

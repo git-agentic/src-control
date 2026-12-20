@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P47 — Forge resource limits** | Share a forge across accounts | Preserve password budgets under load and optionally bound account transports and owner storage at admission (#316). | [Operations](docs/FORGE-OPERATIONS.md#sharing-the-forge) |
 | **P46 — Guided agent workflow** | Try and manage local jobs | Prepare plans interactively, discover approvals and results, watch progress on desktop and retry one signed failure. | [0066](docs/adr/0066-guided-agent-workflow.md) |
 | **P45 — Agent collaboration** | Prepare and review private work locally | Share sealed plans, approve execution by digest, watch local and MCP progress, and compare proposals in the terminal or desktop. | [0065](docs/adr/0065-agent-review-workflow.md) |
 | **P44 — Private agent proposals** | Share signed results without exposing edits to the forge | Run on a private manifest, push sealed receipts and accept a reviewed digest on a private branch through CLI or MCP. | [0064](docs/adr/0064-private-agent-proposals.md) |
@@ -865,11 +866,6 @@ smaller ones (protected-cache hygiene, theirs-side resolve carry, sparse and
 P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 `CLAUDE.md`, `ARCHITECTURE.md` and the ADRs.
 
-- **Forge follow-ups ([#316](https://github.com/git-agentic/src-control/issues/316)).**
-  Revisit password-attempt budgets for NAT64, early disconnects and more than
-  10,000 live source keys. Choose per-owner disk and per-user transport budgets
-  before implementing quotas. These decisions are separate from the F0
-  conformance checklist (#297) and F6 deployment acceptance.
 - **Remaining history-editing depth:** operation objects in the CAS
   (Jujutsu-deep upgrade to the file oplog), oplog entries for
   remote-tracking refs.

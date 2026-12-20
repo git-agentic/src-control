@@ -184,6 +184,8 @@ pub fn by_password(app: &App, conn: &Connection, req: &Req, cred: &Cred) -> Resu
             Ok(Authed { user, scopes: None })
         }
         _ => {
+            // Charge the failure in the verification worker. Disconnecting
+            // during the async delay must never refund the source reservation.
             let delay = app.backoff.failure(login, req.source);
             Err(error(&app.base, 401, "invalid username or password").delayed(delay))
         }

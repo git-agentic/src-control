@@ -559,12 +559,16 @@ fn gzip_request_bodies_are_inflated_by_the_server_under_a_cap() {
 
 /// Open a push the client never finishes: the transport stays in flight until the socket closes.
 fn stalled_push(s: &Srv, auth: &str, repo: &str) -> std::net::TcpStream {
+    stalled_push_with_size(s, auth, repo, 1000)
+}
+
+fn stalled_push_with_size(s: &Srv, auth: &str, repo: &str, size: usize) -> std::net::TcpStream {
     use std::io::Write;
     let mut sock = std::net::TcpStream::connect(s.addr).unwrap();
     sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
     let head = format!(
-        "POST /siteadmin/{repo}.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 1000\r\n\r\n0000"
+        "POST /siteadmin/{repo}.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {size}\r\n\r\n0000"
     );
     sock.write_all(head.as_bytes()).unwrap();
     sock
@@ -634,6 +638,50 @@ fn slots_are_bounded_then_released_when_the_client_disconnects() {
         )
         .status
             == 200
+    });
+}
+
+#[test]
+fn transport_slots_follow_the_account_across_tokens_and_repositories() {
+    let s = Srv::start_transport(scl_forge::cgi::Cfg {
+        per_user: 1,
+        admission_wait: std::time::Duration::from_millis(200),
+        idle: std::time::Duration::from_secs(5),
+        ..Default::default()
+    });
+    let admin = token(&s.admin);
+    let pw = s.mk_user("writer");
+    let first = token(&s.mk_token("writer", &pw, "first", &["all"]));
+    let second = token(&s.mk_token("writer", &pw, "second", &["all"]));
+    for name in ["smart", "other"] {
+        repo(&s, name);
+        let r = s.send(
+            "PUT",
+            &format!("/api/v1/repos/siteadmin/{name}/collaborators/writer"),
+            Some(&admin),
+            Some(&json!({"permission": "write"})),
+        );
+        assert_eq!(r.status, 204, "{}", r.msg());
+    }
+    let held = stalled_push(&s, &first, "smart");
+    wait_for("the writer to claim a slot", || {
+        s.app.life.registry.live() == 1
+    });
+    let fetch = |auth: &str| {
+        s.send(
+            "GET",
+            &format!("/siteadmin/other.git{UP}"),
+            Some(auth),
+            None,
+        )
+    };
+    let busy = fetch(&second);
+    assert_eq!(busy.status, 503);
+    assert_eq!(busy.headers["retry-after"], "5");
+    assert_eq!(fetch(&admin).status, 200);
+    drop(held);
+    wait_for("the writer's slot to return", || {
+        fetch(&second).status == 200
     });
 }
 
@@ -1052,6 +1100,78 @@ exec "${0%/*}/git" "$@"
     // Control: the same push under the default limit lands.
     let (ok, text, unchanged) = push_big(&start(Default::default()), "memlimit-control");
     assert!(ok && !unchanged, "{text}");
+}
+
+#[test]
+fn owner_storage_counts_live_repos_and_unfinished_pushes() {
+    let s = Srv::start_transport(scl_forge::cgi::Cfg {
+        owner_bytes: 12 << 20,
+        ..Default::default()
+    });
+    let auth = token(&s.admin);
+    let pw = s.mk_user("writer");
+    let other = token(&s.mk_token("writer", &pw, "writer", &["all"]));
+    repo(&s, "first");
+    let r = s.post(
+        "/api/v1/user/repos",
+        &auth,
+        json!({"name":"second","auto_init":true}),
+    );
+    assert_eq!(r.status, 201);
+    let path = s
+        .app
+        .life
+        .repo_dir(r.json()["id"].as_i64().unwrap())
+        .join("padding");
+    let push = |header: &str| {
+        let post = format!("POST /siteadmin/first.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: {auth}\r\n{header}\r\n\r\n");
+        s.raw(post.as_bytes(), b"").status
+    };
+    assert_eq!(push("Transfer-Encoding: chunked"), 507);
+    let held = stalled_push_with_size(&s, &auth, "first", 8 << 20);
+    wait_for("push admission", || s.app.life.registry.live() == 1);
+    let write = || {
+        s.post(
+            "/api/v1/repos/siteadmin/second/contents/a",
+            &auth,
+            json!({"content":"YQ==","message":"add a"}),
+        )
+    };
+    assert_eq!(write().status, 507);
+    drop(held);
+    wait_for("push storage release", || match write().status {
+        507 => false,
+        201 => true,
+        status => panic!("unexpected write status {status}"),
+    });
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(12 << 20)
+        .unwrap();
+    assert_eq!(push("Content-Length: 4"), 507);
+    let create = |user: &str| {
+        s.post("/api/v1/user/repos", user, json!({"name":"third"}))
+            .status
+    };
+    assert_eq!(create(&auth), 507);
+    assert_eq!(create(&other), 201);
+    assert_eq!(
+        s.send(
+            "GET",
+            &format!("/siteadmin/first.git{UP}"),
+            Some(&auth),
+            None
+        )
+        .status,
+        200
+    );
+    std::fs::remove_file(&path).unwrap();
+    let root = path.parent().unwrap();
+    let moved = root.with_extension("offline");
+    std::fs::rename(root, &moved).unwrap();
+    assert_eq!(create(&auth), 507);
+    std::fs::rename(moved, root).unwrap();
+    assert_eq!(create(&auth), 201);
 }
 
 #[test]

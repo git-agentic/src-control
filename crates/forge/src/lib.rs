@@ -33,6 +33,7 @@ pub mod policy;
 pub mod protection;
 pub mod pulls;
 pub mod pulls_api;
+mod quota;
 pub mod refname;
 pub mod registry;
 pub mod repo_api;

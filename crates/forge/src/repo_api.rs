@@ -262,6 +262,10 @@ fn create_for(ctx: &mut Ctx, owner: &User) -> Resp {
     // on create; an anonymous-read hole on PATCH is not copied).
     let auto_init = b.get("auto_init").and_then(Value::as_bool).unwrap_or(false);
     let description = str_field(&b, "description").unwrap_or_default();
+    let _claim = match ctx.app.claim_storage(ctx.conn, owner.id, 64 << 10) {
+        Ok(c) => c,
+        Err(()) => return error(&base, 507, "insufficient storage"),
+    };
     let created = ctx.app.life.create(
         ctx.conn,
         owner,

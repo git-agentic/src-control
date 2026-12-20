@@ -555,6 +555,30 @@ fn wrong_passwords_are_indistinguishable_and_never_reveal_what_the_secret_was() 
 }
 
 #[test]
+fn dropping_a_delayed_password_response_does_not_refund_the_source() {
+    let s = Srv::start_backoff(scl_forge::limits::Backoff::new(
+        1,
+        std::time::Duration::from_secs(2),
+    ));
+    let req = scl_forge::http::Req {
+        method: "POST".into(),
+        path: "/api/v1/users/alice/tokens".into(),
+        query: String::new(),
+        headers: [("authorization".into(), basic("alice", "bad"))].into(),
+        body: b"{}".to_vec(),
+        source: s.addr.ip(),
+    };
+    // Drop the worker result before the async server gets to sleep or write.
+    let delayed = scl_forge::routes::dispatch(&s.app, &req);
+    assert_eq!(delayed.status, 401);
+    assert!(!delayed.delay.is_zero());
+    drop(delayed);
+    let next = s.post(&req.path, &basic("alice", "bad"), json!({}));
+    assert_eq!(next.status, 429);
+    assert_eq!(next.headers["retry-after"], "60");
+}
+
+#[test]
 fn failed_passwords_are_delayed_and_a_flooding_source_is_refused() {
     use std::time::{Duration, Instant};
     let s = Srv::start_backoff(scl_forge::limits::Backoff::new(
