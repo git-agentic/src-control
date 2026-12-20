@@ -97,7 +97,9 @@ jobs:
         run: docker build -f crates/forge/Dockerfile -t sc-forge:ci .
       - name: smoke
         if: steps.changed.outputs.run == 'true'
-        run: bash crates/forge/docker/smoke.sh sc-forge:ci
+        run: |
+          bash crates/forge/docker/smoke.sh sc-forge:ci
+          bash crates/forge/docker/quickstart.sh rehearse sc-forge:ci
 
   # Advisory (not a required context): proves the Windows build and the owner-only
   # ACL on .sc/local-key, the `sc keygen` identity and the TLS serve key (#214,

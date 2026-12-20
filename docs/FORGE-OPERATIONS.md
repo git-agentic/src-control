@@ -4,6 +4,73 @@
 is in `docs/superpowers/specs/2026-10-22-p38-forge-design.md`, the security boundaries in `docs/THREAT-MODEL.md` (the `sc-forge`
 sections). Numbers marked *estimate* were derived from the code, not measured under load.
 
+## Local Compose quickstart
+
+Use the Linux amd64 preview on a trusted host with Docker Engine 28 or later,
+Compose v2 or newer, Bash, curl 7.71+, diff, GNU tar and GNU coreutils. Verify the [signed release
+inventory](../release/README.md) before loading the archive. From the matching
+source checkout, with `DIR` set to the verified download directory, run
+
+```bash
+docker load -i "$DIR/sc-forge-0.5.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.5.0
+forge="$PWD/crates/forge/docker/quickstart.sh"
+bash "$forge" bootstrap
+curl -fsS http://127.0.0.1:3000/api/healthz
+```
+
+Bootstrap prompts for a new `siteadmin` password or reads one line from
+standard input, then starts the server. Use `bash "$forge" up` for later
+starts and `bash "$forge" stop` to drain it. To mint an all-scope admin token,
+capture the one-time output of `bash "$forge" token NAME` in a secret manager.
+Give agents separate scoped credentials. Use only disposable data in the preview.
+
+The Compose service uses a local image without pulling and publishes HTTP
+only on host loopback. Processes on the host and containers sharing its
+network can reach it. Keep the network private. For remote use, follow
+[Serving](#serving) instead. Set `SC_FORGE_PORT` before bootstrap to change
+the port and keep the same setting across commands. `SC_FORGE_PROJECT`
+defaults to `sc-forge` and determines the named data volume. A different
+project selects a different generation.
+
+### Compose backup and upgrade
+
+Block traffic, restarts and all admin writes. Use the verified new image for backup
+and restore helpers, even when upgrading from a previous release. Record the
+old image ID separately. Choose a new backup path outside the checkout and
+run these commands with the same `forge` script.
+
+```bash
+backup="$HOME/sc-forge-before-upgrade"
+bash "$forge" backup "$backup"
+bash "$forge" up
+```
+
+Backup stops the service, checks for a clean exit and saves the entire volume,
+schema version, Git refs and checksums. Protect this directory like the live
+volume. Checksums only detect accidental changes. Never restore an untrusted
+archive. To roll back, keep the upgraded volume intact and use a **new**
+project and the exact former image.
+
+```bash
+bash "$forge" stop
+export SC_FORGE_PROJECT=sc-forge-rollback
+bash "$forge" restore "$backup"
+export SC_FORGE_IMAGE=your-verified-previous-image
+bash "$forge" up
+```
+
+Restore refuses nonempty volumes. It checks SQLite integrity, foreign keys,
+Git objects, schema and refs before you start the service. On failure keep the
+target stopped and retry in a fresh project. Follow [backup and restore](#backup-and-restore)
+before reopening traffic. Rollback excludes writes made after the backup.
+
+For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
+`bash "$forge" rehearse sc-forge:0.5.0 PREVIOUS_IMAGE`. Omit the previous
+tag for a same-image round trip. The rehearsal checks authenticated clone,
+push and restart, refusal to overwrite a volume, and rollback from the stopped
+backup on a separate volume. It removes its temporary projects and data.
+
 ## Image
 
 ```sh

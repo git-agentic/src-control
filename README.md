@@ -25,7 +25,9 @@ in-memory clones. The workspace implements the following capabilities.
    ssh/HTTP+TLS/bucket/Git network transports, and a [native desktop
    browser](apps/desktop/README.md). **Implemented (Phases 3–37d).**
 5. **Git hosting and storage** — `sc-forge` hosts bare Git repositories over
-   smart HTTP (Phase 38). Separately, `sc+git::` stores a native bucket remote
+   smart HTTP (Phase 38). The [Compose quickstart](docs/FORGE-OPERATIONS.md#local-compose-quickstart)
+   runs the verified Linux image on loopback and includes a backup and restore rehearsal.
+   Separately, `sc+git::` stores a native bucket remote
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run

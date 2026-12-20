@@ -9,7 +9,7 @@ import tomllib
 
 TARGET = "x86_64-unknown-linux-gnu"
 BOMS = {"sc.cdx.json": "sc", "desktop.cdx.json": "scl-desktop",
-        "frontend.cdx.json": "desktop"}
+        "frontend.cdx.json": "desktop", "forge.cdx.json": "sc-forge"}
 
 
 def digest(path):
@@ -21,7 +21,8 @@ def manifest(directory, revision, version):
     """Derive expected names and hashes independently of the downloaded list."""
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("expected full commit SHA")
-    files = [f"sc-{version}-{TARGET}", f"src-control_{version}_amd64.deb", *BOMS]
+    files = [f"sc-{version}-{TARGET}", f"src-control_{version}_amd64.deb",
+             f"sc-forge-{version}-linux-amd64.tar.gz", *BOMS]
     allowed = {*files, "provenance.json", "provenance.json.sig"}
     for path in directory.iterdir():
         if path.name not in allowed or path.is_symlink() or not path.is_file():

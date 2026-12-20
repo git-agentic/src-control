@@ -8,10 +8,10 @@ COPY . .
 RUN cargo build --release --locked -p scl-forge --bin sc-forge
 
 # trixie, not bookworm: sc-forge needs git 2.40 or newer (merge-tree --write-tree, quarantine
-# naming) and bookworm ships 2.39. No sshd, no shell tooling beyond the base.
+# naming) and bookworm ships 2.39. sqlite3 checks stopped backups.
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates tini \
+ && apt-get install -y --no-install-recommends git ca-certificates tini sqlite3 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin forge \
  && mkdir /data && chown forge:forge /data

@@ -1,19 +1,21 @@
 # Linux candidate rehearsal
 
 The initial candidate target is Ubuntu 24.04 x86-64, GNU libc, for the raw
-`sc` executable and the native Tauri `.deb`. No other OS or architecture is
+`sc` executable, native Tauri `.deb` and Linux amd64 Docker image. No other OS or architecture is
 qualified here. In particular the macOS dev bundle is outside this matrix.
 
 1. Dispatch **stage Linux candidates** on main with the reviewed 40-character
    main SHA. A moved branch fails the dispatch check. The hosted runner uses
    the pinned Rust toolchain, locked Cargo builds and npm ci. It stages the
-   versioned CLI and package, two target-specific Rust CycloneDX inventories,
+   versioned CLI, package and Docker archive, three target-specific Rust CycloneDX inventories,
    the frontend lockfile inventory and their SHA-256 checksums in
    `provenance.json`. The desktop SBOM adds the actual deb payload files,
-   including Tauri’s GStreamer plugin. These are inventories with build inputs,
-   not measurements of linked or tree-shaken code.
+   including Tauri’s GStreamer plugin. The forge inventory adds installed Debian
+   packages and the SHA-256 of the executable in the reloaded image. Cargo and
+   npm inventories describe build inputs and can include unused dependencies.
 2. Require a successful run. Inspect the CLI checkout, independent residue and
-   switch checks, browser CSP check and installed application picker checks.
+   switch checks, browser CSP check, installed application picker checks,
+   Compose recovery and the encrypted workflow against the reloaded image.
    Download the **unsigned** artifact from that run to an empty directory.
    The separate provenance job issues and verifies GitHub build attestations
    for each staged file. The maintainer signature is still required for release.
@@ -75,13 +77,43 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
    Verification checks the release principal and namespace, source revision,
    lockfile hashes, expected filenames, SBOM identities, versions and bytes.
    Use only the listed files. On a disposable copy append one byte to the CLI,
-   rerun verify and require a checksum failure. Repeat with the package.
+   rerun verify and require a checksum failure. Repeat with the package and forge archive.
    On a fresh copy change the first base64 character after the SSH signature
    header from `U` to `V` and require signature verification to fail. OpenSSH
    can ignore bytes appended after the footer. Discard the copies. CI rehearses these failure modes with an
    isolated test key. The maintainer signature authenticates the inventory.
    Record the successful build attestation verification separately. Reproducibility
    and publication remain open under T-24.
+
+## Packaged forge gate
+
+After verification, use a disposable Linux amd64 Docker host with the
+[Compose prerequisites](../docs/FORGE-OPERATIONS.md#local-compose-quickstart),
+Git and OpenSSL. The commands pull the [pinned BusyBox image](../docs/adr/0062-isolated-agent-execution.md).
+Loading a Docker archive can replace an existing tag. Use a clean daemon
+and a separate tag for the previous verified image. For the first packaged
+forge, build that previous image from the v0.4.0 source. From the matching
+release checkout, set `PREVIOUS_IMAGE` to that local tag and run
+
+```bash
+set -eo pipefail
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+image=sc-forge:$version
+docker load -i "$DIR/sc-forge-$version-linux-amd64.tar.gz"
+test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$SHA"
+docker run --rm --network none "$image" --version
+bash crates/forge/docker/quickstart.sh rehearse "$image" "${PREVIOUS_IMAGE:?set previous tag}"
+bin=$(mktemp -d)
+trap 'rm -rf "$bin"' EXIT
+install -m755 "$DIR/sc-$version-x86_64-unknown-linux-gnu" "$bin/sc"
+docker pull busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+PATH="$bin:$PATH" python3 -B crates/forge/tests/agent_workflows.py --forge-image "$image"
+```
+
+Record both image IDs, the version and revision, recovery and restart results,
+the 503 and 507 admission checks and encrypted collaboration results. The
+hosted job exercises restore with the same image. Require a separate upgrade
+and rollback rehearsal with the previous image before publication.
 
 ## Packaged application gate
 
