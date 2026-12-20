@@ -937,6 +937,13 @@ tests, the image and the operations guide are F5b.
   one service account; #316). No last-gc state: an idle repository is collected every interval. `Git::run` gained `Spec::cancel`
   but still sets no `RLIMIT`s (only transports do).
 
+### P47 update to the earlier F2–F5 decisions (#316)
+
+The earlier quota deferrals above describe their respective milestones.
+[Operations](../../FORGE-OPERATIONS.md#sharing-the-forge) now covers opt-in account
+transport limits and owner storage admission. [Password accounting](../../THREAT-MODEL.md)
+now covers NAT64, disconnects and bounded counters at saturation.
+
 ### F4c decisions (as built)
 
 F4c adds migration 5 (`merge_intents`) and `POST /pulls/{n}/merge`. At that slice, G, T, U, O and Q joined the gate completely;

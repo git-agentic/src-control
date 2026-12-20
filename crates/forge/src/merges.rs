@@ -602,6 +602,10 @@ fn attempt_loop(
                 );
             }
         }
+        let _claim = match ctx.app.claim_storage(ctx.conn, a.repo.owner_id, 8 << 20) {
+            Ok(c) => c,
+            Err(()) => return error(&ctx.app.base, 507, "insufficient storage"),
+        };
         let facts = match pulls::compute(ctx.conn, git, &dir, a.repo.id, &base_oid, &head_oid) {
             Ok(c) => c,
             Err(ComputeError::Db(e)) => return internal(ctx, e),

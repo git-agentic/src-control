@@ -107,6 +107,25 @@ sc-forge serve --data-dir /data --listen 0.0.0.0:3000 --behind-proxy \
   `--push-reserve`), password hashing (`--argon2-concurrency`), maintenance (below) and `--shutdown-timeout`. Duration flags take
   seconds, 0 is refused where it would mean "no limit", and maintenance durations are capped at ten years.
 
+### Sharing the forge
+
+Both limits default to zero (disabled). Size them from observed peak usage.
+
+- `--max-transports-per-user` counts simultaneous Git requests across all tokens and repositories
+  of one account. Allow for a shared CI account's parallel clones. A limit below `--max-transports`
+  leaves slots for other users. A request still waiting after `--admission-wait` gets 503 and `Retry-After: 5`.
+- `--owner-storage-bytes` charges a repository's owner (including organizations), even for a
+  collaborator's write. Each admission scans all live bare repositories of that owner, counting
+  logical file sizes plus outstanding reservations. Allow room for the declared push length or,
+  for chunked uploads, the full `--max-pack-size`. Creation reserves 64 KiB, a merge 8 MiB and
+  a contents write its payload plus a tree estimate and 8 MiB. Reads and repository deletion stay available.
+  A 507 can mean a concurrent write was counted twice or the scan failed. Retry after writes finish,
+  check directory access and free space, then reclaim storage or raise the budget if needed.
+
+A scan costs time proportional to the owner's file count. Git can expand packs and create extra
+objects. Mergeability probes and maintenance can also write, and trash, logs and SQLite consume
+space outside live repositories. Use a filesystem quota for a hard limit and monitor free space.
+
 ## Stopping
 
 SIGTERM (or SIGINT) closes the listening socket, closes idle keep-alive connections, lets requests in flight finish for up to
@@ -165,7 +184,7 @@ Linux only). Those are per-process; the hard bound for the whole service is the 
 | `pids.max` | per transport about 8 processes (http-backend, upload-pack or receive-pack, pack-objects or index-pack, the hook, helpers) plus up to 4 pack threads each (`pack.threads` is pinned to 4 for transports; maintenance uses 2), `--git-concurrency` x 4 for API-side git, up to `--max-connections` request threads, 64 spare | `12 x max_transports + 4 x git_concurrency + max_connections + 64` = 1376 with the defaults |
 | `memory.max` | a transport needs a few hundred MiB for a large repository, a maintenance pass about 0.5 GiB more (`pack.windowMemory` 256 MiB x 2 threads), each password check holds the Argon2 memory (about 19 MiB with the crate defaults) x `--argon2-concurrency`, the server itself under 100 MiB | 4 GiB with `--max-transports 16`; scale the transports with the memory, not the other way round |
 | `cpu.max` | git packing is CPU bound; no hard need | 2 to 4 CPUs |
-| disk | repositories grow without a quota (per-owner quotas are not built); `--min-free-bytes` and `--push-reserve` refuse pushes before the disk fills | a volume you can grow; alert at 80% |
+| disk | optional owner admission budgets supplement the filesystem quota. `--min-free-bytes` and `--push-reserve` refuse pushes before the disk fills | a volume you can grow; alert at 80% |
 
 The default `--git-memory-limit` (8 GiB per child) is far above any sensible `memory.max / max_transports`: set it explicitly
 below that quotient or the cgroup OOM-kills first. A cgroup OOM kill of a git child

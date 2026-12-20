@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 /// Process-wide state shared by every request.
 pub struct App {
+    pub(crate) owners: crate::quota::Owners,
     pub(crate) changes: tokio::sync::broadcast::Sender<i64>,
     pub data_dir: PathBuf,
     /// `--public-url` without a trailing slash; the base of every URL in bodies.
@@ -44,6 +45,7 @@ impl App {
     ) -> App {
         scl_crypto::warm_up();
         App {
+            owners: Default::default(),
             changes: tokio::sync::broadcast::channel(256).0,
             data_dir,
             base: public_url.trim_end_matches('/').to_string(),

@@ -339,6 +339,11 @@ fn run(ctx: &Ctx, a: &Access, row: &Repo, w: &Write) -> Resp {
             }
         }
         let trees = (gw::TOTAL_LISTING - budget.listing) as u64 + (1 << 20);
+        let need = w.bytes.len() as u64 + RESERVE_SLACK + trees;
+        let _claim = match ctx.app.claim_storage(ctx.conn, a.repo.owner_id, need) {
+            Ok(c) => c,
+            Err(()) => return error(&ctx.app.base, 507, "insufficient storage"),
+        };
         let _trees_held = match ctx.app.transports.reserve_disk(&ctx.app.data_dir, trees) {
             Some(h) => h,
             None => return error(&ctx.app.base, 507, "insufficient storage"),

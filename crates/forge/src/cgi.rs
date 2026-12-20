@@ -39,7 +39,11 @@ pub struct Cfg {
     pub max_transports: usize,
     /// Transports in flight on one repository.
     pub per_repo: usize,
-    /// How long a request waits for both slots before 503.
+    /// Transports per authenticated account across tokens and repositories (0 = unlimited).
+    pub per_user: usize,
+    /// Logical repository bytes and pending reservations per owner (0 = unlimited).
+    pub owner_bytes: u64,
+    /// How long a request waits for all slots before 503.
     pub admission_wait: Duration,
     /// Wall-clock limit of one transport.
     pub timeout: Duration,
@@ -65,6 +69,8 @@ impl Default for Cfg {
         Cfg {
             max_transports: 64,
             per_repo: 16,
+            per_user: 0,
+            owner_bytes: 0,
             admission_wait: Duration::from_secs(30),
             timeout: Duration::from_secs(1800),
             idle: Duration::from_secs(120),
@@ -81,16 +87,18 @@ impl Default for Cfg {
 /// Reservation grows in steps of this many bytes as a push is forwarded.
 const GROW_STEP: u64 = 64 << 20;
 
-/// Admission state: the two slot pools and the disk reservation.
+/// Admission state: the slot pools and the disk reservation.
 pub struct Transports {
     pub cfg: Cfg,
     global: Arc<Semaphore>,
     per_repo: Mutex<HashMap<i64, Arc<Semaphore>>>,
+    per_user: Mutex<HashMap<i64, Arc<Semaphore>>>,
     reserve: Arc<Reserve>,
 }
 
 /// Slots held for one transport; returned on drop.
 pub struct Permits {
+    _user: Option<OwnedSemaphorePermit>,
     _repo: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
 }
@@ -100,6 +108,7 @@ impl Transports {
         Transports {
             global: Arc::new(Semaphore::new(cfg.max_transports.max(1))),
             per_repo: Mutex::default(),
+            per_user: Mutex::default(),
             reserve: Arc::new(Reserve::default()),
             cfg,
         }
@@ -116,28 +125,32 @@ impl Transports {
         self.reserve.reserve(free, self.cfg.min_free, need)
     }
 
-    fn repo_slots(&self, repo: i64) -> Arc<Semaphore> {
-        let mut m = self.per_repo.lock().unwrap_or_else(|e| e.into_inner());
+    fn slots(pools: &Mutex<HashMap<i64, Arc<Semaphore>>>, id: i64, full: usize) -> Arc<Semaphore> {
+        let mut m = pools.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 256 {
             // Forget pools nobody uses (all permits home, no waiter holds the Arc).
-            let full = self.cfg.per_repo.max(1);
             m.retain(|_, s| s.available_permits() < full || Arc::strong_count(s) > 1);
         }
-        m.entry(repo)
-            .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.per_repo.max(1))))
+        m.entry(id)
+            .or_insert_with(|| Arc::new(Semaphore::new(full)))
             .clone()
     }
 
-    /// Wait up to the admission deadline for a repository slot, then a global one (this order, so
-    /// a flood on one repository queues behind its own limit instead of holding global slots
-    /// while it waits). `None` means busy: the caller answers 503.
-    pub async fn admit(&self, repo: i64) -> Option<Permits> {
-        let repo_pool = self.repo_slots(repo);
-        let global = self.global.clone();
-        tokio::time::timeout(self.cfg.admission_wait, async move {
+    /// Queue behind the user's own limit before occupying shared repository or global slots.
+    /// One deadline covers all pools. `None` means busy: the caller answers 503.
+    pub async fn admit(&self, repo: i64, user: i64) -> Option<Permits> {
+        tokio::time::timeout(self.cfg.admission_wait, async {
+            let user_slot = if (1..self.cfg.max_transports).contains(&self.cfg.per_user) {
+                let pool = Self::slots(&self.per_user, user, self.cfg.per_user);
+                Some(pool.acquire_owned().await.ok()?)
+            } else {
+                None
+            };
+            let repo_pool = Self::slots(&self.per_repo, repo, self.cfg.per_repo.max(1));
             let r = repo_pool.acquire_owned().await.ok()?;
-            let g = global.acquire_owned().await.ok()?;
+            let g = self.global.clone().acquire_owned().await.ok()?;
             Some(Permits {
+                _user: user_slot,
                 _repo: r,
                 _global: g,
             })
@@ -425,6 +438,7 @@ struct Launch {
     git_protocol: Option<String>,
     remote: std::net::IpAddr,
     permits: Permits,
+    owner: Option<crate::quota::Claim>,
     held: Option<Arc<Mutex<Held>>>,
     rt: tokio::runtime::Handle,
 }
@@ -618,6 +632,7 @@ fn launch(l: Launch) -> Result<Started, LaunchError> {
         stderr,
         reg,
         _permits: l.permits,
+        _owner: l.owner,
         _held: l.held,
         verdict: verdict_tx,
         timeout: cfg.timeout,
@@ -754,6 +769,7 @@ struct Supervise {
     stderr: ChildStderr,
     reg: Registration,
     _permits: Permits,
+    _owner: Option<crate::quota::Claim>,
     _held: Option<Arc<Mutex<Held>>>,
     verdict: std::sync::mpsc::Sender<bool>,
     timeout: Duration,
@@ -915,7 +931,7 @@ pub async fn handle(app: Arc<App>, req: Req, body: Incoming, path: GitPath) -> R
         return buffered(text(413, "Request Entity Too Large\n"));
     }
     let repo_id = plan.access.repo.id;
-    let Some(permits) = t.admit(repo_id).await else {
+    let Some(permits) = t.admit(repo_id, plan.user.id).await else {
         return buffered(text(503, "Service Unavailable\n").with("retry-after", "5".into()));
     };
     // A gzip request is read and inflated whole before anything starts, so its 400/413 is a plain
@@ -939,6 +955,21 @@ pub async fn handle(app: Arc<App>, req: Req, body: Incoming, path: GitPath) -> R
         Some(preload.len() as u64)
     } else {
         content_length
+    };
+    let owner = if is_receive && has_body && t.cfg.owner_bytes != 0 {
+        let app = app.clone();
+        let id = plan.access.repo.owner_id;
+        match tokio::task::spawn_blocking(move || {
+            let conn = crate::db::connect(&app.data_dir).map_err(|_| ())?;
+            app.claim_storage(&conn, id, content_length.unwrap_or(cap).max(1))
+        })
+        .await
+        {
+            Ok(Ok(claim)) => claim,
+            _ => return buffered(text(507, "Insufficient Storage\n")),
+        }
+    } else {
+        None
     };
     let mut reservation = None;
     let mut held = None;
@@ -971,6 +1002,7 @@ pub async fn handle(app: Arc<App>, req: Req, body: Incoming, path: GitPath) -> R
         remote: req.source,
         plan,
         permits,
+        owner,
         held,
         rt: tokio::runtime::Handle::current(),
     };

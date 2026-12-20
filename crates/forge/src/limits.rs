@@ -2,6 +2,7 @@
 //! and trusted-proxy source resolution.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -69,12 +70,12 @@ const MAX_KEY: usize = 128;
 
 /// Failure bookkeeping for password logins. Not a lockout: a stranger failing
 /// against `alice` slows other *wrong* guesses but never blocks alice's right
-/// one, and a flooding source is refused alone.
+/// one. At saturation, new sources share bounded overflow budgets.
 pub struct Backoff {
     source_cap: usize,
     max_delay: Duration,
-    by_login: Mutex<HashMap<String, Vec<Instant>>>,
-    by_source: Mutex<HashMap<IpAddr, Vec<(u64, Instant)>>>,
+    by_login: Mutex<Table<String, Instant>>,
+    by_source: Mutex<Table<Source, (u64, Instant)>>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -111,22 +112,46 @@ impl Stamped for (u64, Instant) {
 /// exactly this value, so a refund never erases another request's reservation.
 #[derive(Debug)]
 pub struct Reservation {
-    ip: IpAddr,
+    source: Source,
     id: u64,
 }
 
-/// Keep a map bounded: drop expired entries, and if it is still over budget
-/// start over. shortcut: a distributed flood of more than MAX_ENTRIES live
-/// sources resets everyone's counters; move to an LRU if that is ever seen.
-fn bound<K, T: Stamped>(m: &mut HashMap<K, Vec<T>>, window: Duration) {
-    if m.len() > MAX_ENTRIES {
-        m.retain(|_, v| {
-            prune(v, window);
-            !v.is_empty()
-        });
-        if m.len() > MAX_ENTRIES {
-            m.clear();
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+enum Source {
+    Exact(IpAddr),
+    Overflow(u8),
+}
+
+struct Table<K, T> {
+    keys: HashMap<K, Vec<T>>,
+    swept: Option<Instant>,
+}
+
+impl<K, T> Default for Table<K, T> {
+    fn default() -> Self {
+        Self {
+            keys: HashMap::new(),
+            swept: None,
         }
+    }
+}
+
+impl<K, T: Stamped> Table<K, T> {
+    // At capacity, reclaim expired keys at most once a second. Never evict
+    // a live attempt to admit another key.
+    fn full(&mut self, window: Duration) -> bool {
+        if self.keys.len() >= MAX_ENTRIES
+            && self
+                .swept
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            self.swept = Some(Instant::now());
+            self.keys.retain(|_, v| {
+                prune(v, window);
+                !v.is_empty()
+            });
+        }
+        self.keys.len() >= MAX_ENTRIES
     }
 }
 
@@ -136,6 +161,10 @@ fn source_key(ip: IpAddr) -> IpAddr {
     // A dual-stack socket reports IPv4 clients as ::ffff:a.b.c.d; treat those as
     // the IPv4 address they are, or every one of them would share one /64 key.
     match ip.to_canonical() {
+        // RFC 6052's well-known NAT64 /96 embeds the original IPv4 address.
+        IpAddr::V6(a) if (u128::from(a) >> 32) == (0x0064_ff9b_u128 << 64) => {
+            IpAddr::V4((u128::from(a) as u32).into())
+        }
         IpAddr::V6(a) => IpAddr::V6((u128::from(a) & (u128::MAX << 64)).into()),
         v4 => v4,
     }
@@ -160,8 +189,22 @@ impl Backoff {
     pub fn begin(&self, ip: IpAddr) -> Option<Reservation> {
         let ip = source_key(ip);
         let mut m = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
-        bound(&mut m, SOURCE_WINDOW);
-        let v = m.entry(ip).or_default();
+        let mut source = Source::Exact(ip);
+        if !m.keys.contains_key(&source) {
+            // Use the map's randomized hash to split new sources across 256
+            // shared counters. Stay there until the bucket drains even if an
+            // exact slot opens, so switching buckets cannot reset the limit.
+            let shared = Source::Overflow(m.keys.hasher().hash_one(ip) as u8);
+            if m.full(SOURCE_WINDOW)
+                || m.keys.get_mut(&shared).is_some_and(|v| {
+                    prune(v, SOURCE_WINDOW);
+                    !v.is_empty()
+                })
+            {
+                source = shared;
+            }
+        }
+        let v = m.keys.entry(source).or_default();
         prune(v, SOURCE_WINDOW);
         if v.len() >= self.source_cap {
             return None;
@@ -170,17 +213,16 @@ impl Backoff {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         v.push((id, Instant::now()));
-        Some(Reservation { ip, id })
+        Some(Reservation { source, id })
     }
 
     fn release(&self, r: &Reservation) {
-        if let Some(v) = self
-            .by_source
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&r.ip)
-        {
+        let mut m = self.by_source.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = m.keys.get_mut(&r.source) {
             v.retain(|(id, _)| *id != r.id);
+            if v.is_empty() {
+                m.keys.remove(&r.source);
+            }
         }
     }
 
@@ -188,10 +230,16 @@ impl Backoff {
     /// (doubling from 50 ms, capped).
     pub fn failure(&self, login: &str, _ip: IpAddr) -> Duration {
         let mut m = self.by_login.lock().unwrap_or_else(|e| e.into_inner());
-        bound(&mut m, WINDOW);
         let key: String = login.to_lowercase().chars().take(MAX_KEY).collect();
-        let v = m.entry(key).or_default();
+        if !m.keys.contains_key(&key) && m.full(WINDOW) {
+            return self.max_delay;
+        }
+        let v = m.keys.entry(key).or_default();
         prune(v, WINDOW);
+        // Older failures cannot affect the capped exponent before they expire.
+        if v.len() == 17 {
+            v.remove(0);
+        }
         v.push(Instant::now());
         let n = v.len() as u32;
         Duration::from_millis(50u64.saturating_mul(1u64 << (n - 1).min(16))).min(self.max_delay)
@@ -210,6 +258,7 @@ impl Backoff {
         self.by_login
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .keys
             .remove(&key);
         self.release(r);
     }
@@ -369,7 +418,7 @@ mod tests {
         let first = b.begin(ip("6.6.6.6")).unwrap();
         let second = b.begin(ip("6.6.6.6")).unwrap(); // a later attempt that stays charged
         b.cancel(&first);
-        let left: Vec<u64> = b.by_source.lock().unwrap()[&ip("6.6.6.6")]
+        let left: Vec<u64> = b.by_source.lock().unwrap().keys[&second.source]
             .iter()
             .map(|(id, _)| *id)
             .collect();
@@ -379,7 +428,7 @@ mod tests {
             "the newest reservation must survive an older refund"
         );
         b.cancel(&first); // refunding twice changes nothing
-        assert_eq!(b.by_source.lock().unwrap()[&ip("6.6.6.6")].len(), 1);
+        assert_eq!(b.by_source.lock().unwrap().keys[&second.source].len(), 1);
     }
 
     #[test]
@@ -405,18 +454,59 @@ mod tests {
     }
 
     #[test]
+    fn well_known_nat64_uses_the_embedded_ipv4_budget() {
+        let b = Backoff::new(1, Duration::ZERO);
+        assert!(b.begin(ip("64:ff9b::192.0.2.1")).is_some());
+        assert!(b.begin(ip("64:ff9b::192.0.2.2")).is_some());
+        assert!(b.begin(ip("192.0.2.1")).is_none());
+        assert!(b.begin(ip("::ffff:192.0.2.2")).is_none());
+        assert!(b.begin(ip("64:ff9b:1::1")).is_some());
+        assert!(b.begin(ip("64:ff9b:1::2")).is_none());
+    }
+
+    #[test]
+    fn source_pressure_preserves_live_budgets_and_refunds() {
+        let b = Backoff::new(1, Duration::ZERO);
+        let source = |i: usize| IpAddr::V4((i as u32).into());
+        let mut held: Vec<_> = (0..MAX_ENTRIES)
+            .map(|i| b.begin(source(i)).unwrap())
+            .collect();
+        let newcomer = ip("192.0.2.1");
+        let shared = b.begin(newcomer).unwrap();
+        assert!(matches!(shared.source, Source::Overflow(_)));
+        for i in MAX_ENTRIES..MAX_ENTRIES * 2 {
+            let _ = b.begin(source(i));
+        }
+        assert!(b.by_source.lock().unwrap().keys.len() <= MAX_ENTRIES + 256);
+        assert!(b.begin(source(0)).is_none());
+        for r in held.drain(1..300) {
+            b.cancel(&r);
+        }
+        assert!(
+            b.begin(newcomer).is_none(),
+            "slot recovery must not reset a budget"
+        );
+        b.cancel(&shared);
+        assert_eq!(b.begin(newcomer).unwrap().source, Source::Exact(newcomer));
+        assert!(b.begin(source(0)).is_none());
+    }
+
+    #[test]
     fn maps_stay_bounded_under_a_flood_of_distinct_keys() {
         let b = Backoff::default();
+        b.failure("alice", ip("1.1.1.1"));
         for i in 0..(MAX_ENTRIES + 50) {
             b.failure(&format!("login-{i}-{}", "x".repeat(500)), ip("1.1.1.1"));
         }
-        assert!(b.by_login.lock().unwrap().len() <= MAX_ENTRIES + 1);
-        assert!(b
-            .by_login
-            .lock()
-            .unwrap()
-            .keys()
-            .all(|k| k.len() <= MAX_KEY));
+        assert_eq!(b.failure("alice", ip("1.1.1.1")).as_millis(), 100);
+        assert_eq!(b.failure("overflow", ip("1.1.1.1")), b.max_delay);
+        for _ in 0..100 {
+            b.failure("alice", ip("1.1.1.1"));
+        }
+        let m = b.by_login.lock().unwrap();
+        assert_eq!(m.keys.len(), MAX_ENTRIES);
+        assert_eq!(m.keys["alice"].len(), 17);
+        assert!(m.keys.keys().all(|k| k.len() <= MAX_KEY));
     }
 
     #[test]

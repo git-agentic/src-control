@@ -12,7 +12,10 @@ struct W {
 }
 
 fn world() -> W {
-    let s = Srv::start();
+    with_server(Srv::start())
+}
+
+fn with_server(s: Srv) -> W {
     let auth = token(&s.admin);
     let r = s.post(
         "/api/v1/user/repos",
@@ -79,6 +82,27 @@ impl W {
             "a receipt is left"
         );
     }
+}
+
+#[test]
+fn owner_storage_refusal_leaves_merge_retryable() {
+    let w = with_server(Srv::start_transport(scl_forge::cgi::Cfg {
+        owner_bytes: 12 << 20,
+        ..Default::default()
+    }));
+    w.commit("topic", "a", "a", Some("main"));
+    let base = w.tip("main");
+    let n = w.open("topic", "main");
+    let path = w.s.app.life.repo_dir(w.id).join("padding");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(6 << 20)
+        .unwrap();
+    assert_eq!(w.merge(n, json!({"Do":"merge"})).status, 507);
+    assert_eq!(w.tip("main"), base);
+    w.no_leftovers();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(w.merge(n, json!({"Do":"merge"})).status, 200);
 }
 
 #[test]

@@ -485,6 +485,7 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
+- **Forge limits (P47)** preserve live password counters at capacity. Per-user transport and owner storage admission limits are opt-in. See [operations](docs/FORGE-OPERATIONS.md#sharing-the-forge).
 - **Guided jobs (P46, ADR-0066)** keep plans outside the checkout. Retry
   prepares one authenticated failure under a new digest for approval.
   Desktop progress consumes local markers only, never verified outcomes.

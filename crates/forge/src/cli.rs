@@ -71,6 +71,12 @@ struct ServeArgs {
     /// Git transports in flight on one repository.
     #[arg(long, default_value_t = 16)]
     max_transports_per_repo: usize,
+    /// Concurrent Git transports per authenticated account across all tokens (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    max_transports_per_user: usize,
+    /// Admission budget for live Git repositories per owner, bytes (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    owner_storage_bytes: u64,
     /// Seconds a git request waits for a transport slot before 503.
     #[arg(long, default_value_t = 30)]
     admission_wait: u64,
@@ -432,6 +438,8 @@ fn run_serve(a: ServeArgs) -> Result<()> {
     let tcfg = scl_forge::cgi::Cfg {
         max_transports: a.max_transports,
         per_repo: a.max_transports_per_repo,
+        per_user: a.max_transports_per_user,
+        owner_bytes: a.owner_storage_bytes,
         admission_wait: Duration::from_secs(a.admission_wait),
         timeout: Duration::from_secs(a.git_timeout),
         idle: Duration::from_secs(a.git_idle_timeout),
