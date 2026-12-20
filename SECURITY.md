@@ -2,7 +2,7 @@
 
 ## ⚠️ Pre-1.0, pre-audit — do not trust production secrets to it yet
 
-src-control is a **pre-1.0 (`0.2.0`)** system whose cryptography has **not had an
+src-control is a **pre-1.0 (`0.3.0`)** system whose cryptography has **not had an
 independent security audit**. It implements real cryptographic features —
 committed-secret envelope encryption, encrypted protected paths, private
 branches, Ed25519 signed provenance, and in-binary TLS — but they are MVP
