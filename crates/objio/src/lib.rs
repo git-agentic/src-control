@@ -7,7 +7,9 @@
 //! it does not use `gix`, which stays quarantined in `gitio`.
 
 mod dir;
+mod forge;
 pub use dir::DirBucket;
+pub use forge::{forge_api, ForgeBucket};
 mod git;
 pub use git::{redact, GitBucket};
 mod s3;
@@ -22,6 +24,8 @@ pub enum Error {
     BadKey(String),
     #[error("bucket io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("native forge upload exceeds the server limit (HTTP 413 or 64 MiB ceiling)")]
+    TooLarge,
     #[error("bucket backend: {0}")]
     Backend(String),
 }
@@ -51,6 +55,10 @@ pub struct ObjectMeta {
 /// conditional read, create-if-absent, and compare-and-swap overwrite; plus
 /// the metadata listing and delete that compaction (ADR-0057) adds.
 pub trait Bucket: Send {
+    /// Check before consolidation writes packs that a later sweep cannot remove.
+    fn check_compaction(&self) -> Result<()> {
+        Ok(())
+    }
     /// Conditional read. `cached_tag` matching the current value returns
     /// [`Fetched::Unchanged`] without transferring bytes.
     fn get(&self, key: &str, cached_tag: Option<&str>) -> Result<Fetched>;

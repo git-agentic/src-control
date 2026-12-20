@@ -44,7 +44,7 @@ enum Action {
         #[arg(long)]
         approve_plan: Option<String>,
     },
-    /// Send this locally generated sealed proposal to the opted-in sc+git origin.
+    /// Send this locally generated sealed proposal to the opted-in sc+git or sc+forge origin.
     Push,
     /// Check completion and signatures without showing proposed content.
     Status {

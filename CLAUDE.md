@@ -55,7 +55,7 @@ backend). **`repo` must not depend on
 `gitio`** — `cli` links both and passes imported snapshots down; `repo` stays
 Git-agnostic. **`forge` (the `sc-forge` Git forge, P38, unix-only) is a third top-level adapter
 and may link only `{crypto, core}`** — never `repo`, `vfs` or `gitio` (hosted
-repositories are plain Git); HTTP, SQLite and process supervision stay confined
+repositories keep Git and opaque native WAL data separate). Forge HTTP, SQLite and process supervision stay confined
 to it, and password hashing and token generation live in `crypto`.
 
 ## Core invariants (do not break)
@@ -485,6 +485,7 @@ transport-adjacent. The rest, imperatively:
   policy ops) is guarded against an in-progress merge/pick/rebase** — finish
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
+- **Native forge (P50)** uses `sc+forge::`, scoped REST and the existing WAL. Keep all decryption and recipient decisions on clients. See [ADR-0068](docs/adr/0068-native-forge.md).
 - **Forge browser (P49)** embeds three static assets in the binary. Repository data and writes use authenticated API routes. See [ADR-0067](docs/adr/0067-forge-browser.md).
 - **Forge distribution (P48)** adds a Linux amd64 Docker archive and runtime inventory to the [signed candidate](release/README.md). [Compose](docs/FORGE-OPERATIONS.md#local-compose-quickstart) binds to loopback. Keep the image tag in sync with the workspace version.
 - **Forge limits (P47)** preserve live password counters at capacity. Per-user transport and owner storage admission limits are opt-in. See [operations](docs/FORGE-OPERATIONS.md#sharing-the-forge).

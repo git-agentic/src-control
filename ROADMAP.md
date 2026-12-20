@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P50 — Native forge** | Share encrypted sc history directly on a private forge | Push, clone and fetch via `sc+forge::` with local decryption, scoped repository tokens and a separate Git history. | [0068](docs/adr/0068-native-forge.md) |
 | **P49 — Forge browser** | Review code on a self-hosted forge | Browse branches and history, inspect PRs, follow checks, comment, review and merge from the packaged image. | [0067](docs/adr/0067-forge-browser.md) |
 | **P48 — Self-hosted forge** | Install and recover a local forge | Verify a versioned Docker archive, bootstrap with Compose, rehearse upgrade and restore, and test encrypted collaboration and admission limits on the image. | [Operations](docs/FORGE-OPERATIONS.md#local-compose-quickstart) |
 | **P47 — Forge resource limits** | Share a forge across accounts | Preserve password budgets under load and optionally bound account transports and owner storage at admission (#316). | [Operations](docs/FORGE-OPERATIONS.md#sharing-the-forge) |

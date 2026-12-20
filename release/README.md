@@ -89,9 +89,9 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
 
 After verification, use a disposable Linux amd64 Docker host with the
 [Compose prerequisites](../docs/FORGE-OPERATIONS.md#local-compose-quickstart),
-Git and OpenSSL. The commands pull the [pinned BusyBox image](../docs/adr/0062-isolated-agent-execution.md).
+Git, OpenSSL and curl 8.3+ for the native forge client. The commands pull the [pinned BusyBox image](../docs/adr/0062-isolated-agent-execution.md).
 Loading a Docker archive can replace an existing tag. Use a clean daemon
-and load the previous verified forge archive (v0.5.0 for the v0.6.0 preview)
+and load the previous verified forge archive (v0.6.0 for the v0.7.0 preview)
 under its original versioned tag. From the matching release checkout,
 set `PREVIOUS_IMAGE` to that previous tag and run
 

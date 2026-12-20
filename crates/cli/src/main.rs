@@ -351,7 +351,7 @@ enum Cmd {
         op: WsOp,
     },
     /// Clone a repo (local path, `ssh://`, `sc+http(s)://`, `sc+wal://`/`sc+s3://`,
-    /// `sc+git::<git-url>` or Git URL) into a new directory.
+    /// `sc+git::<git-url>`, `sc+forge::https://host/owner/repo` or Git URL) into a new directory.
     Clone {
         src: String,
         dst: PathBuf,
@@ -386,9 +386,9 @@ enum Cmd {
         /// Does nothing for git remotes, which carry no transcripts.
         #[arg(long)]
         no_transcripts: bool,
-        /// Let `origin` receive private branches (`sc+git::` only): pushing one
+        /// Let `origin` receive private branches (`sc+git::` or `sc+forge::`): pushing one
         /// makes its name, recipient ids and sizes readable by everyone who
-        /// can read the Git repository, and the ciphertext stays there after
+        /// can read the repository, and the ciphertext stays there after
         /// any later revoke.
         #[arg(long)]
         allow_private_branches: bool,
@@ -969,12 +969,12 @@ enum RemoteOp {
         name: String,
         url: String,
         /// Treat the remote URL as a Git repository (translated via gitio).
-        /// Not for `sc+git::` URLs, which carry a native sc store.
+        /// Not for `sc+git::` or `sc+forge::` URLs, which carry a native sc store.
         #[arg(long)]
         git: bool,
-        /// Let this remote receive private branches (`sc+git::` only): pushing
+        /// Let this remote receive private branches (`sc+git::` or `sc+forge::`): pushing
         /// one makes its name, recipient ids and sizes readable by everyone
-        /// who can read the Git repository, and the ciphertext stays there
+        /// who can read the repository, and the ciphertext stays there
         /// after any later revoke.
         #[arg(long)]
         allow_private_branches: bool,
@@ -982,7 +982,7 @@ enum RemoteOp {
     /// Change a setting of an existing remote.
     Set {
         name: String,
-        /// Let this remote receive private branches (`sc+git::` only); see
+        /// Let this remote receive private branches (`sc+git::` or `sc+forge::`); see
         /// `sc remote add --allow-private-branches` for what that exposes.
         #[arg(long, conflicts_with = "no_allow_private_branches")]
         allow_private_branches: bool,
@@ -4265,9 +4265,16 @@ fn absolute_local_source(src: String) -> String {
         .unwrap_or(src)
 }
 
-/// Printed once by `remote add` and `clone` for an `sc+git::` remote.
-const GIT_BUCKET_NOTICE: &str = "note: sc+git:: stores public content and sealed metadata \
-(branch names, recipient ids, sizes) where everyone who can read the Git repository can read them";
+/// Printed once by `remote add` and `clone` for hosted WAL stores.
+fn hosted_notice(url: &str) {
+    let host = if scl_repo::is_git_bucket_url(url) {
+        "Git"
+    } else {
+        "forge"
+    };
+    eprintln!("note: hosted storage exposes public content and sealed metadata \
+(branch names, recipient ids, sizes) where everyone who can read the {host} repository can read them");
+}
 
 fn run_clone(
     src: String,
@@ -4281,22 +4288,22 @@ fn run_clone(
     // `sc+git::` carries a native sc store inside a Git repository: it is a
     // bucket remote, never the P18 mirror bridge, whatever its inner URL looks
     // like.
-    let git_bucket = scl_repo::is_git_bucket_url(&src);
-    if git_bucket && git {
+    let hosted = scl_repo::is_hosted_bucket_url(&src);
+    if hosted && git {
         anyhow::bail!(
-            "--git cannot be used with {}: sc+git:: carries a native sc store, not a Git history",
+            "--git cannot be used with {}: this URL carries a native sc store, not a Git history",
             scl_repo::redact(&src)
         );
     }
-    if allow_private_branches && !git_bucket {
-        anyhow::bail!("--allow-private-branches applies only to sc+git:: URLs");
+    if allow_private_branches && !hosted {
+        anyhow::bail!("--allow-private-branches applies only to sc+git:: or sc+forge:: URLs");
     }
     // Auto-detect unambiguous git URL forms (https/http, scp-style, file://):
     // those can never be sc-native, so no flag is needed. Bare `ssh://` is
     // ambiguous — it means an sc-native remote (ADR-0022) unless `--git`
     // forces the mirror-bridge path (ADR-0028; user-adjudicated).
     let git_shaped =
-        !git_bucket && scl_gitio::bridge::is_network_git_url(&src) && !src.starts_with("ssh://");
+        !hosted && scl_gitio::bridge::is_network_git_url(&src) && !src.starts_with("ssh://");
     if git || git_shaped {
         if !filter.is_empty() {
             anyhow::bail!("partial clone is not supported over git remotes");
@@ -4313,8 +4320,8 @@ fn run_clone(
     if allow_private_branches {
         repo.remote_allow_private_branches("origin")?;
     }
-    if git_bucket {
-        eprintln!("{GIT_BUCKET_NOTICE}");
+    if hosted {
+        hosted_notice(&src);
     }
     let n = repo.branches()?.len();
     if let Some(promisor) = repo.promisor()? {
@@ -4717,15 +4724,17 @@ fn run_remote(op: RemoteOp) -> Result<()> {
             git,
             allow_private_branches,
         } => {
-            let git_bucket = scl_repo::is_git_bucket_url(&url);
-            if git_bucket && git {
+            let hosted = scl_repo::is_hosted_bucket_url(&url);
+            if hosted && git {
                 anyhow::bail!(
-                    "--git cannot be used with {}: sc+git:: carries a native sc store, not a Git history",
+                    "--git cannot be used with {}: this URL carries a native sc store, not a Git history",
                     scl_repo::redact(&url)
                 );
             }
-            if allow_private_branches && !git_bucket {
-                anyhow::bail!("--allow-private-branches applies only to sc+git:: URLs");
+            if allow_private_branches && !hosted {
+                anyhow::bail!(
+                    "--allow-private-branches applies only to sc+git:: or sc+forge:: URLs"
+                );
             }
             if git {
                 if !scl_gitio::bridge::is_network_git_url(&url)
@@ -4754,14 +4763,14 @@ fn run_remote(op: RemoteOp) -> Result<()> {
                 }
                 repo.remote_add_opts(&name, &url, allow_private_branches)?;
                 // A bucket URL can carry userinfo; never echo it back.
-                let shown = if git_bucket {
+                let shown = if hosted {
                     scl_repo::redact(&url)
                 } else {
                     url.clone()
                 };
                 println!("added remote {name} -> {shown}");
-                if git_bucket {
-                    eprintln!("{GIT_BUCKET_NOTICE}");
+                if hosted {
+                    hosted_notice(&url);
                 }
             }
         }
@@ -4782,8 +4791,10 @@ fn run_remote(op: RemoteOp) -> Result<()> {
                     .find(|(n, _)| *n == name)
                     .map(|(_, u)| u)
                     .ok_or_else(|| anyhow::anyhow!("no such remote: {name}"))?;
-                if !scl_repo::is_git_bucket_url(&url) {
-                    anyhow::bail!("--allow-private-branches applies only to sc+git:: URLs");
+                if !scl_repo::is_hosted_bucket_url(&url) {
+                    anyhow::bail!(
+                        "--allow-private-branches applies only to sc+git:: or sc+forge:: URLs"
+                    );
                 }
             }
             repo.remote_set_allow_private_branches(&name, allow_private_branches)?;

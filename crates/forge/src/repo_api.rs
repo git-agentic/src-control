@@ -5,7 +5,7 @@ use crate::api::{body, page_params, paged, paged_with, pct_encode, str_field, us
 use crate::gitproc::GitError;
 use crate::gitread;
 use crate::http::{error, not_found, Resp};
-use crate::lifecycle::LifecycleError;
+use crate::lifecycle::{LifecycleError, WriteRun};
 use crate::names::{self, RepoNameError};
 use crate::refname;
 use crate::repos::{self, Access, Filter, Perm, Repo, RepoPatch, Sort};
@@ -699,6 +699,24 @@ pub(crate) fn read_locked(ctx: &Ctx, a: &Access, f: impl FnOnce(&Ctx) -> Resp) -
     match ctx.app.life.with_read(ctx.conn, a.repo.id, || f(ctx)) {
         Ok(Some(r)) => r,
         Ok(None) => not_found(&ctx.app.base, "The target couldn't be found.", None),
+        Err(e) => ctx.app.internal(&e),
+    }
+}
+
+pub(crate) fn write_locked(ctx: &Ctx, a: &Access, f: impl FnOnce() -> Resp) -> Resp {
+    match ctx.app.life.with_write_row(
+        ctx.conn,
+        a.repo.id,
+        std::time::Duration::from_secs(10),
+        |_| f(),
+    ) {
+        Ok(WriteRun::Ran(r)) => r,
+        Ok(WriteRun::Busy) => error(
+            &ctx.app.base,
+            503,
+            "this repository is being written to, try again",
+        ),
+        Ok(WriteRun::Gone) => crate::pulls_api::missing(ctx),
         Err(e) => ctx.app.internal(&e),
     }
 }

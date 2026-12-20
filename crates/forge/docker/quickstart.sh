@@ -28,6 +28,10 @@ inventory() {
             echo "repo $id"
             git -C "repos/$id.git" fsck --full >&2
             git -C "repos/$id.git" for-each-ref
+            for object in "repos/$id.git/.sc-native/"*; do
+                [ -f "$object" ] || continue
+                sha256sum "$object"
+            done
         done >> /tmp/refs
         if [ "$1" = backup ]; then
             tar -czf - -C /tmp refs -C /data .

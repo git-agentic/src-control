@@ -28,6 +28,7 @@ pub mod log;
 pub mod maintenance;
 pub mod merges;
 pub mod names;
+mod native;
 pub mod orphans;
 pub mod policy;
 pub mod protection;

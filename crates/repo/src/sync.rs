@@ -147,7 +147,7 @@ impl Repo {
     }
 
     /// [`Repo::remote_add`] that also records the private-branch opt-in for an
-    /// `sc+git::` remote (see [`check_private_push_allowed`]) in the same
+    /// `sc+git::` or `sc+forge::` remote (see [`check_private_push_allowed`]) in the same
     /// config write.
     pub fn remote_add_opts(
         &self,
@@ -696,15 +696,15 @@ impl Repo {
             .ok_or_else(|| Error::NoSuchRemote(remote.to_string()))?;
         let tip = refs::read_branch_tip(&self.layout, &branch)?;
         if expected.is_some()
-            && (tip != expected || !crate::bucket_transport::is_git_bucket_url(url))
+            && (tip != expected || !crate::bucket_transport::is_hosted_bucket_url(url))
         {
             return Err(Error::InvalidArgument(
-                "expected pinned proposal and sc+git remote".into(),
+                "expected pinned proposal and sc+git or sc+forge remote".into(),
             ));
         }
-        // Before any bucket I/O: a private branch only goes to a Git-hosted
+        // Before any bucket I/O: a private branch only goes to a hosted
         // store when the remote opted in (ADR-0060).
-        if crate::bucket_transport::is_git_bucket_url(url) {
+        if crate::bucket_transport::is_hosted_bucket_url(url) {
             if let Some(t) = &tip {
                 if self.manifest_at(t)?.is_some() {
                     crate::bucket_transport::check_private_push_allowed(

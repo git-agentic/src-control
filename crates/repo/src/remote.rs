@@ -27,7 +27,7 @@ pub struct RemoteEntry {
     pub url: String,
     #[serde(default)]
     pub kind: RemoteKind,
-    /// Opt-in to pushing private branches to an `sc+git::` remote (the branch
+    /// Opt-in to pushing private branches to an `sc+git::` or `sc+forge::` remote (the branch
     /// name, recipient ids and sizes become readable by every reader of the
     /// Git repository). Absent in configs written before it existed, which
     /// parse as `false`; omitted on write while `false`, so those configs
