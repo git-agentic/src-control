@@ -1,0 +1,21 @@
+services:
+  forge:
+    image: ${SC_FORGE_IMAGE:-sc-forge:0.5.0}
+    pull_policy: never
+    command:
+      - serve
+      - --data-dir=/data
+      - --listen=0.0.0.0:3000
+      - --allow-plaintext
+      - --public-url=http://127.0.0.1:${SC_FORGE_PORT:-3000}
+    ports:
+      - "127.0.0.1:${SC_FORGE_PORT:-3000}:3000"
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 45s
+
+volumes:
+  data:

@@ -39,6 +39,11 @@ jobs:
       - name: Build locked release binaries and production assets
         run: |
           test "$(git rev-parse HEAD)" = "$REVISION"
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          docker build --platform linux/amd64 -t "sc-forge:$version" -f crates/forge/Dockerfile \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$version" .
           cargo build --locked --release --bin sc
           cd apps/desktop
           npm ci
@@ -50,8 +55,12 @@ jobs:
           target=x86_64-unknown-linux-gnu
           cargo install cargo-cyclonedx --locked --version 0.5.9
           cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target "$target"
-          version=$(node -p "require('./apps/desktop/package.json').version")
+          version=$VERSION
           mkdir candidate
+          docker save "sc-forge:$version" | gzip -n > "candidate/sc-forge-$version-linux-amd64.tar.gz"
+          docker image rm "sc-forge:$version"
+          docker load -i "candidate/sc-forge-$version-linux-amd64.tar.gz"
+          python3 release/forge-sbom.py "sc-forge:$version" > candidate/forge.cdx.json
           cp target/release/sc "candidate/sc-$version-$target"
           cp target/release/bundle/deb/*.deb "candidate/src-control_${version}_amd64.deb"
           cp crates/cli/sc_bin.cdx.json candidate/sc.cdx.json
@@ -60,8 +69,16 @@ jobs:
           python3 release/desktop-sbom.py > candidate/desktop.cdx.json
           cp apps/desktop/desktop-frontend.cdx.json candidate/frontend.cdx.json
           python3 release/candidate.py stage candidate "$REVISION"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Install and exercise both candidates
+      - name: Exercise the archived forge with the release CLI
+        run: |
+          image="sc-forge:$VERSION"
+          test "$(docker run --rm --network none "$image" --version)" = "sc-forge $VERSION"
+          test "$(docker compose -f crates/forge/docker/compose.yaml config --images)" = "$image"
+          bash crates/forge/docker/quickstart.sh rehearse "$image"
+          docker pull busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+          install -Dm755 candidate/sc-*-x86_64-unknown-linux-gnu "$RUNNER_TEMP/bin/sc"
+          PATH="$RUNNER_TEMP/bin:$PATH" python3 -B crates/forge/tests/agent_workflows.py --forge-image "$image"
+      - name: Install and exercise the CLI and desktop
         run: |
           bash release/smoke-cli.sh candidate/sc-*-x86_64-unknown-linux-gnu "$VERSION"
           test "$(dpkg-deb -f candidate/*.deb Version)" = "$VERSION"

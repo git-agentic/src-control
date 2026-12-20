@@ -17,6 +17,7 @@ class Verification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "download"
             root.mkdir()
+            self.assertEqual(candidate.BOMS["forge.cdx.json"], "sc-forge")
             for filename, name in candidate.BOMS.items():
                 (root / filename).write_text(json.dumps({
                     "bomFormat": "CycloneDX", "components": [{"name": "dependency"}],
@@ -26,6 +27,8 @@ class Verification(unittest.TestCase):
             cli.write_bytes(b"cli fixture")
             deb = root / f"src-control_{version}_amd64.deb"
             deb.write_bytes(b"desktop fixture")
+            forge = root / f"sc-forge-{version}-linux-amd64.tar.gz"
+            forge.write_bytes(b"forge image fixture")
             key = Path(tmp) / "fixture"
             allowed = Path(tmp) / "allowed"
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
@@ -45,7 +48,7 @@ class Verification(unittest.TestCase):
             run("sign", "--key", key)
             run("verify")
             run("verify", sha="0" * 40, failure="expected revision")
-            for artifact in [cli, deb, *(root / name for name in candidate.BOMS)]:
+            for artifact in [cli, deb, forge, *(root / name for name in candidate.BOMS)]:
                 original = artifact.read_bytes()
                 artifact.write_bytes(original + b" ")
                 run("verify", failure="checksum mismatch")

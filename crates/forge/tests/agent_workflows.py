@@ -1,26 +1,104 @@
-"""Run with the built sc and sc-forge on PATH and the pinned BusyBox image."""
+"""Requires sc on PATH, sc-forge on PATH or --forge-image TAG, and pinned BusyBox."""
+import argparse
+import contextlib
+import http.client
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import tempfile
+import time
 
 import recovery as fixture
 from recovery import run
 
 image = "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 check = Path(__file__).resolve().parents[1] / "ci/check.sh"
+
+
+@contextlib.contextmanager
+def serve(data, tag):
+    with contextlib.ExitStack() as cleanup:
+        admin = ["sc-forge"]
+        if tag:
+            network = run("docker", "network", "create", "sc-proof-" + secrets.token_hex(8))
+            cleanup.callback(run, "docker", "network", "rm", network)
+            container = run("docker", "create", "--pull=never", "--network", network,
+                            "-p", "127.0.0.1::3000", tag, "serve", "--data-dir", "/data",
+                            "--listen", "0.0.0.0:3000", "--behind-proxy", "--public-url", "http://127.0.0.1",
+                            "--max-transports-per-user", "1", "--admission-wait", "1", "--git-idle-timeout", "5",
+                            "--owner-storage-bytes", str(64 << 20))
+            cleanup.callback(run, "docker", "rm", "-fv", container)
+            admin = ["docker", "run", "--rm", "-i", "--network", "none", "--volumes-from", container, tag]
+        user = ["--data-dir", "/data" if tag else data, "--username", "siteadmin"]
+        run(*admin, "admin", "user", "create", *user, "--password-stdin",
+            "--email", "admin@example.invalid", "--admin", "--must-change-password=false",
+            input=secrets.token_hex(24) + "\n")
+        fixture.token = run(*admin, "admin", "user", "generate-access-token", *user, "--raw")
+        if not tag:
+            yield cleanup.enter_context(fixture.serve("sc-forge", data)), None
+            return
+        run("docker", "start", container)
+        port = int(run("docker", "port", container, "3000/tcp").split(":")[-1])
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                fixture.api(port, "/api/healthz")
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        yield port, container
+
+
+def check_limits(port):
+    fixture.api(port, "/api/v1/user/repos", "POST", {"name": "other", "auto_init": True})
+    auth = {"Authorization": "token " + fixture.token}
+    path = "/api/v1/repos/siteadmin/other/contents/"
+    body = {"content": "YQ==", "message": "add file"}
+    fixture.api(port, path + "before", "POST", body)
+    refs = "/siteadmin/other.git/info/refs?service=git-upload-pack"
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+        # 100 Continue means the server admitted the push and reserved its advertised bytes.
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as push:
+            push.request("POST", "/siteadmin/sample.git/git-receive-pack",
+                         headers={**auth, "Content-Type": "application/x-git-receive-pack-request",
+                                  "Expect": "100-continue", "Content-Length": str(60 << 20)})
+            with push.sock.makefile("rb") as stream:
+                assert stream.readline().startswith(b"HTTP/1.1 100 ")
+            conn.request("GET", refs, headers=auth)
+            busy = conn.getresponse()
+            assert busy.status == 503 and busy.getheader("Retry-After") == "5", busy.status
+            busy.read()
+            conn.request("POST", path + "during", json.dumps(body), {**auth, "Content-Type": "application/json"})
+            full = conn.getresponse()
+            assert full.status == 507, full.status
+            full.read()
+        # Disconnect detection can take until the idle deadline.
+        deadline = time.monotonic() + 10
+        while True:
+            conn.request("GET", refs, headers=auth)
+            response = conn.getresponse()
+            response.read()
+            if response.status == 200:
+                break
+            assert response.status == 503 and time.monotonic() < deadline, response.status
+    fixture.api(port, path + "after", "POST", body)
+    print("PASS per-user transport and per-owner storage admission across repositories")
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--forge-image")
+args = parser.parse_args()
 with tempfile.TemporaryDirectory() as tmp:
     data = Path(tmp) / "data"
-    user = ["--data-dir", data, "--username", "siteadmin"]
-    run("sc-forge", "admin", "user", "create", *user, "--password-stdin",
-        "--email", "admin@example.invalid", "--admin", "--must-change-password=false",
-        input=secrets.token_hex(24) + "\n")
-    fixture.token = run("sc-forge", "admin", "user", "generate-access-token", *user, "--raw")
-    with fixture.serve("sc-forge", data) as port:
+    with serve(data, args.forge_image) as (port, container):
         fixture.api(port, "/api/v1/user/repos", "POST",
                     {"name": "sample", "private": True, "auto_init": True, "default_branch": "main"})
+        if container:
+            check_limits(port)
         url = f"http://127.0.0.1:{port}/siteadmin/sample"
         mirror = Path(tmp) / "mirror"
         run("git", "clone", "-q", "--bare", url + ".git", mirror,
@@ -111,6 +189,8 @@ with tempfile.TemporaryDirectory() as tmp:
         sc("clone", remote, str(Path(tmp) / "reviewer"), "--allow-private-branches")
         assert tool("agent_push", "--allow-push")["manifest"] == (claim / "manifest").read_text()
         assert marker not in sc(*agent, "push")
+        if container:
+            run("docker", "cp", container + ":/data", data)
         for root in (work / ".sc", data):
             for path in root.rglob("*"):
                 if path.is_file():
