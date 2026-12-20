@@ -90,6 +90,52 @@ with tempfile.TemporaryDirectory() as tmp:
                 time.sleep(0.1)
             assert not containers(child.pid)
     sc("ws", "abandon")
+
+    # Guided jobs stay outside the checkout and never execute on creation.
+    home = Path(tmp) / "home"
+    env["HOME"] = str(home)
+    (home / ".sc").mkdir(parents=True)
+    (home / ".sc/identity").touch()
+    assert json.loads(sc("agent", "status")) == []
+    answers = f"{public}\n{IMAGE}\npayload\n\necho '{{}}'\nexit 7\n\n"
+    sc("agent", "start", data=answers[:-1], expected=1)
+    sc("agent", "--plan", repo / "unsafe.json", "start", data=answers, expected=1)
+    (home / ".sc/HEAD").touch()
+    sc("agent", "start", data=answers, expected=1)
+    (home / ".sc/HEAD").unlink()
+    created = json.loads(sc("agent", "start", data=answers))
+    listing = sc("agent", "status")
+    assert "exit 7" not in listing and "payload" not in listing
+    [pending] = json.loads(listing)
+    assert pending["batch"] == created["batch"] and pending["awaiting_execution_approval"]
+    guided = Path(pending["plan"])
+    assert guided.stat().st_mode & 0o077 == 0
+    private = ["agent", "--plan", guided]
+    retry = guided.parent / "retry.plan"
+    sc(*private, "retry", "2", "--out", retry, expected=1)
+    sc(*private, "run", expected=1)
+    sc(*private, "run", "--approve-plan", created["batch"])
+    [finished] = json.loads(sc("agent", "status", "--dir", guided.parent))
+    assert not finished["awaiting_execution_approval"]
+    assert [a["exit"] for a in finished["agents"]] == [0, 7]
+
+    # A sealed retry keeps the original grants but needs a new approval and branch.
+    fresh = json.loads(sc(*private, "retry", "2", "--out", retry))
+    (guided.parent / "link").symlink_to(retry)
+    (guided.parent / "README").write_text("unrelated file")
+    with (guided.parent / "large.json").open("wb") as unrelated:
+        unrelated.truncate(16 * 1024 * 1024 + 1)
+    plans = json.loads(sc("agent", "status", "--dir", guided.parent))
+    assert sorted(p["plan"] for p in plans) == sorted([str(guided), str(retry)])
+    assert fresh["proposal"] != created["proposal"]
+    before, after = json.loads(guided.read_text()), json.loads(retry.read_text())
+    before["agents"] = [before["agents"][1]]
+    before["run"] = before["private"]["proposal"] = fresh["proposal"]
+    assert before == after
+    attempt = ["agent", "--plan", retry, "run", "--approve-plan"]
+    sc(*attempt, created["batch"], expected=1)
+    assert json.loads(sc(*attempt, fresh["batch"]))["agents"][0]["exit"] == 7
+
     sc("switch", "main")
     sc("ws", "fork", "--agents", "1")
     sc(*box, "--", "test", "-f", "payload")
@@ -147,6 +193,24 @@ with tempfile.TemporaryDirectory() as tmp:
     result.write_bytes(result.with_name("2").read_bytes())
     sc(*agent, "accept", first["digest"], expected=1)
     result.write_bytes(original)
+    retry = Path(tmp) / "public-retry.json"
+    for slot in ("0", "1", "5", "7"):
+        sc(*agent, "retry", slot, "--out", retry, expected=1)
+    result.write_bytes(result.with_name("4").read_bytes())
+    sc(*agent, "retry", "1", "--out", retry, expected=1)
+    result.write_bytes(original)
+    invalid = json.loads(original)
+    invalid["execution"]["exit"] = 7
+    result.write_text(json.dumps(invalid))
+    sc(*agent, "retry", "1", "--out", retry, expected=1)
+    result.write_bytes(original)
+    sc(*agent, "retry", "3", "--out", Path(tmp) / "bad-output.json")
+    fresh = json.loads(sc(*agent, "retry", "4", "--out", retry))
+    attempt = ["agent", "--plan", retry, "run"]
+    sc(*attempt, expected=1)
+    sc(*attempt, "--approve-plan", status["batch"], expected=1)
+    retried = json.loads(sc(*attempt, "--approve-plan", fresh["batch"]))
+    assert [r["exit"] for r in retried["agents"]] == [7]
     sc(*agent, "accept", "0" * 64, expected=1)
     sc(*agent, "accept", flagged["digest"], expected=1)
     assert not (repo / ".sc/refs/heads" / ("agent-" + flagged["digest"])).exists()

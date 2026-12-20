@@ -142,6 +142,17 @@ button:focus-visible, [tabindex]:focus-visible {
 .proposal-summary code { margin-left: 6px; font-size: 12px; }
 .proposal-summary p { margin: 10px 0 0; }
 .titlebar .privacy-note { margin: 0; }
+.agent-watch { overflow: auto; padding: 6vh 24px; }
+.agent-watch > div { max-width: 720px; margin: auto; }
+.agent-watch h1 { margin: 0; font-size: 32px; font-variant-numeric: tabular-nums; }
+.agent-watch h2 { font-size: 18px; }
+.agent-watch ol { padding: 0; margin: 24px 0; border-top: 1px solid var(--line-strong); }
+.agent-watch li { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--line-strong); font-size: 15px; }
+.agent-watch li::before { content: ""; width: 9px; height: 9px; border: 1px solid var(--accent); border-radius: 50%; }
+.agent-watch li[data-finished="true"]::before { background: var(--accent); }
+.agent-watch strong { margin-left: auto; color: var(--accent); font-size: 14px; }
+.agent-watch p { line-height: 1.55; font-size: 15px; max-width: 72ch; }
+.agent-watch pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 16px; background: var(--panel); font-size: 14px; }
 
 @media (prefers-color-scheme: dark) {
   :root { --bg: #161816; --panel: #1d201e; --panel-muted: #191c1a; --ink: #e8ebe6; --muted: #9ba19a; --line: #2b302c; --line-strong: #383e39; --accent: #79ae9e; --accent-soft: #263b35; --danger: #e0877e; --focus: #8fc8b7; }

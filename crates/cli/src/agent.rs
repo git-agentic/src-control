@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use scl_core::ObjectId;
 use serde::{Deserialize, Serialize};
 mod plans;
+mod retry;
 mod review;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -12,13 +13,21 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 pub(crate) struct Args {
     /// Trusted operator JSON, kept outside the repository.
     #[arg(long)]
-    plan: PathBuf,
+    plan: Option<PathBuf>,
     #[command(subcommand)]
     action: Action,
 }
 
 #[derive(clap::Subcommand)]
 enum Action {
+    /// Walk through a private plan without executing it.
+    Start,
+    /// Prepare a fresh plan for one failed agent (one-based).
+    Retry {
+        agent: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Create a private plan. Repeat --job for parallel shell scripts.
     Setup(plans::Setup),
     /// Seal and push this plan to the opted-in origin without executing it.
@@ -38,7 +47,11 @@ enum Action {
     /// Send this locally generated sealed proposal to the opted-in sc+git origin.
     Push,
     /// Check completion and signatures without showing proposed content.
-    Status,
+    Status {
+        /// Discover plans in this private directory instead of the default.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Show replacements, differing edits to shared paths and approval digests.
     Review {
         /// Include original text for a local desktop comparison.
@@ -68,6 +81,8 @@ enum Action {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_approval: bool,
     run: String,
     base: String,
     signer: String,
@@ -123,14 +138,17 @@ impl Private {
 }
 
 impl Batch {
-    fn start(&self, approval: Option<&str>, token: Option<&Value>) -> Result<Value> {
-        if approval.is_some()
+    fn needs_approval(&self) -> bool {
+        self.plan.require_approval
             || self
                 .plan
                 .private
                 .as_ref()
                 .is_some_and(|p| p.require_approval)
-        {
+    }
+
+    fn start(&self, approval: Option<&str>, token: Option<&Value>) -> Result<Value> {
+        if self.needs_approval() || approval.is_some() {
             ensure!(
                 approval == Some(self.id.as_str()),
                 "inspect the plan and pass --approve-plan with its exact batch digest"
@@ -485,22 +503,36 @@ pub(crate) fn watch(path: PathBuf, once: bool) -> Result<()> {
 }
 
 pub(crate) fn run(args: Args) -> Result<()> {
-    let action = match args.action {
-        Action::Setup(setup) => return setup.save(&args.plan),
-        Action::Receive { proposal, digest } => {
-            return plans::receive(&args.plan, &proposal, &digest)
+    if let Action::Status { dir } = &args.action {
+        ensure!(
+            dir.is_none() || args.plan.is_none(),
+            "choose --plan or --dir"
+        );
+        if args.plan.is_none() {
+            return plans::list(dir.as_deref());
         }
+    }
+    if matches!(args.action, Action::Start) {
+        return plans::guided(args.plan);
+    }
+    let path = args
+        .plan
+        .context("provide --plan before the agent command")?;
+    let action = match args.action {
+        Action::Setup(setup) => return setup.save(&path),
+        Action::Receive { proposal, digest } => return plans::receive(&path, &proposal, &digest),
         other => other,
     };
-    let bytes = fs::read(args.plan)?;
+    let bytes = fs::read(path)?;
     let batch = load(&bytes)?;
     let value =
         match action {
-            Action::Setup(_) | Action::Receive { .. } => unreachable!(),
+            Action::Start | Action::Setup(_) | Action::Receive { .. } => unreachable!(),
+            Action::Retry { agent, out } => return batch.retry(agent, &out),
             Action::Share => batch.share(bytes)?,
             Action::Run { approve_plan } => batch.start(approve_plan.as_deref(), None)?,
             Action::Push => batch.push()?,
-            Action::Status => batch.inspect(false)?,
+            Action::Status { .. } => batch.inspect(false)?,
             Action::Review {
                 interactive: true, ..
             } => return review::interactive(&batch.compare()?),
