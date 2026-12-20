@@ -27,6 +27,8 @@ in-memory clones. The workspace implements the following capabilities.
 5. **Git hosting and storage** — `sc-forge` hosts bare Git repositories over
    smart HTTP (Phase 38). The [Compose quickstart](docs/FORGE-OPERATIONS.md#local-compose-quickstart)
    runs the verified Linux image on loopback and includes a backup and restore rehearsal.
+   The [browser dashboard](docs/FORGE-OPERATIONS.md#browser-dashboard) shows branches,
+   files, pull requests and live checks. Review and merge with a scoped token.
    Separately, `sc+git::` stores a native bucket remote
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.

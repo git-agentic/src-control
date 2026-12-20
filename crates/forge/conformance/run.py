@@ -664,7 +664,7 @@ class Ctx:
              retry_while=None, retry_s=90, no_retry=False, settle_keys=None, tags=(), strict_keys=()):
         full = ("/api/v1" + path) if api else path
         if "web" in tags and self.mode == "check" and not self.include_web and rec:
-            # Gitea web UI route (sc-forge has no web UI): keep the slot so exchange indexes stay aligned
+            # Keep Gitea-specific web route slots so exchange indexes stay aligned.
             self.web_skipped += 1
             self.push_ex({"kind": "http", "method": method, "path": self.np(full), "auth": as_, "status": 0,
                           "headers": {}, "tags": list(tags), "skipped": True})

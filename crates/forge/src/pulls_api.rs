@@ -484,6 +484,15 @@ fn text_response(body: Vec<u8>) -> Resp {
     }
 }
 
+/// Browser reviews and their diffs must refer to the same commit.
+pub(crate) fn stale(ctx: &Ctx, head: &str, base: &str) -> bool {
+    ctx.req.header("x-sc-head").is_some_and(|pin| pin != head)
+        || ctx
+            .req
+            .header("x-sc-base")
+            .is_some_and(|pin| crate::routes::percent_decode(pin).as_deref() != Some(base))
+}
+
 /// `GET /repos/{o}/{r}/pulls/{n}` and its `.diff` / `.patch` forms.
 pub fn get_pull(ctx: &mut Ctx) -> Resp {
     let a = match acc(ctx) {
@@ -506,7 +515,28 @@ pub fn get_pull(ctx: &mut Ctx) -> Resp {
         };
         match ext.as_deref() {
             None => match render(ctx, &a, &p) {
-                Ok(v) => Resp::json(200, &v),
+                Ok(v) => {
+                    use crate::scope::{allows, Cat, Level, Need};
+                    let can_write = |cat| {
+                        ctx.who
+                            .scopes
+                            .as_ref()
+                            .is_some_and(|scopes| allows(scopes, Need(cat, Level::Write)))
+                    };
+                    let mut actions = Vec::new();
+                    if can_write(Cat::Issue) {
+                        actions.push("comment");
+                    }
+                    if can_write(Cat::Repository) {
+                        if p.creator_id != ctx.who.user.id {
+                            actions.push("review");
+                        }
+                        if a.perm >= Perm::Write {
+                            actions.push("merge");
+                        }
+                    }
+                    Resp::json(200, &v).with("x-sc-actions", actions.join(","))
+                }
                 Err(r) => r,
             },
             Some(e) => {
@@ -515,6 +545,9 @@ pub fn get_pull(ctx: &mut Ctx) -> Resp {
                     Err(r) => return r,
                 };
                 let (git, d) = (&ctx.app.life.git, dir(ctx, &a));
+                if stale(ctx, &l.head_sha, &p.base_ref) {
+                    return error(&ctx.app.base, 409, "pull request changed");
+                }
                 let out = if e == "diff" {
                     gitobj::diff_text(git, &d, l.merge_base.as_deref(), &l.head_sha)
                 } else {

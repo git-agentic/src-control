@@ -15,7 +15,7 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
    npm inventories describe build inputs and can include unused dependencies.
 2. Require a successful run. Inspect the CLI checkout, independent residue and
    switch checks, browser CSP check, installed application picker checks,
-   Compose recovery and the encrypted workflow against the reloaded image.
+   Compose recovery, embedded forge UI checks and the encrypted workflow against the reloaded image.
    Download the **unsigned** artifact from that run to an empty directory.
    The separate provenance job issues and verifies GitHub build attestations
    for each staged file. The maintainer signature is still required for release.
@@ -91,9 +91,9 @@ After verification, use a disposable Linux amd64 Docker host with the
 [Compose prerequisites](../docs/FORGE-OPERATIONS.md#local-compose-quickstart),
 Git and OpenSSL. The commands pull the [pinned BusyBox image](../docs/adr/0062-isolated-agent-execution.md).
 Loading a Docker archive can replace an existing tag. Use a clean daemon
-and a separate tag for the previous verified image. For the first packaged
-forge, build that previous image from the v0.4.0 source. From the matching
-release checkout, set `PREVIOUS_IMAGE` to that local tag and run
+and load the previous verified forge archive (v0.5.0 for the v0.6.0 preview)
+under its original versioned tag. From the matching release checkout,
+set `PREVIOUS_IMAGE` to that previous tag and run
 
 ```bash
 set -eo pipefail
@@ -110,6 +110,9 @@ docker pull busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d346
 PATH="$bin:$PATH" python3 -B crates/forge/tests/agent_workflows.py --forge-image "$image"
 ```
 
+The rehearsal compares the served HTML, JavaScript and CSS with the matching
+checkout after upgrade, then restores the stopped backup into a new volume
+and starts the previous image on it.
 Record both image IDs, the version and revision, recovery and restart results,
 the 503 and 507 admission checks and encrypted collaboration results. The
 hosted job exercises restore with the same image. Require a separate upgrade

@@ -47,7 +47,7 @@ case ${1:-} in
         fi | admin create --password-stdin --email admin@example.invalid --admin --must-change-password=false
         start
         ;;
-    token) admin generate-access-token --token-name "${2:?token name required}" --scopes all --raw ;;
+    token) admin generate-access-token --token-name "${2:?token name required}" --scopes "${3-all}" --raw ;;
     up) start ;;
     stop) compose stop forge ;;
     backup)
@@ -69,5 +69,5 @@ case ${1:-} in
         inventory verify | diff -u "$src/refs" -
         ;;
     rehearse) exec bash "$dir/rehearse.sh" "${@:2}" ;;
-    *) echo "Usage: $0 bootstrap | token NAME | up | stop | backup DIR | restore DIR | rehearse IMAGE [PREVIOUS_IMAGE]" >&2; exit 1 ;;
+    *) echo "Usage: $0 bootstrap | token NAME [SCOPES] | up | stop | backup DIR | restore DIR | rehearse IMAGE [PREVIOUS_IMAGE]" >&2; exit 1 ;;
 esac

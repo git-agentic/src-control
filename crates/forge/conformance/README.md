@@ -125,7 +125,7 @@ no longer hits (a different error text is a failure too; the same text is accept
 ### Web UI exchanges
 
 Calls tagged `web` hit Gitea's web UI routes (for example `GET /acme/{repo}` answering `303` to the login
-page). sc-forge has no web UI, so `check` skips them by default and prints how many it skipped; the slot is
+page). The sc-forge dashboard uses different routes, so `check` skips them by default and prints how many it skipped. The slot is
 kept so exchange indexes stay aligned. `check --include-web` runs them for real-Gitea comparisons. The skip
 is by tag (`tags=["web"]` in the scenario, `"tags": ["web"]` in the fixture); a scenario and fixture that
 disagree about the tag fail. `record` always runs and records them, and `diff` compares them like any other

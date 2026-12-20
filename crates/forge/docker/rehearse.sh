@@ -35,6 +35,11 @@ tip=$(git -C "$work/before" rev-parse HEAD)
 
 quick backup "$work/backup"
 quick up
+# Check the upgraded image against the matching checkout, even when the previous image had no UI.
+curl --noproxy '*' -fsS "$base/" | cmp "$dir/../ui/index.html" -
+for asset in ui.js ui.css; do
+    curl --noproxy '*' -fsS "$base/$asset" | cmp "$dir/../ui/$asset" -
+done
 git_http -C "$work/before" push -q origin HEAD:refs/heads/probe
 quick stop
 quick up

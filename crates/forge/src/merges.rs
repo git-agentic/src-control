@@ -574,6 +574,9 @@ fn attempt_loop(
             (Ok(_), Ok(_)) => return missing(ctx),
             (Err(r), _) | (_, Err(r)) => return r,
         };
+        if crate::pulls_api::stale(ctx, &head_oid, &p.base_ref) {
+            return error(&ctx.app.base, 409, "pull request changed");
+        }
         if want_head.is_some_and(|w| !w.eq_ignore_ascii_case(&head_oid)) {
             return stale_head(ctx);
         }

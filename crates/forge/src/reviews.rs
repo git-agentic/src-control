@@ -202,7 +202,12 @@ pub fn create_review(ctx: &mut Ctx) -> Resp {
     let Some(n) = number(ctx.param("n")) else {
         return missing(ctx);
     };
-    let p = match pull_of(ctx, &a, n) {
+    // Serialize the target check and insert with PR retargeting and merges.
+    crate::pulls_api::gated(ctx, &a, || create_review_locked(ctx, &a, n))
+}
+
+fn create_review_locked(ctx: &Ctx, a: &Access, n: i64) -> Resp {
+    let p = match pull_of(ctx, a, n) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -253,15 +258,13 @@ pub fn create_review(ctx: &mut Ctx) -> Resp {
         Ok(_) => {}
         Err(e) => return ctx.app.internal(&e),
     }
-    // Git runs under the shared lifecycle lock, so a delete in flight answers 404, not a git error.
-    let commit_id = match ctx.app.life.with_read(ctx.conn, a.repo.id, || {
-        crate::pulls_api::head_of(ctx, &a, &p)
-    }) {
-        Ok(Some(Ok(h))) => h,
-        Ok(Some(Err(r))) => return r,
-        Ok(None) => return missing(ctx),
-        Err(e) => return ctx.app.internal(&e),
+    let commit_id = match crate::pulls_api::head_of(ctx, a, &p) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
+    if crate::pulls_api::stale(ctx, &commit_id, &p.base_ref) {
+        return error(&ctx.app.base, 409, "pull request changed");
+    }
     let official = a.perm >= Perm::Write && decides(state);
     let t = now();
     if let Err(e) = ctx.conn.execute(
@@ -279,7 +282,7 @@ pub fn create_review(ctx: &mut Ctx) -> Resp {
     let Some(r) = all.iter().find(|r| r.id == id) else {
         return ctx.app.internal(&"review vanished");
     };
-    match review_json(ctx, &a, n, r, &all, true) {
+    match review_json(ctx, a, n, r, &all, true) {
         Ok(v) => Resp::json(200, &v),
         Err(r) => r,
     }

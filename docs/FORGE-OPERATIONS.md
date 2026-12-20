@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.5.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.5.0
+docker load -i "$DIR/sc-forge-0.6.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.6.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -32,6 +32,33 @@ network can reach it. Keep the network private. For remote use, follow
 the port and keep the same setting across commands. `SC_FORGE_PROJECT`
 defaults to `sc-forge` and determines the named data volume. A different
 project selects a different generation.
+
+### Browser dashboard
+
+Open [the local forge](http://127.0.0.1:3000/) in a trusted browser after
+bootstrap. Use a dedicated origin and HTTPS for remote access. The browser
+needs a scoped access token. For the disposable Compose account, capture
+the output of one of these commands privately.
+
+```bash
+bash "$forge" token browser-read read:repository,read:issue
+bash "$forge" token browser-write write:repository,write:issue
+```
+
+Paste the token into **Access token** and sign in. Reloading or signing out
+clears the tab's token. It remains valid on the server until revoked.
+Search for a repository, select a branch or commit to browse files, or open a
+pull request. The activity panel replays the ten most recent events and follows
+new ones. Checks on the open pull update live. Refresh for new comments,
+reviews or commits. A changed head requires a fresh review of the diff.
+Merge creates a merge commit and the server applies branch protection.
+The UI shows up to 50 entries per review, comment or check section.
+Use the local client for private history and sealed proposals.
+
+To exercise the UI against a disposable server, put the matching `sc-forge`
+on PATH and install Python Playwright and its Chromium browser in a test
+environment. Run `python3 crates/forge/ui/smoke.py /tmp/forge-shots` from
+the matching checkout.
 
 ### Compose backup and upgrade
 
@@ -66,7 +93,7 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
-`bash "$forge" rehearse sc-forge:0.5.0 PREVIOUS_IMAGE`. Omit the previous
+`bash "$forge" rehearse sc-forge:0.6.0 PREVIOUS_IMAGE`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
