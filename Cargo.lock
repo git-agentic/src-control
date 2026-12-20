@@ -5316,7 +5316,7 @@ dependencies = [
 
 [[package]]
 name = "scl-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5333,7 +5333,7 @@ dependencies = [
 
 [[package]]
 name = "scl-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "hex",
@@ -5345,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "scl-crypto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -5364,7 +5364,7 @@ dependencies = [
 
 [[package]]
 name = "scl-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "scl-core",
  "scl-crypto",
@@ -5378,7 +5378,7 @@ dependencies = [
 
 [[package]]
 name = "scl-forge"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5398,7 +5398,7 @@ dependencies = [
 
 [[package]]
 name = "scl-gitio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "gix",
@@ -5408,7 +5408,7 @@ dependencies = [
 
 [[package]]
 name = "scl-objio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -5420,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "scl-repo"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "hex",
@@ -5438,7 +5438,7 @@ dependencies = [
 
 [[package]]
 name = "scl-tlsio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "rcgen",
@@ -5451,7 +5451,7 @@ dependencies = [
 
 [[package]]
 name = "scl-vfs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "scl-core",
  "thiserror 2.0.21",

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sc-forge · Source control</title>
+<link rel="stylesheet" href="/ui.css">
+<script type="module" src="/ui.js"></script>
+<header>
+  <div class="brand">
+    <svg aria-hidden="true" viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.5">
+      <path d="M8 9v14m0-4c0-7 16 0 16-10"/><circle cx="8" cy="6" r="3"/><circle cx="24" cy="6" r="3"/><circle cx="8" cy="26" r="3"/>
+    </svg>
+    sc-forge
+  </div>
+  <button id="out" hidden>Sign out</button>
+</header>
+<main>
+  <div id="error" role="alert"></div>
+  <form id="login" autocomplete="off">
+    <small>SELF-HOSTED FORGE</small>
+    <h1>Open your workspace</h1>
+    <p>Browse code, review changes and follow checks on this server.</p>
+    <label>Access token
+      <input id="token" type="password" required autocomplete="off" spellcheck="false">
+    </label>
+    <button class="primary">Sign in</button>
+    <details><summary>Which token should I use?</summary>
+      <p>Ask your operator for a token with <code>read:repository</code> and <code>read:issue</code>. Use the matching write scopes to review, merge or comment.</p>
+      <p>The token stays in this tab until you reload or sign out. Never enter a private key.</p>
+    </details>
+  </form>
+  <div id="workspace" hidden>
+    <nav aria-label="Workspace"></nav>
+    <div class="layout">
+      <section id="view" tabindex="-1"></section>
+      <aside hidden>
+        <h2>Activity</h2>
+        <small id="live" role="status"></small>
+        <div id="events"></div>
+      </aside>
+    </div>
+  </div>
+</main>
+</html>

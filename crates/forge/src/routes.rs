@@ -814,6 +814,27 @@ fn resolve_repo(
 /// Handle one request end to end. Blocking (SQLite, Argon2): the server runs it
 /// on a blocking thread.
 pub fn dispatch(app: &App, req: &Req) -> Resp {
+    // Public, embedded assets only. All repository data still goes through ROUTES.
+    if req.method == "GET" {
+        let asset = match req.path.as_str() {
+            "/" => Some(("text/html", include_str!("../ui/index.html"))),
+            "/ui.css" => Some(("text/css", include_str!("../ui/ui.css"))),
+            "/ui.js" => Some(("text/javascript", include_str!("../ui/ui.js"))),
+            _ => None,
+        };
+        if let Some((mime, body)) = asset {
+            return Resp {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+                ..Resp::no_content()
+            }
+            .with("content-type", format!("{mime}; charset=utf-8"))
+            .with("cache-control", "no-store".into())
+            .with("x-content-type-options", "nosniff".into())
+            .with("referrer-policy", "no-referrer".into())
+            .with("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into());
+        }
+    }
     if req.method == "GET" && matches!(req.path.as_str(), "/api/healthz" | "/healthz") {
         return healthz(app);
     }

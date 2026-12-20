@@ -1,6 +1,6 @@
 # ADR-0058: sc-forge, a Gitea-compatible Git forge
 
-- **Status:** Accepted (2026-10-25)
+- **Status:** Accepted (2026-10-25). [ADR-0067](0067-forge-browser.md) adds a browser UI.
 - **Date:** 2026-10-22
 - **Phase:** 38
 - **Builds on:** ADR-0028 (hosted Git through system `git`), ADR-0040 (bearer

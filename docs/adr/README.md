@@ -77,6 +77,7 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0064](0064-private-agent-proposals.md) | Review sealed agent proposals locally | Accepted | 44 |
 | [0065](0065-agent-review-workflow.md) | Share a plan and review local comparisons | Accepted | 45 |
 | [0066](0066-guided-agent-workflow.md) | Guide local agent work and retry one failed job | Accepted | 46 |
+| [0067](0067-forge-browser.md) | Bundle a scoped browser dashboard with the forge | Accepted | 49 |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,
