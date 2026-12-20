@@ -209,15 +209,17 @@ pub enum BucketScheme {
     S3,
     /// `sc+git::<git-url>` — `refs/sc/*` inside any Git repository.
     Git,
+    /// Native WAL hosted alongside Git in a private sc-forge repository.
+    Forge,
 }
 
 /// Whether `url` belongs to the bucket transport: `sc+wal://`, `sc+s3://`, or
-/// anything under the reserved `sc+git:` prefix. The prefix is reserved on
+/// anything under the reserved `sc+git:` or `sc+forge:` prefix. The prefix is reserved on
 /// purpose: a near miss such as `sc+git:/x` is routed here, where
 /// [`BucketUrl::parse`] refuses it, instead of falling through to a local path
 /// or the Git mirror bridge.
 pub fn is_bucket_url(url: &str) -> bool {
-    url.starts_with("sc+wal://") || url.starts_with("sc+s3://") || is_git_bucket_url(url)
+    url.starts_with("sc+wal://") || url.starts_with("sc+s3://") || is_hosted_bucket_url(url)
 }
 
 /// Whether `url` is under the reserved `sc+git:` prefix (valid or not),
@@ -229,19 +231,34 @@ pub fn is_git_bucket_url(url: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(b"sc+git:"))
 }
 
-/// The private-branch gate for `sc+git::` remotes (ADR-0044 reason 4, reversed
-/// only under this opt-in): a private branch published to a Git host exposes
+/// Hosted stores expose branch metadata to every repository reader.
+pub fn is_hosted_bucket_url(url: &str) -> bool {
+    is_git_bucket_url(url) || is_forge_bucket_url(url)
+}
+
+fn is_forge_bucket_url(url: &str) -> bool {
+    url.get(..9)
+        .is_some_and(|s| s.eq_ignore_ascii_case("sc+forge:"))
+}
+
+/// The private-branch gate for hosted remotes (ADR-0044 reason 4, reversed
+/// only under this opt-in): a private branch published to a host exposes
 /// its name, recipient ids and sizes to every reader of the repository, and the
 /// ciphertext stays there for good. Pure, so it runs before any bucket I/O.
 /// Remotes of any other kind are unaffected. The URL is shown redacted.
 pub fn check_private_push_allowed(url: &str, allowed: bool, branch: &str) -> Result<()> {
-    if allowed || !is_git_bucket_url(url) {
+    if allowed || !is_hosted_bucket_url(url) {
         return Ok(());
     }
+    let host = if is_git_bucket_url(url) {
+        "Git"
+    } else {
+        "forge"
+    };
     Err(Error::InvalidArgument(format!(
-        "branch {branch} is private and this remote is a Git repository ({}): pushing it \
+        "branch {branch} is private and this remote is a {host} repository ({}): pushing it \
          makes the branch name, recipient ids and sizes readable by everyone who can read the \
-         Git repository, and the ciphertext stays there after any later revoke. Nothing was \
+         {host} repository, and the ciphertext stays there after any later revoke. Nothing was \
          uploaded. To accept that for an existing remote, run \
          `sc remote set <name> --allow-private-branches` (new remotes: `sc remote add <name> \
          <url> --allow-private-branches` or `sc clone <url> <dst> --allow-private-branches`)",
@@ -250,7 +267,7 @@ pub fn check_private_push_allowed(url: &str, allowed: bool, branch: &str) -> Res
 }
 
 /// A parsed `sc+wal://<dir>`, `sc+s3://<bucket>/<prefix…>` or
-/// `sc+git::<git-url>` remote URL.
+/// hosted (`sc+git::` or `sc+forge::`) remote URL.
 /// `sc+wal` treats everything after the scheme as a directory path (so
 /// `sc+wal:///abs/path` and `sc+wal://rel/path` both work); `sc+s3` splits
 /// the first path component off as the bucket name and keeps the remainder
@@ -269,6 +286,17 @@ impl BucketUrl {
     /// embedded CR/LF, which would otherwise smuggle extra "lines" into
     /// anything that later logs or shells out with the raw URL.
     pub fn parse(url: &str) -> Result<BucketUrl> {
+        if is_forge_bucket_url(url) {
+            let inner = url.strip_prefix("sc+forge::").ok_or_else(|| {
+                Error::InvalidArgument("expected sc+forge::https://host/owner/repo".into())
+            })?;
+            scl_objio::forge_api(inner).map_err(|e| Error::InvalidArgument(e.to_string()))?;
+            return Ok(BucketUrl {
+                scheme: BucketScheme::Forge,
+                bucket: inner.into(),
+                prefix: String::new(),
+            });
+        }
         // Every message shows the URL redacted: it can carry credentials.
         let shown = scl_objio::redact(url);
         if url.chars().any(|c| c == '\r' || c == '\n') {
@@ -317,7 +345,7 @@ impl BucketUrl {
                     prefix: prefix.trim_matches('/').to_string(),
                 }
             }
-            BucketScheme::Git => unreachable!("handled above"),
+            BucketScheme::Git | BucketScheme::Forge => unreachable!("handled above"),
         })
     }
 }
@@ -326,7 +354,7 @@ impl BucketTransport {
     /// Open the right bucket backend for a bucket URL (`sc+wal://` opens a
     /// local-directory test/demo backend, `sc+s3://` opens the real
     /// S3-compatible backend, `sc+git::` stores `refs/sc/*` in a Git
-    /// repository), then wrap it as a `Transport` the same way
+    /// repository, `sc+forge::` uses the forge REST API), then wrap it as a `Transport` the same way
     /// [`BucketTransport::from_bucket`] does.
     pub fn open(url: &str) -> Result<BucketTransport> {
         let parsed = BucketUrl::parse(url)?;
@@ -335,6 +363,7 @@ impl BucketTransport {
             BucketScheme::S3 => {
                 Box::new(scl_objio::S3Bucket::open(&parsed.bucket, &parsed.prefix)?)
             }
+            BucketScheme::Forge => Box::new(scl_objio::ForgeBucket::open(&parsed.bucket)?),
             BucketScheme::Git => Box::new(scl_objio::GitBucket::open(&parsed.bucket)?),
         };
         BucketTransport::build(bucket, parsed.scheme == BucketScheme::Git)
@@ -355,6 +384,11 @@ impl BucketTransport {
         allow_private_branches: bool,
     ) -> Result<BucketTransport> {
         let parsed = BucketUrl::parse(url)?;
+        if parsed.scheme == BucketScheme::Forge {
+            return Err(Error::InvalidArgument(
+                "sc+forge:: does not support serve --store".into(),
+            ));
+        }
         if parsed.scheme != BucketScheme::Git {
             return Self::open(url);
         }
@@ -712,7 +746,7 @@ impl BucketTransport {
     /// bytes, so two callers who happen to pack the identical object set
     /// converge on the same key. `put_new`'s "key already exists" outcome is
     /// success here, not a conflict — identical content, nothing to redo.
-    fn upload_pack(&self, objects: &[(ObjectId, Vec<u8>)]) -> Result<(String, Vec<ObjectId>)> {
+    fn upload_pack(&self, objects: &[(ObjectId, Vec<u8>)]) -> Result<String> {
         let (pack, idx) = scl_core::pack::build_pack(objects)?;
         let hash = hex::encode(blake3::hash(&pack).as_bytes());
         // One batch (one push on a Git carrier). `false` = already present.
@@ -720,7 +754,35 @@ impl BucketTransport {
             (pack_key(&hash).as_str(), pack.as_slice()),
             (idx_key(&hash).as_str(), idx.as_slice()),
         ])?;
-        Ok((hash, objects.iter().map(|(id, _)| *id).collect()))
+        Ok(hash)
+    }
+
+    /// The forge or its proxy can impose a smaller limit than the client.
+    /// Split only on a size refusal and stage nothing until every part lands.
+    fn upload_pending(&self, objects: &[(ObjectId, Vec<u8>)]) -> Result<()> {
+        let mut todo = vec![objects];
+        let mut hashes = Vec::new();
+        while let Some(part) = todo.pop() {
+            match self.upload_pack(part) {
+                Ok(hash) => hashes.push(hash),
+                Err(Error::ObjIo(scl_objio::Error::TooLarge)) if part.len() > 1 => {
+                    let (left, right) = part.split_at(part.len() / 2);
+                    todo.extend([right, left]);
+                }
+                Err(Error::ObjIo(scl_objio::Error::TooLarge)) if part.len() == 1 => {
+                    return Err(Error::InvalidArgument(format!(
+                        "single object {} exceeds the native forge upload limit (maximum 64 MiB packed)", part[0].0
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut pending = self.pending_packs.borrow_mut();
+        if pending.len() + hashes.len() > MAX_LIST {
+            return Err(Error::Wal("too many packs for one push".into()));
+        }
+        pending.extend(hashes);
+        Ok(())
     }
 
     /// Pack and upload everything `put_object` has staged since the last
@@ -735,11 +797,8 @@ impl BucketTransport {
         // 5xx, auth), put the objects back rather than dropping them — a
         // caller that retries `update_ref` must still see them staged, or
         // they'd be silently lost (CLAUDE.md: never silently drop data).
-        match self.upload_pack(&staged) {
-            Ok((hash, _)) => {
-                self.pending_packs.borrow_mut().push(hash);
-                Ok(())
-            }
+        match self.upload_pending(&staged) {
+            Ok(()) => Ok(()),
             Err(e) => {
                 *self.staged.borrow_mut() = staged;
                 Err(e)
@@ -1077,8 +1136,8 @@ impl Transport for BucketTransport {
             return Err(Self::sealed_refusal());
         }
         parsed?;
-        let (hash, ids) = self.upload_pack(&objects)?;
-        self.pending_packs.borrow_mut().push(hash);
+        self.upload_pending(&objects)?;
+        let ids = objects.into_iter().map(|(id, _)| id).collect();
         // Only after the upload: a failed one must not leave ids that no pack holds.
         self.pending_objects.borrow_mut().extend(received);
         Ok(ids)

@@ -78,6 +78,7 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0065](0065-agent-review-workflow.md) | Share a plan and review local comparisons | Accepted | 45 |
 | [0066](0066-guided-agent-workflow.md) | Guide local agent work and retry one failed job | Accepted | 46 |
 | [0067](0067-forge-browser.md) | Bundle a scoped browser dashboard with the forge | Accepted | 49 |
+| [0068](0068-native-forge.md) | Native collaboration on sc-forge | Accepted | 50 |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,

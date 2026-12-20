@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.6.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.6.0
+docker load -i "$DIR/sc-forge-0.7.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.7.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,7 +93,7 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
-`bash "$forge" rehearse sc-forge:0.6.0 PREVIOUS_IMAGE`. Omit the previous
+`bash "$forge" rehearse sc-forge:0.7.0 PREVIOUS_IMAGE`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -134,6 +134,44 @@ sc-forge admin repo set-pull-floor --data-dir /data --owner <org> --name <repo> 
 Schema 6 added `pull_floor`. This build upgrades to schema 7 for repository events.
 Take a stopped backup before upgrading. An older binary refuses the upgraded directory.
 
+## Native collaboration
+
+Create a private forge repository first. Install curl 8.3 or newer on the
+client. Supply `SC_FORGE_TOKEN` through the environment with
+`write:repository` for push or `read:repository` for clone and fetch.
+Set the exact repository URL independently of the checkout. Use HTTPS
+except for a local `http://127.0.0.1:PORT` instance.
+
+```sh
+export SC_FORGE_REPO=https://git.example.com/team/project
+# In an existing sc repository with a committed main branch
+sc remote add hosted "sc+forge::$SC_FORGE_REPO"
+sc push hosted
+# Only if all readers may see branch names, recipient IDs and sizes
+sc remote set hosted --allow-private-branches
+# Push again after switching to the private branch
+
+# On another client with its own token and identity
+sc clone "sc+forge::$SC_FORGE_REPO" project
+cd project
+sc fetch origin
+```
+
+Public content remains visible to all readers. Only recipients can
+decrypt sealed data. Keep identities on clients. Grant write access
+only to trusted publishers. Git policy and the browser apply to the
+separate Git history. Use the same native URL on every client.
+
+The REST body limit defaults to 1 MiB **per WAL object, including a
+whole pack**. The client splits an oversized pack automatically. If a
+single packed object exceeds the limit, size the proxy and `--max-body-bytes`
+together, up to 64 MiB per native object. Raising the REST limit also
+increases memory exposure on other routes. A 413 means the upload is
+too large. Retry a 503 after other requests finish. Monitor owner quota
+and disk space. Interrupted uploads can leave orphans and native
+compaction is unavailable. Use stopped volume backups. See
+[ADR-0068](adr/0068-native-forge.md).
+
 ## Agent workflows
 
 Install `sc` and curl on the client. Set `SC_FORGE_REPO=https://git.example.com/team/project`
@@ -156,8 +194,8 @@ pulls, a single pull, combined status and the local private tip. Use
 private verdicts. For retention, replay and HTTP routes see
 [ADR-0061](adr/0061-forge-agent-workflows.md).
 
-For private review, clone the same repository via `sc+git::` with Git credentials
-configured separately. Switch to the private branch with the reviewer's identity
+For private review, clone via the publisher's transport, either `sc+forge::`
+or `sc+git::` with separate Git credentials. Switch to the private branch with the reviewer's identity
 (`SC_IDENTITY`). Record the ID from `sc forge private_tip` before reviewing
 the local files and history. Submit that saved ID with
 `sc forge private_review '{"tip":"<64 hex digits>","state":"approve"}'`.

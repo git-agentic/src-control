@@ -12,34 +12,8 @@ fn request(path: &str, body: Option<Value>) -> Result<Value> {
         token.len() == 40 && token.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid forge token"
     );
-    let (origin, project) = repo
-        .split_once("://")
-        .and_then(|(scheme, rest)| {
-            let (host, project) = rest.split_once('/')?;
-            if host.is_empty()
-                || !host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-            {
-                return None;
-            }
-            Some((format!("{scheme}://{host}"), project))
-        })
-        .context("expected forge repository URL")?;
-    let local = origin
-        .strip_prefix("http://127.0.0.1:")
-        .is_some_and(|p| p.parse::<u16>().is_ok());
-    ensure!(
-        local || origin.starts_with("https://"),
-        "HTTPS required except on 127.0.0.1:PORT"
-    );
-    ensure!(
-        project.split('/').count() == 2
-            && project.split('/').all(|s| !matches!(s, "" | "." | "..")
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
-        "expected owner/repo"
-    );
+    let api = scl_repo::forge_api(&repo)?;
+    let local = api.starts_with("http://");
     // No curlrc, redirect following, URL globbing or credentials in argv.
     let mut cmd = Command::new("curl");
     cmd.env_remove("SC_FORGE_TOKEN").args([
@@ -70,7 +44,7 @@ fn request(path: &str, body: Option<Value>) -> Result<Value> {
         ]);
     }
     let mut child = cmd
-        .arg(format!("{origin}/api/v1/repos/{project}/{path}"))
+        .arg(format!("{api}/{path}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

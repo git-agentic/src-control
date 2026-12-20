@@ -185,7 +185,7 @@ cargo run --bin sc -- watch --plan <plan.json> [--once]
 cargo run --bin sc -- agent --plan <plan.json> status
 cargo run --bin sc -- agent --plan <plan.json> review [--interactive | --compare]
 cargo run --bin sc -- agent --plan <plan.json> accept <reviewed-digest>
-# Private plans only, opted-in sc+git origin. See docs/adr/0064-private-agent-proposals.md.
+# Private plans only, opted-in sc+git or sc+forge origin. See docs/adr/0064-private-agent-proposals.md.
 cargo run --bin sc -- agent --plan <plan.json> push
 cargo run --bin sc -- agent --plan <plan.json> mcp [--allow-run --approve-plan <batch>] [--allow-push] [--approve <reviewed-digest>]
 # Private branch, trusted agents only. Repeat the active identity's ID once per agent.
@@ -431,6 +431,9 @@ cargo run --bin sc -- remote add <name> sc+s3://<bucket>/<prefix>   # same, on a
                                               # content stays ciphertext); `clone --filter` is
                                               # refused; signatures, transcripts and drop
                                               # tombstones travel like on any native remote (#229)
+cargo run --bin sc -- remote add <name> "sc+forge::$SC_FORGE_REPO" [--allow-private-branches]
+                                              # Native push/clone/fetch, curl >=8.3, SC_FORGE_TOKEN.
+                                              # See docs/FORGE-OPERATIONS.md for limits and scopes.
 cargo run --bin sc -- remote add <name> sc+git::<git-url> [--allow-private-branches]
                                               # bucket remote stored INSIDE a Git repository as
                                               # refs/sc/* (P39, ADR-0060); <git-url> is https://,

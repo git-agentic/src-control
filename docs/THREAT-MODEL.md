@@ -723,6 +723,19 @@ too, not just the src-control-side metadata.
   the `MAX_OBJECT_SIZE` guards, so this costs bandwidth and CPU, not memory
   beyond one pack body.
 
+## Native forge stores (`sc+forge::`) — ADR-0068
+
+The client requires the configured URL to match an independently supplied
+`SC_FORGE_REPO` before using `SC_FORGE_TOKEN`. Use a trusted HTTPS origin
+and protect the environment, client and curl installation. Never derive the
+token destination from an untrusted checkout. The loopback HTTP exception
+assumes a trusted local server. A forge reader can see public files, branch
+names, sizes, recipient IDs and ciphertext even after revocation. Private
+pushes require explicit opt-in. The server and backups need no private
+identity. Writers can corrupt or rewind history, bypass Git-only policy and
+consume storage. Trust publishers, check provenance locally and keep
+independent backups. See [ADR-0068](adr/0068-native-forge.md).
+
 ## Git-carried bucket remotes (`sc+git::`) — ADR-0060
 
 The bucket model above applies unchanged, with the Git repository as the bucket and

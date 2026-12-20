@@ -36,8 +36,10 @@ def serve(data, tag):
             "--email", "admin@example.invalid", "--admin", "--must-change-password=false",
             input=secrets.token_hex(24) + "\n")
         fixture.token = run(*admin, "admin", "user", "generate-access-token", *user, "--raw")
+        reader = run(*admin, "admin", "user", "generate-access-token", *user, "--raw",
+                     "--token-name", "reader", "--scopes", "read:repository")
         if not tag:
-            yield cleanup.enter_context(fixture.serve("sc-forge", data)), None
+            yield cleanup.enter_context(fixture.serve("sc-forge", data)), None, reader
             return
         run("docker", "start", container)
         port = int(run("docker", "port", container, "3000/tcp").split(":")[-1])
@@ -50,7 +52,7 @@ def serve(data, tag):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.1)
-        yield port, container
+        yield port, container, reader
 
 
 def check_limits(port):
@@ -89,12 +91,110 @@ def check_limits(port):
     print("PASS per-user transport and per-owner storage admission across repositories")
 
 
+def check_native(root, port, env, reader, alice, bob):
+    source, peer, outsider = root / "native", root / "peer", root / "uninvited"
+    source.mkdir()
+    url = "sc+forge::" + env["SC_FORGE_REPO"]
+    read_env = dict(env, SC_FORGE_TOKEN=reader, SC_IDENTITY=str(root / "bob"))
+    other_env = dict(read_env, SC_IDENTITY=str(root / "other"))
+    other_env.pop("API_TOKEN", None)
+
+    def request(expected, key="manifest", body=None, token=fixture.token, query=""):
+        path = "/api/v1/repos/siteadmin/sample/sc/native/" + key.encode().hex() + query
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+            conn.request("GET" if body is None else "PUT", path, body,
+                         {"Authorization": "token " + token} if token else {})
+            response = conn.getresponse()
+            raw = response.read()
+            assert response.status == expected, (key, response.status)
+            return raw
+
+    def write(*args):
+        return run("sc", *args, cwd=source, env=env)
+
+    def read(*args):
+        return run("sc", *args, cwd=peer, env=read_env)
+
+    # Together these incompressible files exceed the default 1 MiB request limit.
+    public = secrets.token_bytes(600_000)
+    second = secrets.token_bytes(600_000)
+    protected, secret, private = (secrets.token_hex(12) for _ in range(3))
+    write("init")
+    (source / ".sc/recipients.toml").write_text(f'[recipients]\nalice = "{alice}"\nbob = "{bob}"\n')
+    write("protect", "config/", "--to", "alice,bob")
+    (source / "config").mkdir()
+    (source / "config/settings").write_text(protected)
+    (source / "public.bin").write_bytes(public)
+    (source / "second.bin").write_bytes(second)
+    write("secret", "add", "API_TOKEN", "--to", "bob", "--value", secret)
+    write("commit", "-m", "protected")
+    write("remote", "add", "origin", url)
+    mismatch = subprocess.run(["sc", "push", "origin"], cwd=source,
+                              env=dict(env, SC_FORGE_REPO=env["SC_FORGE_REPO"] + "-other"),
+                              capture_output=True, timeout=15)
+    assert mismatch.returncode and b"SC_FORGE_REPO" in mismatch.stderr
+    request(204)
+    write("push", "origin")
+    original = request(200, token=reader)
+    assert original.startswith(b"SCWM")
+    compact = subprocess.run(["sc", "remote", "compact", "origin"], cwd=source, env=env,
+                             capture_output=True, timeout=15)
+    assert compact.returncode and b"do not support compaction" in compact.stderr
+    request(403, token=None)
+    request(403, body=b"refused", token=reader)
+    request(400, key="../config", body=b"refused")
+    request(400, key="log/00000000000000000001", body=b"refused", query="?expected=" + "0"*64)
+    request(413, body=b"x" * ((1 << 20) + 1))
+    request(412, body=b"refused")
+    request(412, body=b"refused", query="?expected=" + "0"*64)
+    write("branch", "sealed", "--private", "--to", "bob")
+    write("switch", "sealed")
+    (source / "payload").write_text(private)
+    write("commit", "-m", "sealed")
+    blocked = subprocess.run(["sc", "push", "origin"], cwd=source, env=env,
+                             capture_output=True, timeout=15)
+    assert blocked.returncode and b"--allow-private-branches" in blocked.stderr
+    assert request(200) == original
+    write("remote", "set", "origin", "--allow-private-branches")
+    write("push", "origin")
+    assert request(200) != original
+    run("sc", "clone", url, peer, cwd=root, env=read_env)
+    read("switch", "main")
+    assert (peer / "config/settings").read_text() == protected
+    assert read("run", "--", "sh", "-c", 'printf %s "$API_TOKEN"') == secret
+    read("switch", "sealed")
+    assert (peer / "payload").read_text() == private
+    (source / "payload").write_text(private + " updated")
+    write("commit", "-m", "update")
+    tip = write("push", "origin").split()[-1]
+    assert "origin/sealed -> " + tip in read("fetch", "origin")
+    assert (peer / "payload").read_text() == private
+    run("sc", "clone", url, outsider, cwd=root, env=other_env)
+    assert "sealed (private, no access)" in run("sc", "branch", "list", cwd=outsider, env=other_env)
+    assert (outsider / "public.bin").read_bytes() == public
+    assert (outsider / "second.bin").read_bytes() == second
+    run("sc", "run", "--", "sh", "-c", 'test -z "${API_TOKEN-}"', cwd=outsider, env=other_env)
+    assert not (outsider / "config/settings").exists() and not (outsider / "payload").exists()
+    assert subprocess.run(["sc", "switch", "sealed"], cwd=outsider, env=other_env,
+                          capture_output=True, timeout=15).returncode
+    assert not (outsider / "payload").exists()
+    before = request(200)
+    write("switch", "main")
+    (source / "oversized").write_bytes(secrets.token_bytes(1_100_000))
+    write("commit", "-m", "single oversized object")
+    refused = subprocess.run(["sc", "push", "origin"], cwd=source, env=env,
+                             capture_output=True, timeout=30)
+    assert refused.returncode and b"single object" in refused.stderr, refused.stderr
+    assert request(200) == before
+    return public, (protected.encode(), secret.encode(), private.encode())
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--forge-image")
 args = parser.parse_args()
 with tempfile.TemporaryDirectory() as tmp:
     data = Path(tmp) / "data"
-    with serve(data, args.forge_image) as (port, container):
+    with serve(data, args.forge_image) as (port, container, reader_token):
         fixture.api(port, "/api/v1/user/repos", "POST",
                     {"name": "sample", "private": True, "auto_init": True, "default_branch": "main"})
         if container:
@@ -120,6 +220,8 @@ with tempfile.TemporaryDirectory() as tmp:
         bob = next(w for w in reviewer.split() if w.startswith("scl-pk-"))
         other = sc("keygen", "--out", tmp + "/other")
         third = next(w for w in other.split() if w.startswith("scl-pk-"))
+        alice = next(w for w in owner.split() if w.startswith("scl-pk-"))
+        public, sentinels = check_native(Path(tmp), port, env, reader_token, alice, bob)
         sc("init")
         (work / "payload").write_text("base")
         sc("commit", "-m", "base")
@@ -130,6 +232,7 @@ with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "gitconfig"
         config.write_text(f'[http "http://127.0.0.1:{port}/"]\n extraHeader = Authorization: token {fixture.token}\n')
         env["GIT_CONFIG_GLOBAL"] = str(config)
+        assert run("git", "ls-remote", url + ".git", "HEAD", "refs/sc/*", env=env) == sha + "\tHEAD"
         remote = "sc+git::" + url + ".git"
         sc("switch", "main")
         sc("remote", "add", "origin", remote, "--allow-private-branches")
@@ -191,11 +294,17 @@ with tempfile.TemporaryDirectory() as tmp:
         assert marker not in sc(*agent, "push")
         if container:
             run("docker", "cp", container + ":/data", data)
+        found_public = False
         for root in (work / ".sc", data):
             for path in root.rglob("*"):
                 if path.is_file():
                     raw = path.read_bytes()
                     assert marker.encode() not in raw and marker.encode().hex().encode() not in raw
+                    if root == data:
+                        found_public |= public[:24] in raw
+                        assert all(value not in raw for value in sentinels)
+        assert found_public, "hosted pack scan missed the public control"
+        print("PASS native push/clone/fetch, private opt-in, recipient isolation, token scopes, CAS, separate Git refs")
 
         env["SC_IDENTITY"] = tmp + "/bob"
         work = Path(tmp) / "reviewer"

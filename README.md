@@ -29,7 +29,9 @@ in-memory clones. The workspace implements the following capabilities.
    runs the verified Linux image on loopback and includes a backup and restore rehearsal.
    The [browser dashboard](docs/FORGE-OPERATIONS.md#browser-dashboard) shows branches,
    files, pull requests and live checks. Review and merge with a scoped token.
-   Separately, `sc+git::` stores a native bucket remote
+   [Native collaboration](docs/FORGE-OPERATIONS.md#native-collaboration)
+   uses `sc+forge::` for private branches, protected files and secrets
+   with client-side decryption. Separately, `sc+git::` stores a native bucket remote
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run
@@ -82,7 +84,7 @@ crates/
           Ed25519 signing (the ONLY crate that links RustCrypto)
   tlsio/  TLS for the sc+https:// transport (the ONLY crate that links
           rustls/rcgen; a leaf — no workspace deps)
-  objio/  object-store buckets for sc+wal://, sc+s3:// and sc+git:: remotes (the
+  objio/  buckets for sc+wal://, sc+s3://, sc+forge:: and sc+git:: remotes (the
           ONLY crate that links the S3 SDK; its Git backend spawns the system
           `git`; a leaf — no workspace deps)
   repo/   durable .sc repo — refs, branches, working tree, merge, history

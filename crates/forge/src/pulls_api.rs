@@ -10,7 +10,6 @@ use crate::content_api::{api_base, commit_json, dir, git_err, read_err, web_base
 use crate::gitobj;
 use crate::gitwrite as gw;
 use crate::http::{error, not_found, Resp};
-use crate::lifecycle::WriteRun;
 use crate::pulls::{self, Pull, Sort};
 use crate::refname;
 use crate::repo_api::{acc, read_locked, repo_json_known};
@@ -21,7 +20,6 @@ use crate::timefmt::{now, rfc3339};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const GATE_WAIT: Duration = Duration::from_secs(10);
 const MAX_TITLE: usize = 255;
 const MAX_BODY: usize = 65_536;
 /// Changed files one `files` page may carry.
@@ -240,35 +238,23 @@ pub(crate) fn find(ctx: &Ctx, a: &Access, n: i64) -> Result<Pull, Resp> {
 
 /// Run `f` under the write gate.
 pub(crate) fn gated(ctx: &Ctx, a: &Access, f: impl FnOnce() -> Resp) -> Resp {
-    match ctx
-        .app
-        .life
-        .with_write_row(ctx.conn, a.repo.id, GATE_WAIT, |_| {
-            // A merge that landed but was not finalized is settled before anything else may change
-            // the pull request (a close or retarget would otherwise outrun its finalization). If it
-            // cannot be settled right now, nothing proceeds.
-            let (git, dir) = (&ctx.app.life.git, dir(ctx, a));
-            let settled = crate::merges::recover_locked(ctx.conn, git, &dir, a.repo.id)
-                .map(|_| !crate::merges::has_pending(ctx.conn, a.repo.id));
-            match settled {
-                Ok(true) => f(),
-                Ok(false) => error(
-                    &ctx.app.base,
-                    503,
-                    "a merge of this repository is still being settled, try again",
-                ),
-                Err(e) => ctx.app.internal(&e),
-            }
-        }) {
-        Ok(WriteRun::Ran(r)) => r,
-        Ok(WriteRun::Busy) => error(
-            &ctx.app.base,
-            503,
-            "this repository is being written to, try again",
-        ),
-        Ok(WriteRun::Gone) => missing(ctx),
-        Err(e) => ctx.app.internal(&e),
-    }
+    crate::repo_api::write_locked(ctx, a, || {
+        // A merge that landed but was not finalized is settled before anything else may change
+        // the pull request (a close or retarget would otherwise outrun its finalization). If it
+        // cannot be settled right now, nothing proceeds.
+        let (git, dir) = (&ctx.app.life.git, dir(ctx, a));
+        let settled = crate::merges::recover_locked(ctx.conn, git, &dir, a.repo.id)
+            .map(|_| !crate::merges::has_pending(ctx.conn, a.repo.id));
+        match settled {
+            Ok(true) => f(),
+            Ok(false) => error(
+                &ctx.app.base,
+                503,
+                "a merge of this repository is still being settled, try again",
+            ),
+            Err(e) => ctx.app.internal(&e),
+        }
+    })
 }
 
 /// Before a read: if a push deleted the head of an open PR and its own sync has not run yet,

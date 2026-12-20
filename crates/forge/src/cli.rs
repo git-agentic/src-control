@@ -59,7 +59,7 @@ struct ServeArgs {
     /// Concurrent connections.
     #[arg(long, default_value_t = 512)]
     max_connections: usize,
-    /// Largest JSON request body, in bytes.
+    /// Largest REST request body in bytes (native WAL objects also have a 64 MiB ceiling).
     #[arg(long, default_value_t = 1 << 20)]
     max_body_bytes: usize,
     /// Concurrent `git` child processes (a busy server answers 503 rather than queueing).

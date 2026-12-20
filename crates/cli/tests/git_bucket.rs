@@ -106,7 +106,7 @@ fn sc_git_near_misses_are_refused_and_never_saved_or_cloned() {
 }
 
 #[test]
-fn sc_git_is_never_a_git_bridge_remote_and_the_opt_in_is_sc_git_only() {
+fn sc_git_is_never_a_git_bridge_remote_and_the_opt_in_is_hosted_only() {
     let a = tmp("flags");
     init_repo(&a);
     let carrier = "sc+git::file:///nonexistent/carrier.git";

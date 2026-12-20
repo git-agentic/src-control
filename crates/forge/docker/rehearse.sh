@@ -11,7 +11,7 @@ export SC_FORGE_PORT
 base=http://127.0.0.1:$SC_FORGE_PORT
 work=$(mktemp -d)
 cleanup() {
-    for p in "$project" "$project-rollback"; do
+    for p in "$project" "$project-rollback" "$project-native"; do
         docker compose --env-file /dev/null -f "$dir/compose.yaml" -p "$p" down -v
     done
     rm -rf -- "$work"
@@ -41,10 +41,21 @@ for asset in ui.js ui.css; do
     curl --noproxy '*' -fsS "$base/$asset" | cmp "$dir/../ui/$asset" -
 done
 git_http -C "$work/before" push -q origin HEAD:refs/heads/probe
+native=$base/api/v1/repos/siteadmin/sample/sc/native/6d616e6966657374
+native_request() {
+    printf 'Authorization: token %s\n' "$token" | curl --noproxy '*' -fsS -H @- "$@" "$native"
+}
+native_request -X PUT --data-binary "$tip"
 quick stop
 quick up
 git_http clone -q "$url" "$work/upgraded"
 test "$(git -C "$work/upgraded" rev-parse origin/probe)" = "$tip"
+quick backup "$work/native"
+grep -q '/.sc-native/' "$work/native/refs"
+export SC_FORGE_PROJECT=$project-native
+quick restore "$work/native"
+quick up
+test "$(native_request)" = "$tip"
 quick stop
 
 export SC_FORGE_PROJECT=$project-rollback

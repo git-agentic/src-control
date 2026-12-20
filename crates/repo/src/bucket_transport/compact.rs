@@ -203,6 +203,7 @@ impl BucketTransport {
     /// window). Needs bucket list and delete rights (on a Git repository, push
     /// access).
     pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport> {
+        self.bucket.check_compaction()?;
         let mut rep = CompactReport {
             dry_run: opts.dry_run,
             ..CompactReport::default()
@@ -479,7 +480,7 @@ impl BucketTransport {
         created.push(if opts.dry_run {
             String::new()
         } else {
-            self.upload_pack(&objects)?.0
+            self.upload_pack(&objects)?
         });
         merged.extend(sources.into_iter().cloned());
         Ok(())

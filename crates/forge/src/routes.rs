@@ -295,6 +295,22 @@ pub static ROUTES: &[Route] = &[
     ),
     r(
         "GET",
+        "/repos/{o}/{r}/sc/native/{key}",
+        Token,
+        n(Cat::Repository, Level::Read),
+        Repo(Perm::Read),
+        crate::native::object,
+    ),
+    r(
+        "PUT",
+        "/repos/{o}/{r}/sc/native/{key}",
+        Token,
+        n(Cat::Repository, Level::Write),
+        Repo(Perm::Write),
+        crate::native::object,
+    ),
+    r(
+        "GET",
         "/repos/{o}/{r}/sc/events",
         Token,
         n(Cat::Repository, Level::Read),
