@@ -1,8 +1,8 @@
 //! Minimal unified-diff formatting for `sc diff`.
 //!
 //! Line-based LCS with 3 lines of context and `@@` hunk headers — enough to
-//! read a working-tree change; not a patch-exchange format (no `\ No newline`
-//! marker, no rename detection). Inputs larger than the LCS budget degrade to
+//! read a working-tree change, including line endings. No rename detection.
+//! Inputs larger than the LCS budget degrade to
 //! one whole-file replacement hunk rather than an O(n·m) blowup.
 
 /// One line of a diff body.
@@ -24,8 +24,8 @@ pub fn unified(path: &str, old: &str, new: &str) -> String {
     if old == new {
         return String::new();
     }
-    let o: Vec<&str> = old.lines().collect();
-    let n: Vec<&str> = new.lines().collect();
+    let o: Vec<&str> = old.split_inclusive('\n').collect();
+    let n: Vec<&str> = new.split_inclusive('\n').collect();
     let script = edit_script(&o, &n);
 
     let mut out = format!("--- a/{path}\n+++ b/{path}\n");
@@ -108,8 +108,15 @@ pub fn unified(path: &str, old: &str, new: &str) -> String {
             ncount
         ));
         for l in body {
-            out.push_str(&l);
-            out.push('\n');
+            if let Some(line) = l.strip_suffix("\r\n") {
+                out.push_str(line);
+                out.push_str("\n\\ CRLF\n");
+            } else {
+                out.push_str(&l);
+                if !l.ends_with('\n') {
+                    out.push_str("\n\\ No newline at end of file\n");
+                }
+            }
         }
     }
     out
@@ -253,6 +260,17 @@ mod tests {
         let d = unified("f", &old, &new);
         let hunks = d.lines().filter(|l| l.starts_with("@@")).count();
         assert_eq!(hunks, 2, "two hunks: {d}");
+    }
+
+    #[test]
+    fn line_endings_produce_visible_hunks() {
+        for (old, marker) in [("a", "\\ No newline at end of file"), ("a\r\n", "\\ CRLF")] {
+            let d = unified("f", old, "a\n");
+            assert!(
+                d.contains("@@") && d.contains(&format!("-a\n{marker}\n+a\n")),
+                "{d}"
+            );
+        }
     }
 
     #[test]

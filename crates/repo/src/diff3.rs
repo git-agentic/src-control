@@ -93,15 +93,14 @@ pub fn merge_lines(base: &str, ours: &str, theirs: &str) -> Merged {
     }
 
     let mut text = out.join("\n");
-    // Trailing newline: ours' convention wins, then theirs, then base.
-    let trailing = if !o.is_empty() {
-        o_nl
-    } else if !t.is_empty() {
+    // Merge the final newline independently of line content. An empty
+    // side has no last line and contributes no ending preference.
+    let trailing = if o.is_empty() || (o_nl == b_nl && !t.is_empty()) {
         t_nl
     } else {
-        b_nl
+        o_nl
     };
-    if !text.is_empty() && trailing {
+    if !out.is_empty() && trailing {
         text.push('\n');
     }
     Merged { text, conflicted }
@@ -343,6 +342,21 @@ mod tests {
         let m = merge_lines(base, ours, theirs);
         assert!(!m.conflicted);
         assert_eq!(m.text, "a\nb\n");
+    }
+
+    #[test]
+    fn independent_final_newline_change_survives_either_direction() {
+        for (base, edited, ending, expected) in [
+            ("a\nb\n", "A\nb\n", "a\nb", "A\nb"),
+            ("a\nb", "A\nb", "a\nb\n", "A\nb\n"),
+            ("a\n", "\n", "a\n", "\n"),
+        ] {
+            for (ours, theirs) in [(edited, ending), (ending, edited)] {
+                let merged = merge_lines(base, ours, theirs);
+                assert!(!merged.conflicted);
+                assert_eq!(merged.text, expected);
+            }
+        }
     }
 
     #[test]

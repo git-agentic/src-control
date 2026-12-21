@@ -131,7 +131,7 @@ pub fn watch(mut after: u64, once: bool) -> Result<()> {
     }
 }
 
-fn tools(write: bool) -> Vec<Value> {
+fn tools(write: bool, private: bool) -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: Value| {
         json!({
             "name":name,"description":description,
@@ -193,6 +193,53 @@ fn tools(write: bool) -> Vec<Value> {
             json!(["sha","state","context"]),
         ));
     }
+    if private {
+        let text = json!({"type":"string","minLength":1,"maxLength":1024});
+        list.push(tool(
+            "private_pulls",
+            "List verified encrypted pulls for the configured pair",
+            json!({}),
+            json!([]),
+        ));
+        list.push(tool(
+            "private_pull",
+            "Decrypt signed history and render the reviewed diff locally",
+            json!({"id":text}),
+            json!(["id"]),
+        ));
+        if write {
+            list.push(tool(
+                "private_open",
+                "Open a private pull",
+                json!({"source":text,"target":text,"title":text}),
+                json!(["source", "target", "title"]),
+            ));
+            for (name, description) in [
+                ("private_update", "Refresh both tips and clear verdict"),
+                ("private_comment", "Append an encrypted comment"),
+                (
+                    "private_verdict",
+                    "Sign a verdict for the reviewed revision",
+                ),
+                ("private_close", "Close a private pull"),
+                (
+                    "private_merge",
+                    "Squash approved changes into the private target",
+                ),
+            ] {
+                let mut fields = json!({"id":text,"revision":text});
+                if name == "private_comment" {
+                    fields["text"] = text.clone();
+                }
+                if name == "private_verdict" {
+                    fields["verdict"] =
+                        json!({"type":"string","enum":["approve","request_changes"]});
+                }
+                let required = json!(fields.as_object().unwrap().keys().collect::<Vec<_>>());
+                list.push(tool(name, description, fields, required));
+            }
+        }
+    }
     list
 }
 
@@ -208,8 +255,8 @@ fn private_tip() -> Result<String> {
     Ok(tip.to_hex())
 }
 
-fn call(name: &str, args: &Value, write: bool) -> Result<Value> {
-    let tool = tools(write)
+fn call(name: &str, args: &Value, write: bool, private: bool) -> Result<Value> {
+    let tool = tools(write, private)
         .into_iter()
         .find(|t| t["name"] == name)
         .context("unknown or disabled tool")?;
@@ -280,15 +327,32 @@ fn call(name: &str, args: &Value, write: bool) -> Result<Value> {
             );
             request("sc/reviews", Some(args.clone()))
         }
+        _ if name.starts_with("private_") => {
+            let path =
+                PathBuf::from(std::env::var_os("SC_FORGE_REVIEW").context("set SC_FORGE_REVIEW")?);
+            ensure!(path.is_absolute(), "use an absolute review policy path");
+            let policy = std::fs::read(path)?;
+            Ok(super::open_repo()?.private_review_tool(
+                &super::load_identity_full(None)?,
+                &policy,
+                name,
+                args,
+            )?)
+        }
         _ => bail!("unknown tool"),
     }
 }
 
 pub fn run(name: &str, args: &str) -> Result<()> {
     let result = if name == "list" {
-        json!(tools(true))
+        json!(tools(true, true))
     } else {
-        call(name, &serde_json::from_str(args)?, true)?
+        let input = if args == "-" {
+            serde_json::from_reader(std::io::stdin().lock().take(65536))?
+        } else {
+            serde_json::from_str(args)?
+        };
+        call(name, &input, true, true)?
     };
     super::print_line(&result.to_string());
     Ok(())
@@ -333,8 +397,10 @@ fn rpc(msg: Value, available: &[Value], handler: &Handler) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-pub fn mcp(write: bool) -> Result<()> {
-    serve(&tools(write), &|name, args, _| call(name, args, write))
+pub fn mcp(write: bool, private: bool) -> Result<()> {
+    serve(&tools(write, private), &|name, args, _| {
+        call(name, args, write, private)
+    })
 }
 
 pub(crate) fn serve(available: &[Value], handler: &Handler) -> Result<()> {
@@ -372,7 +438,7 @@ mod tests {
                 json!({"sha":"a".repeat(40),"context":"ci","state":"ok"}),
             ),
         ] {
-            let error = call(name, &args, true).unwrap_err().to_string();
+            let error = call(name, &args, true, true).unwrap_err().to_string();
             assert!(
                 error.starts_with("invalid") || error.starts_with("unknown argument"),
                 "{error}"

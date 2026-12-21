@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.11.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.11.0
+docker load -i "$DIR/sc-forge-0.12.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.12.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,8 +93,8 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host,
-load the previous verified v0.10.0 image too and run
-`bash "$forge" rehearse sc-forge:0.11.0 sc-forge:0.10.0`. Omit the previous
+load the previous verified v0.11.0 image too and run
+`bash "$forge" rehearse sc-forge:0.12.0 sc-forge:0.11.0`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -405,8 +405,65 @@ pending statuses after worker loss. Run the disposable integration test
 with both binaries on PATH and the BusyBox digest pinned in the Linux CI job using
 `python3 -B crates/forge/tests/agent_workflows.py`.
 
-## Serving
+## Private pull requests
 
+Use two full clones of the same [signed native repository](#trusted-native-history).
+Enroll both people as publishers. Use `origin` for the native URL and run
+`sc remote set origin --allow-private-branches` on both clients. Push two
+private branches from the same public base with exactly these two recipients.
+Use ordinary files without protected paths or changes to committed secrets.
+
+Exchange both public keys per person independently. On both clients save
+the same policy outside the checkout in an operator-controlled file.
+
+```json
+{
+  "repository": "https://git.example.com/team/project",
+  "author": {"encryption": "scl-pk-…", "signing": "scl-sig-…"},
+  "reviewer": {"encryption": "scl-pk-…", "signing": "scl-sig-…"}
+}
+```
+
+Set `SC_FORGE_REPO` to that exact URL and provide `SC_FORGE_TOKEN` as
+above. Each person uses their own v2 identity. Pass private text via
+stdin from a trusted source to keep it out of process arguments.
+
+```sh
+export SC_FORGE_REVIEW="$HOME/.config/sc/review.json"
+export SC_IDENTITY="$HOME/.config/sc/identity"
+export SC_FORGE_SIGNING_IDENTITY="$SC_IDENTITY"
+
+# Author supplies {"source":"topic","target":"release","title":"…"}
+sc forge private_open -
+# Reviewer reads the signed history and local diff
+sc forge private_pulls
+sc forge private_pull '{"id":"<journal>"}'
+# Either person supplies {"id":"…","revision":"…","text":"…"}
+sc forge private_comment -
+# Reviewer inspects again and uses the exact revision just reviewed
+sc forge private_verdict '{"id":"<journal>","revision":"<reviewed>","verdict":"approve"}'
+# Author uses the new revision containing approval
+sc forge private_merge '{"id":"<journal>","revision":"<approved>"}'
+```
+
+Every write returns the next revision. Use `request_changes` to object.
+If either branch advances, the author runs `private_update` with the journal
+ID and revision to refresh both tips and clear approval. Use `private_close`
+with the same arguments to abandon a pull. Merge publishes a clean squash
+and the final signed event together. Local branches and working files stay
+unchanged. Fetch and fast-forward the target before continuing there.
+Keep merged journals available. A follow-up pull uses the last integrated
+source as its base when both histories still match. The author’s scanner
+checks the squash before publication.
+
+Listing shows only journals verified under the configured policy. Inspect
+a specific ID to diagnose an unreadable journal. Keep the `sc-pr-` prefix
+free. The forge sees metadata and any enrolled publisher can push directly.
+For agents, `sc mcp --private-pulls` allows plaintext reads. Adding
+`--allow-write` also grants the identity's signing and publishing powers.
+See [ADR-0073](adr/0073-private-pulls.md) for limits.
+
+## Serving
 ```sh
 sc-forge serve --data-dir /data --listen 0.0.0.0:3000 --behind-proxy \
   --public-url https://git.example.com \

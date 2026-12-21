@@ -147,6 +147,16 @@ pub fn generate_identity_v2() -> (String, Identity) {
     (s, identity)
 }
 
+/// Bind a private pull event to its policy, revisions and preceding envelope.
+pub fn sign_pull(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
+    sign_id(b"sc-private-pull-v1", key, digest)
+}
+
+/// Authenticate a private pull event under an independently pinned key.
+pub fn verify_pull(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify_id(b"sc-private-pull-v1", &key.to_bytes(), digest, sig)
+}
+
 /// Sign `id` under `domain`, producing the domain-separated message
 /// `domain || id`. Shared body for both the snapshot and transcript signing
 /// domains — the only difference between them is which domain constant is

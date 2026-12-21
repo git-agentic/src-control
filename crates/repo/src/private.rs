@@ -2077,7 +2077,11 @@ fn decide_merged(
 }
 
 /// Copy a PUBLIC tree closure (trees + blobs) into the RAM store.
-fn copy_closure_public(store: &mut Store, root: ObjectId, ram: &mut Store) -> Result<()> {
+pub(crate) fn copy_closure_public(
+    store: &mut Store,
+    root: ObjectId,
+    ram: &mut Store,
+) -> Result<()> {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         if ram.contains(&id) {

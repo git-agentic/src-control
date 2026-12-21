@@ -16,6 +16,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 mod compact;
+mod review;
 mod trust;
 pub use trust::{
     compare_trust, forge_trust, forge_trust_status, import_trust, rotate_publishers, trust_status,
@@ -1187,6 +1188,19 @@ impl Transport for BucketTransport {
         id: &ObjectId,
         expected_old: Option<&ObjectId>,
     ) -> Result<()> {
+        self.commit_refs(branch, id, expected_old, None, None)
+    }
+}
+
+impl BucketTransport {
+    fn commit_refs(
+        &self,
+        branch: &str,
+        id: &ObjectId,
+        expected_old: Option<&ObjectId>,
+        observed: Option<&str>,
+        merge: Option<RefUpdate>,
+    ) -> Result<()> {
         crate::refs::validate_branch_name(branch)?;
         // Everything staged since the last flush becomes one more pending
         // pack before we even look at the manifest, so a retry below never
@@ -1233,6 +1247,11 @@ impl Transport for BucketTransport {
                     None => (None, None, 0, 0, branch.to_string()),
                 }
             };
+            if observed.is_some() && observed != prev_tag.as_deref() {
+                return Err(Error::Remote(
+                    "forge changed during review, refresh and retry".into(),
+                ));
+            }
             // Trait doc: setting the ref to the value it already has
             // succeeds regardless of `expected_old` — check this before the
             // fast-forward comparison below.
@@ -1273,6 +1292,35 @@ impl Transport for BucketTransport {
                 }
                 checked_against = Some((current, trusted));
             }
+            let mut updates = vec![RefUpdate {
+                branch: branch.into(),
+                old: current,
+                new: *id,
+            }];
+            if let Some(extra) = &merge {
+                crate::refs::validate_branch_name(&extra.branch)?;
+                if observed.is_none()
+                    || extra.branch == branch
+                    || self
+                        .view
+                        .borrow()
+                        .as_ref()
+                        .and_then(|v| v.refs.get(&extra.branch).copied())
+                        != extra.old
+                {
+                    return Err(Error::Remote("private target changed".into()));
+                }
+                crate::ref_guard::check_ref_move(
+                    &mut RefView {
+                        bucket: self,
+                        pending: &pending_objects,
+                    },
+                    &tips,
+                    extra.old,
+                    extra.new,
+                )?;
+                updates.push(extra.clone());
+            }
             let attestation = {
                 let view = self.view.borrow();
                 if let Some(t) = &self.trust {
@@ -1280,8 +1328,7 @@ impl Transport for BucketTransport {
                         self.bucket.as_ref(),
                         view.as_deref(),
                         &head_branch,
-                        branch,
-                        *id,
+                        &updates,
                     )?
                 } else if view
                     .as_ref()
@@ -1303,11 +1350,7 @@ impl Transport for BucketTransport {
                 seq: 0, // overwritten per candidate in the claim loop below
                 parent_seq: head_seq,
                 packs: pending.clone(),
-                updates: vec![RefUpdate {
-                    branch: branch.to_string(),
-                    old: current,
-                    new: *id,
-                }],
+                updates,
             };
             let mut try_seq = head_seq + 1;
             let seq = loop {
@@ -1991,6 +2034,39 @@ mod tests {
     #[ignore = "stress: load-dependent by design"]
     fn wide_fleet_of_48_pushers_lands_on_an_idle_machine() {
         fleet_lands("fleet-wide", 48);
+    }
+
+    #[test]
+    fn reviewed_write_refuses_intervening_source_push() {
+        let root = std::env::temp_dir().join(format!("scl-review-{}", scl_crypto::random_hex(12)));
+        let client =
+            || BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
+        let t = client();
+        let base = fake_commit("base", None);
+        put_fake(&t, &base);
+        t.update_ref("target", &base.id(), None).unwrap();
+        t.update_ref("source", &base.id(), None).unwrap();
+        let seen = t.view.borrow().as_ref().unwrap().tag.clone();
+        let peer = client();
+        let moved = fake_commit("moved", Some(base.id()));
+        put_fake(&peer, &moved);
+        peer.update_ref("source", &moved.id(), Some(&base.id()))
+            .unwrap();
+        let squash = fake_commit("merge", Some(base.id()));
+        put_fake(&t, &squash);
+        let update = RefUpdate {
+            branch: "target".into(),
+            old: Some(base.id()),
+            new: squash.id(),
+        };
+        let err = t
+            .commit_refs("journal", &squash.id(), None, Some(&seen), Some(update))
+            .unwrap_err();
+        assert!(err.to_string().contains("forge changed"));
+        let refs: BTreeMap<_, _> = peer.list_refs().unwrap().into_iter().collect();
+        assert_eq!(refs["target"], base.id());
+        assert!(!refs.contains_key("journal"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A bucket whose manifest CAS loses the first `lose` attempts (as if a

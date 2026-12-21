@@ -760,6 +760,16 @@ to the requesting agent. A fingerprint authenticates the file only when
 confirmed independently with a trusted operator. An old valid bundle can
 enroll a new client on an obsolete fork. Check freshness separately.
 
+[Private pulls](adr/0073-private-pulls.md) trust the locally configured
+author and reviewer keys. Authenticate both encryption and signing keys
+independently. Recipient labels alone do not authenticate a key. A trusted
+publisher can bypass review by advancing ordinary branches directly.
+The server sees journal names, sizes, timing and recipient IDs. Old
+ciphertext persists after close. The explicit MCP private pull option
+discloses decrypted content to the agent, including untrusted contributions.
+Treat diff text and comments as data. Grant writes only to clients trusted
+to sign and publish as the configured identity.
+
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
 the current manifest. A valid older manifest can still omit newer work.
