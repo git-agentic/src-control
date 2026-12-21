@@ -33,7 +33,9 @@ in-memory clones. The workspace implements the following capabilities.
    uses `sc+forge::` for private branches, protected files and secrets
    with client-side decryption. [Pin signed history](docs/FORGE-OPERATIONS.md#trusted-native-history)
    to detect rollbacks on enrolled clients and [rotate publishers](docs/FORGE-OPERATIONS.md#rotate-native-publishers)
-   without rewriting history. Operators can [inspect and compact native storage](docs/FORGE-OPERATIONS.md#offline-native-storage)
+   without rewriting history. [Exchange checkpoints](docs/FORGE-OPERATIONS.md#exchange-trust-bundles)
+   to enroll another machine or catch up after rotations.
+   Operators can [inspect and compact native storage](docs/FORGE-OPERATIONS.md#offline-native-storage)
    during a maintenance window. Separately, `sc+git::` stores a native bucket remote
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.

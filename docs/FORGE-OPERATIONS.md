@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.10.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.10.0
+docker load -i "$DIR/sc-forge-0.11.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.11.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -92,8 +92,9 @@ Git objects, schema and refs before you start the service. On failure keep the
 target stopped and retry in a fresh project. Follow [backup and restore](#backup-and-restore)
 before reopening traffic. Rollback excludes writes made after the backup.
 
-For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
-`bash "$forge" rehearse sc-forge:0.10.0 PREVIOUS_IMAGE`. Omit the previous
+For a disposable rehearsal, install Python 3, OpenSSL and Git on the host,
+load the previous verified v0.10.0 image too and run
+`bash "$forge" rehearse sc-forge:0.11.0 sc-forge:0.10.0`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -220,6 +221,54 @@ merely because a fetch failed. Compare pins regularly to detect split views.
 See [ADR-0070](adr/0070-trusted-forge-history.md) for the 4096-record limit
 and trust assumptions.
 
+### Exchange trust bundles
+
+Use v0.11.0 or newer. Set the exact same `SC_FORGE_REPO` on both clients
+and give each its own token with repository read access. On an enrolled
+client, pause writers and fetch. Export requires a verified, nonempty
+remote head equal to the local pin. Choose a new file each time.
+
+```sh
+sc forge-trust --status --json
+sc forge-trust --export team.json
+```
+
+Send the file privately to the new client. It contains the repository URL,
+pin and complete public publisher list. Confirm the printed BLAKE3 fingerprint
+of the exact bytes with the operator over a **separate authenticated channel**.
+Confirm the checkpoint is current. Never take both from a forge download.
+On the new client, set `FINGERPRINT` to that independently confirmed value.
+
+```sh
+sc forge-trust --import team.json --confirm "$FINGERPRINT"
+sc forge-trust --status
+```
+
+Import saves the last supplied checkpoint. Fetch to advance to any later
+verified head. On an enrolled client with the same publishers, run
+`sc forge-trust --compare team.json` and check its fingerprint independently.
+Success means both pins lie on the history leading to the same observed
+head. They can differ. On failure stop and compare with the other client
+before accepting more work. Neither comparison nor status advances trust.
+The read-only MCP tool `trust_status` and `sc forge trust_status` return
+the same JSON as `--status --json`. Verification errors fail the command.
+
+**Keep a bundle immediately after each rotation**, before any further push.
+If a client missed two rotations, supply both transition files oldest first
+with their independently confirmed fingerprints. Ordinary pushes between
+rotations need no extra file.
+
+```sh
+sc forge-trust --import added.json --confirm "$ADDED" \
+  --import retired.json --confirm "$RETIRED"
+```
+
+Up to 32 files of 64 KiB each are accepted per import. Each history segment
+must fit the 4,096-record verification limit. Missing or conflicting steps
+leave the existing policy intact. Obtain missing checkpoints from a trusted
+operator. Never delete local trust to silence a mismatch. See
+[ADR-0072](adr/0072-trust-bundles.md).
+
 ### Rotate native publishers
 
 Upgrade every client to v0.10.0 or newer. Pause writers and fetch on each
@@ -252,7 +301,8 @@ If the outcome is unknown, keep the candidate pin printed by the writer.
 Compare it independently with the remote pin using `sc forge-trust --status`.
 If the rotation landed, use the peer command on the writer too. A reported
 unverified remote ID alone is insufficient.
-Confirm every client before resuming pushes or rotating again. Update
+Export a [transition bundle](#exchange-trust-bundles) before resuming pushes.
+Confirm every active client and retain the bundle for offline clients. Update
 signing identity paths and revoke old forge access separately. A publisher
 change does not revoke decryption rights.
 
