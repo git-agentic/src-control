@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 
 mod compact;
 mod trust;
-pub use trust::{forge_trust, forge_trust_status, rotate_publishers};
+pub use trust::{
+    compare_trust, forge_trust, forge_trust_status, import_trust, rotate_publishers, trust_status,
+    TrustBundle, TrustStatus,
+};
 mod native;
 pub use native::{forge_storage, StorageReport};
 #[cfg(test)]

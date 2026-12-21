@@ -104,16 +104,54 @@ fn record(bucket: &dyn Bucket, id: ObjectId) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Public data exchanged over an independently authenticated channel.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustBundle {
+    /// Exact configured forge URL.
+    pub repository: String,
+    /// Full signed checkpoint ID.
+    pub pin: String,
+    /// Complete set of authorized signing keys.
+    pub publishers: Vec<String>,
+}
+
+/// Verified remote head and the unchanged local checkpoint.
+#[derive(serde::Serialize)]
+pub struct TrustStatus {
+    /// Local settings, including the empty pin before first publication.
+    pub local: TrustBundle,
+    /// Verified remote pin or "empty".
+    pub remote: String,
+}
+
+impl Trust {
+    fn bundle(&self) -> TrustBundle {
+        TrustBundle {
+            repository: self.repo.clone(),
+            pin: label(self.pin.get()),
+            publishers: self.keys.iter().map(|k| k.to_key_string()).collect(),
+        }
+    }
+}
+
+impl TrustBundle {
+    fn display(&self) -> String {
+        let mut out = format!("repository {}\nlocal {}", self.repository, self.pin);
+        for key in &self.publishers {
+            out.push_str(&format!("\npublisher {key}"));
+        }
+        out
+    }
+}
+
 /// Inspect local policy and check the remote without accepting new history.
-pub fn forge_trust_status() -> Result<String> {
+pub fn trust_status() -> Result<TrustStatus> {
     let t = Trust::configured(false)?;
     if t.keys.is_empty() {
         return Err(invalid("not enrolled"));
     }
-    let mut out = format!("repository {}\nlocal {}", t.repo, label(t.pin.get()));
-    for key in &t.keys {
-        out.push_str(&format!("\npublisher {}", key.to_key_string()));
-    }
+    let local = t.bundle();
     let checked = (|| -> Result<String> {
         let transport = t.remote()?;
         let view = transport.view.borrow();
@@ -125,14 +163,109 @@ pub fn forge_trust_status() -> Result<String> {
                         label(v.manifest.attestation)
                     ))
                 })?;
-            Ok(format!("verified {}", label(v.manifest.attestation)))
+            Ok(label(v.manifest.attestation))
         } else {
             t.check_empty()?;
             Ok("empty".into())
         }
     })()
-    .map_err(|e| Error::Wal(format!("{out}\nverification failed: {e}")))?;
-    Ok(format!("{out}\nremote {checked}"))
+    .map_err(|e| Error::Wal(format!("{}\nverification failed: {e}", local.display())))?;
+    Ok(TrustStatus {
+        local,
+        remote: checked,
+    })
+}
+
+/// Render the human-readable trust report.
+pub fn forge_trust_status() -> Result<String> {
+    let status = trust_status()?;
+    let verified = if status.remote == "empty" {
+        ""
+    } else {
+        "verified "
+    };
+    Ok(format!(
+        "{}\nremote {verified}{}",
+        status.local.display(),
+        status.remote
+    ))
+}
+
+/// Check both pins against the same verified head. Neither pin needs to be newer.
+pub fn compare_trust(peer: &TrustBundle) -> Result<String> {
+    let t = Trust::configured(false)?;
+    let pin = peer.check(&t.repo)?;
+    if policy(&publishers(&peer.publishers)?) != policy(&t.keys) {
+        return Err(invalid(
+            "publisher policies differ, confirm each rotation independently",
+        ));
+    }
+    let transport = t.remote()?;
+    let view = transport.view.borrow();
+    let v = view
+        .as_ref()
+        .ok_or_else(|| invalid("missing pinned manifest"))?;
+    let bucket = transport.bucket.as_ref();
+    t.verify(bucket, &v.manifest, &v.refs)?;
+    let local = t.pin.replace(Some(pin));
+    if local != Some(pin) {
+        t.verify(bucket, &v.manifest, &v.refs)?;
+    }
+    Ok(format!(
+        "local {}\npeer {}\ncommon verified head {}",
+        label(local),
+        peer.pin,
+        label(v.manifest.attestation)
+    ))
+}
+
+impl TrustBundle {
+    fn check(&self, repo: &str) -> Result<ObjectId> {
+        if self.repository != repo {
+            return Err(invalid("wrong repository in bundle"));
+        }
+        parse_pin(&self.pin)?.ok_or_else(|| invalid("expected nonempty bundle pin"))
+    }
+}
+
+/// Adopt independently confirmed checkpoints in order, committing only after
+/// the complete path from the previous local pin to the live head verifies.
+pub fn import_trust(bundles: &[TrustBundle]) -> Result<String> {
+    let mut t = Trust::configured(true)?;
+    if bundles.is_empty() || (!t.keys.is_empty() && t.pin.get().is_none()) {
+        return Err(invalid("expected a fresh profile or a nonempty local pin"));
+    }
+    let targets = bundles
+        .iter()
+        .map(|b| b.check(&t.repo))
+        .collect::<Result<Vec<_>>>()?;
+    let transport = t.remote()?;
+    let bucket = transport.bucket.as_ref();
+    for (bundle, target) in bundles.iter().zip(targets) {
+        let keys = publishers(&bundle.publishers)?;
+        if t.keys.is_empty() {
+            t.bound = record(bucket, target)?.len() == 192;
+        } else if policy(&keys) == policy(&t.keys) {
+            t.verify_chain(bucket, target, None)?;
+        } else {
+            // The first update with a new policy must be a rotation. Ordinary
+            // pushes before it still need verification under the old policy.
+            let update = record(bucket, target)?;
+            let parent = ObjectId::from_bytes(update[..32].try_into().unwrap());
+            t.verify_chain(bucket, parent, Some(update[32..64].try_into().unwrap()))
+                .map_err(|e| Error::Wal(format!("expected the next rotation checkpoint: {e}")))?;
+            t.bound = true;
+        }
+        t.keys = keys;
+        t.pin.set(Some(target));
+    }
+    let view = transport.view.borrow();
+    let v = view
+        .as_ref()
+        .ok_or_else(|| invalid("missing pinned manifest"))?;
+    t.verify(bucket, &v.manifest, &v.refs)?;
+    t.save(t.pin.get())?;
+    Ok(label(t.pin.get()))
 }
 
 /// Publish a replacement policy or explicitly accept a peer's pinned transition.
@@ -378,6 +511,15 @@ impl Trust {
             }
             return Err(invalid("unsigned manifest on enrolled repository"));
         };
+        self.verify_chain(bucket, head, Some(state(&manifest.head_branch, refs)))
+    }
+
+    fn verify_chain(
+        &self,
+        bucket: &dyn Bucket,
+        head: ObjectId,
+        expected: Option<[u8; 32]>,
+    ) -> Result<()> {
         let Some(pin) = self.pin.get() else {
             return Err(invalid(
                 "signed repository requires an independently supplied pin and publisher keys",
@@ -386,7 +528,7 @@ impl Trust {
         let mut id = head;
         for _ in 0..4096 {
             let bytes = self.verified_record(bucket, id, id != head)?;
-            if id == head && bytes[32..64] != state(&manifest.head_branch, refs) {
+            if id == head && expected.is_some_and(|tips| bytes[32..64] != tips) {
                 return Err(invalid("branch tips differ from signed update"));
             }
             if id == pin {

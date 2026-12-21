@@ -61,6 +61,9 @@ enum Cmd {
         once: bool,
     },
     /// Show or enroll trusted history for SC_FORGE_REPO. Use empty only for a new store.
+    #[command(group(clap::ArgGroup::new("bundle")
+        .args(["export", "compare", "import"])
+        .conflicts_with_all(["status", "json", "pin", "signer", "rotate_from", "recover_from"])))]
     ForgeTrust {
         /// Independently verified attestation ID, or empty for the first publisher.
         #[arg(long)]
@@ -74,6 +77,21 @@ enum Cmd {
         /// List local publishers and verify the remote without advancing the pin.
         #[arg(long, conflicts_with_all = ["pin", "signer", "rotate_from", "recover_from"])]
         status: bool,
+        /// Emit verified status as JSON.
+        #[arg(long, requires = "status")]
+        json: bool,
+        /// Write a new checkpoint file and print its fingerprint for independent confirmation.
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// Check a peer checkpoint against the same remote history without saving.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+        /// Adopt checkpoints oldest first, including each missed rotation (repeatable).
+        #[arg(long, requires = "confirm")]
+        import: Vec<PathBuf>,
+        /// Independently authenticated fingerprint for each --import in the same order.
+        #[arg(long, requires = "import", conflicts_with_all = ["export", "compare"])]
+        confirm: Vec<String>,
         /// Confirm the full current local pin before accepting a restored backup.
         #[arg(long, requires = "pin", conflicts_with = "signer")]
         recover_from: Option<String>,
@@ -1295,9 +1313,25 @@ fn real_main() -> Result<()> {
             recover_from,
             rotate_from,
             status,
+            json,
+            export,
+            compare,
+            import,
+            confirm,
         } => {
             use scl_repo::bucket_transport::{forge_trust, forge_trust_status, rotate_publishers};
-            if status {
+            if let Some(path) = export {
+                forge::export_bundle(&path)?;
+            } else if let Some(path) = compare {
+                forge::compare_bundle(&path)?;
+            } else if !import.is_empty() {
+                forge::import_bundles(&import, &confirm)?;
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&scl_repo::bucket_transport::trust_status()?)?
+                );
+            } else if status {
                 println!("{}", forge_trust_status()?);
             } else if let Some(from) = rotate_from {
                 println!("{}", rotate_publishers(&from, pin.as_deref(), &signer)?);

@@ -754,6 +754,12 @@ older view still trust the old set. Remove obsolete forge tokens and
 repository permissions separately. Rotate recipient keys separately if
 the same identity could decrypt data. The server sees a digest of the set.
 
+[Trust bundles](adr/0072-trust-bundles.md) disclose the repository URL,
+pin and publisher list to recipients. The MCP status tool exposes these
+to the requesting agent. A fingerprint authenticates the file only when
+confirmed independently with a trusted operator. An old valid bundle can
+enroll a new client on an obsolete fork. Check freshness separately.
+
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
 the current manifest. A valid older manifest can still omit newer work.

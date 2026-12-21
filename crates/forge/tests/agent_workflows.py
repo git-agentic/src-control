@@ -133,6 +133,24 @@ def check_trust(root, port, env, reader, signer, recipient):
     def inspect(*args):
         return run("sc", "forge-trust", *args, cwd=clone, env=peer)
 
+    def checkpoint(name):
+        path = root / (name + ".json")
+        fingerprint = publish("forge-trust", "--export", path)
+        assert len(fingerprint) == 64
+        return ("--import", path, "--confirm", fingerprint)
+
+    refuse(source, author, b"cannot be used", "forge-trust", "--export", root / "mixed",
+           "--rotate-from", first)
+    initial = checkpoint("first")
+    assert json.loads(initial[1].read_text()) == {
+        "repository": project, "pin": first, "publishers": [signer]}
+    late = dict(peer, XDG_CONFIG_HOME=str(root / "late"))
+    def trust(*args):
+        return run("sc", "forge-trust", *args, cwd=root, env=late)
+    refuse(root, late, b"fingerprint mismatch", "forge-trust", *initial[:-1], "0" * 64)
+    refuse(root, dict(late, SC_FORGE_REPO=project + "2"), b"wrong repository", "forge-trust", *initial)
+    assert trust(*initial) == first
+    assert f"common verified head {first}" in trust("--compare", initial[1])
     original = manifest_at(first)
     identity = str(root / "replacement")
     new = next(w for w in publish("keygen", "--out", identity).split() if w.startswith("scl-sig-"))
@@ -141,6 +159,7 @@ def check_trust(root, port, env, reader, signer, recipient):
     refuse(source, author, b"unauthorized publisher", *rotate)
     assert manifest_at(first) == original
     both = publish(*rotate, "--signer", signer)
+    added = checkpoint("added")
     assert manifest_at(both)[:-32] == original[:-32]
     refuse(clone, peer, b"publisher policy changed", "fetch", "origin")
     refuse(clone, peer, b"publisher policy changed", *rotate, "--pin", both)
@@ -149,6 +168,15 @@ def check_trust(root, port, env, reader, signer, recipient):
     assert inspect("--rotate-from", first, "--pin", both, "--signer", signer, "--signer", new) == both
     status = inspect("--status")
     assert signer in status and new in status
+    # The offline client must verify ordinary updates between rotations.
+    (source / "between.txt").write_text("between rotations")
+    publish("commit", "-m", "between rotations")
+    publish("push", "trusted")
+    before_removal = publish("forge-trust")
+    assert before_removal != both
+    before_manifest = manifest_at(before_removal)
+    run("sc", "fetch", "origin", cwd=clone, env=peer)
+    assert inspect() == before_removal
     retired = dict(author)
     author["SC_FORGE_SIGNING_IDENTITY"] = identity
     refuse(source, author, b"current nonempty local pin", *rotate)
@@ -164,26 +192,48 @@ exec "$REAL_CURL" "$@"
 ''')
     shim.chmod(0o700)
     interrupted = dict(author, PATH=f"{root}:{author['PATH']}", REAL_CURL=shutil.which("curl"))
-    replace = ("forge-trust", "--rotate-from", both, "--signer", new)
+    replace = ("forge-trust", "--rotate-from", before_removal, "--signer", new)
     result = subprocess.run(["sc", *replace], cwd=source, env=interrupted, capture_output=True, timeout=30)
     assert result.returncode and b"rotation outcome unknown" in result.stderr, result.stderr
     single = result.stderr.split(b"candidate pin ")[1][:64].decode()
-    assert publish("forge-trust") == both
-    assert manifest_at(single)[:-32] == original[:-32]
+    assert publish("forge-trust") == before_removal
+    assert manifest_at(single)[:-32] == before_manifest[:-32]
     assert publish(*replace, "--pin", single) == single
+    removed = checkpoint("removed")
     publish("switch", "sealed")
     refuse(source, retired, b"unauthorized publisher", "push", "trusted")
     publish("push", "trusted")
     old = publish("forge-trust")
     backup = manifest_at(old)
+    newest = checkpoint("newest")
+    refuse(root, late, b"policies differ", "forge-trust", "--compare", newest[1])
+    refuse(root, late, b"next rotation checkpoint", "forge-trust", *removed)
+    refuse(root, late, b"next rotation checkpoint", "forge-trust", *added, *newest)
+    assert trust() == first
+    assert trust(*added, *removed) == single
+    assert f"common verified head {old}" in trust("--compare", newest[1])
+    status_json = json.loads(trust("--status", "--json"))
+    assert status_json == {"local": json.loads(removed[1].read_text()), "remote": old}
+    def tool(args):
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "trust_status", "arguments": args}}
+        return json.loads(run("sc", "mcp", input=json.dumps(req)+"\n", cwd=root, env=late))["result"]
+    assert json.loads(tool({})["content"][0]["text"]) == status_json
+    assert tool({"repository": project})["isError"]
+    assert trust() == single
+    refuse(root, late, b"fetch and confirm", "forge-trust", "--export", root / "stale")
+    assert trust(*newest) == old
+    refuse(root, late, b"rollback or divergent", "forge-trust", *removed)
+    assert trust() == old
+    print("PASS independent onboarding, ordered rotation recovery, comparison and JSON/MCP status")
     fresh = dict(peer, XDG_CONFIG_HOME=str(root / "fresh-profile"))
     refuse(root, fresh, b"publisher policy changed", "forge-trust", "--pin", old,
            "--signer", signer, "--signer", new)
     assert run("sc", "forge-trust", "--pin", old, "--signer", new, cwd=root, env=fresh) == old
     # A peer can confirm the transition after more updates, but cannot skip it.
-    refuse(clone, peer, b"rotation must preserve", "forge-trust", "--rotate-from", both,
+    refuse(clone, peer, b"rotation must preserve", "forge-trust", "--rotate-from", before_removal,
            "--signer", new, "--pin", old)
-    assert inspect("--rotate-from", both, "--signer", new, "--pin", single) == single
+    assert inspect("--rotate-from", before_removal, "--signer", new, "--pin", single) == single
     status = inspect("--status")
     assert new in status and signer not in status and f"remote verified {old}" in status
     assert inspect() == single
@@ -191,6 +241,7 @@ exec "$REAL_CURL" "$@"
     publish("branch", "revoke", "sealed", "--recipient-id", recipient)
     publish("push", "trusted")
     current = publish("forge-trust")
+    latest_bundle = checkpoint("latest")
     assert len({first, old, current}) == 3
     run("sc", "fetch", "origin", cwd=clone, env=peer)
     assert run("sc", "forge-trust", cwd=clone, env=peer) == current
@@ -225,6 +276,8 @@ exec "$REAL_CURL" "$@"
                 assert run("sc", "forge-trust", cwd=clone, env=peer) == current
         manifest.write_bytes(backup)
         with fixture.serve("sc-forge", data, port):
+            refuse(root, late, b"rollback or divergent", "forge-trust", "--compare", latest_bundle[1])
+            assert trust() == old
             refuse(clone, peer, b"rollback or divergent", "fetch", "origin")
             refuse(clone, peer, b"already enrolled", "forge-trust", "--recover-from", first, "--pin", old)
             assert run("sc", "forge-trust", cwd=clone, env=peer) == current

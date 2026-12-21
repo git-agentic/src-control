@@ -1,8 +1,61 @@
 //! CLI and MCP share a fixed set of operations on one operator-selected repository.
 use anyhow::{bail, ensure, Context, Result};
+use scl_repo::bucket_transport::{self, TrustBundle};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const MAX_BUNDLE: usize = 65536;
+
+pub(super) fn export_bundle(path: &Path) -> Result<()> {
+    let status = bucket_transport::trust_status()?;
+    ensure!(
+        status.local.pin != "empty" && status.local.pin == status.remote,
+        "fetch and confirm a nonempty matching pin before export"
+    );
+    let bytes = serde_json::to_vec_pretty(&status.local)?;
+    ensure!(bytes.len() <= MAX_BUNDLE, "bundle too large");
+    scl_core::owner_only::create_new_owner_only(path)?.write_all(&bytes)?;
+    println!("{}", scl_core::ObjectId::of(&bytes).to_hex());
+    Ok(())
+}
+
+fn read_bundle(path: &Path) -> Result<(TrustBundle, String)> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BUNDLE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_BUNDLE, "bundle too large");
+    Ok((
+        serde_json::from_slice(&bytes)?,
+        scl_core::ObjectId::of(&bytes).to_hex(),
+    ))
+}
+
+pub(super) fn compare_bundle(path: &Path) -> Result<()> {
+    let (bundle, fingerprint) = read_bundle(path)?;
+    println!(
+        "fingerprint {fingerprint}\n{}",
+        bucket_transport::compare_trust(&bundle)?
+    );
+    Ok(())
+}
+
+pub(super) fn import_bundles(paths: &[PathBuf], confirm: &[String]) -> Result<()> {
+    ensure!(
+        paths.len() == confirm.len() && paths.len() <= 32,
+        "supply one --confirm for each --import, up to 32 checkpoints"
+    );
+    let mut bundles = Vec::new();
+    for (path, expected) in paths.iter().zip(confirm) {
+        let (bundle, fingerprint) = read_bundle(path)?;
+        ensure!(&fingerprint == expected, "bundle fingerprint mismatch");
+        bundles.push(bundle);
+    }
+    println!("{}", bucket_transport::import_trust(&bundles)?);
+    Ok(())
+}
 
 fn request(path: &str, body: Option<Value>) -> Result<Value> {
     let repo =
@@ -112,6 +165,12 @@ fn tools(write: bool) -> Vec<Value> {
             json!(["sha"]),
         ),
         tool(
+            "trust_status",
+            "Read local publisher keys and verify native forge history without advancing trust",
+            json!({}),
+            json!([]),
+        ),
+        tool(
             "private_tip",
             "Return the sealed manifest ID of the local private branch",
             json!({}),
@@ -212,6 +271,7 @@ fn call(name: &str, args: &Value, write: bool) -> Result<Value> {
             &format!("statuses/{sha}"),
             Some(json!({"context":args["context"],"state":args["state"]})),
         ),
+        "trust_status" => Ok(serde_json::to_value(bucket_transport::trust_status()?)?),
         "private_tip" => Ok(json!({"tip":private_tip().context("cannot open local private tip")?})),
         "private_review" => {
             ensure!(
