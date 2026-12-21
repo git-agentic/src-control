@@ -60,6 +60,18 @@ enum Cmd {
         #[arg(long)]
         once: bool,
     },
+    /// Show or enroll trusted history for SC_FORGE_REPO. Use empty only for a new store.
+    ForgeTrust {
+        /// Independently verified attestation ID, or empty for the first publisher.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Authorized public signing key (repeat for multiple publishers).
+        #[arg(long, requires = "pin")]
+        signer: Vec<String>,
+        /// Confirm the full current local pin before accepting a restored backup.
+        #[arg(long, requires = "pin", conflicts_with = "signer")]
+        recover_from: Option<String>,
+    },
     /// Inspect a stopped forge's native repository and plan compaction.
     ForgeStorage {
         #[arg(long)]
@@ -1271,6 +1283,21 @@ fn real_main() -> Result<()> {
             after,
             once,
         } => forge::watch(after, once),
+        Cmd::ForgeTrust {
+            pin,
+            signer,
+            recover_from,
+        } => {
+            println!(
+                "{}",
+                scl_repo::bucket_transport::forge_trust(
+                    pin.as_deref(),
+                    &signer,
+                    recover_from.as_deref()
+                )?
+            );
+            Ok(())
+        }
         Cmd::ForgeStorage {
             data_dir,
             repo_id,

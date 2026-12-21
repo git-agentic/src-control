@@ -132,6 +132,7 @@ mod tests {
             "checkpoints/18446744073709551615",
             &format!("packs/{hash}.pack"),
             &format!("packs/{hash}.idx"),
+            &format!("attest/{hash}"),
         ] {
             assert!(valid_key(&hex::encode(key)));
         }
@@ -141,6 +142,8 @@ mod tests {
             "log/18446744073709551616",
             "log/+0000000000000000001",
             "packs/1.idx",
+            "attest/1",
+            &format!("attest/{}", hash.to_uppercase()),
             &format!("packs/{hash}.pack/.."),
             &format!("packs/{}.pack", hash.to_uppercase()),
         ] {

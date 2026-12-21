@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P52 — Trusted native history** | Detect replay of previously seen forge history | Enroll publishers, verify signed branch updates and explicitly recover a restored pin with `sc forge-trust`. | [0070](docs/adr/0070-trusted-forge-history.md) |
 | **P51 — Native storage** | Maintain a stopped forge | Inspect bytes and live packs, verify the WAL, merge small packs and reclaim aged orphans with `sc forge-storage`. | [0069](docs/adr/0069-native-storage.md) |
 | **P50 — Native forge** | Share encrypted sc history directly on a private forge | Push, clone and fetch via `sc+forge::` with local decryption, scoped repository tokens and a separate Git history. | [0068](docs/adr/0068-native-forge.md) |
 | **P49 — Forge browser** | Review code on a self-hosted forge | Browse branches and history, inspect PRs, follow checks, comment, review and merge from the packaged image. | [0067](docs/adr/0067-forge-browser.md) |

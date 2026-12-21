@@ -1,6 +1,7 @@
 """Requires sc on PATH, sc-forge on PATH or --forge-image TAG, and pinned BusyBox."""
 import argparse
 import contextlib
+import fcntl
 import http.client
 import json
 import os
@@ -92,7 +93,93 @@ def check_limits(port):
     print("PASS per-user transport and per-owner storage admission across repositories")
 
 
-def check_native(root, port, env, reader, alice, bob):
+def check_trust(root, port, env, reader, signer, recipient):
+    repo = fixture.api(port, "/api/v1/user/repos", "POST", {"name": "trusted", "private": True})
+    project = f"http://127.0.0.1:{port}/siteadmin/trusted"
+    author = dict(env, SC_FORGE_REPO=project, SC_FORGE_SIGNING_IDENTITY=env["SC_IDENTITY"],
+                  XDG_CONFIG_HOME=str(root / "author"))
+    peer = dict(env, SC_FORGE_REPO=project, SC_FORGE_TOKEN=reader, SC_IDENTITY=str(root / "bob"),
+                XDG_CONFIG_HOME=str(root / "reader"))
+    source, clone = root / "native", root / "verified"
+    url = "sc+forge::" + project
+
+    def publish(*args):
+        return run("sc", *args, cwd=source, env=author)
+
+    def refuse(where, config, message, *args):
+        result = subprocess.run(["sc", *args], cwd=where, env=config, capture_output=True, timeout=30)
+        assert result.returncode and message in result.stderr, result.stderr
+
+    publish("remote", "add", "trusted", url)
+    publish("remote", "set", "trusted", "--allow-private-branches")
+    publish("switch", "main")
+    refuse(source, author, b"signing requested without enrollment", "push", "trusted")
+    publish("forge-trust", "--pin", "empty", "--signer", signer)
+    bad = dict(author, SC_FORGE_SIGNING_IDENTITY=str(root / "other"))
+    refuse(source, bad, b"unauthorized publisher", "push", "trusted")
+    publish("push", "trusted")
+    first = publish("forge-trust")
+    refuse(root, peer, b"independently supplied pin", "clone", url, clone)
+    run("sc", "forge-trust", "--pin", first, "--signer", signer, cwd=root, env=peer)
+    run("sc", "clone", url, clone, cwd=root, env=peer)
+    publish("switch", "sealed")
+    publish("push", "trusted")
+    old = publish("forge-trust")
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+        conn.request("GET", "/api/v1/repos/siteadmin/trusted/sc/native/" + b"manifest".hex(),
+                     headers={"Authorization": "token " + reader})
+        backup = conn.getresponse().read()
+        assert backup.startswith(b"SCWT") and backup[-32:].hex() == old
+    publish("branch", "revoke", "sealed", "--recipient-id", recipient)
+    publish("push", "trusted")
+    current = publish("forge-trust")
+    assert len({first, old, current}) == 3
+    run("sc", "fetch", "origin", cwd=clone, env=peer)
+    assert run("sc", "forge-trust", cwd=clone, env=peer) == current
+    print("PASS signed native push, independent enrollment, private revocation and catch-up")
+
+    def restore(data):
+        native = data / "repos" / f"{repo['id']}.git" / ".sc-native"
+        manifest = native / b"manifest".hex()
+        latest = manifest.read_bytes()
+        with fixture.serve("sc-forge", data, port):
+            # Same endpoint, distinct configured URL.
+            wrong = dict(peer, SC_FORGE_REPO=f"http://127.0.0.1:0{port}/siteadmin/trusted")
+            refuse(clone, wrong, b"invalid publisher signature", "forge-trust",
+                   "--pin", current, "--signer", signer)
+        for replacement, message in [
+            (latest[:-32] + bytes.fromhex(old), b"branch tips differ"),
+            (b"SCWM" + latest[4:-32], b"unsigned manifest"),
+            (latest[:-32] + bytes(32), b"missing signed update"),
+            (None, b"missing pinned manifest"),
+        ]:
+            if replacement is None:
+                manifest.unlink()
+            else:
+                manifest.write_bytes(replacement)
+            with fixture.serve("sc-forge", data, port):
+                refuse(clone, peer, message, "fetch", "origin")
+                assert run("sc", "forge-trust", cwd=clone, env=peer) == current
+        manifest.write_bytes(backup)
+        with fixture.serve("sc-forge", data, port):
+            refuse(clone, peer, b"rollback or divergent", "fetch", "origin")
+            refuse(clone, peer, b"already enrolled", "forge-trust", "--recover-from", first, "--pin", old)
+            assert run("sc", "forge-trust", cwd=clone, env=peer) == current
+            run("sc", "forge-trust", "--recover-from", current, "--pin", old, cwd=clone, env=peer)
+            run("sc", "fetch", "origin", cwd=clone, env=peer)
+        manifest.write_bytes(latest)
+        run("sc", "forge-storage", "--data-dir", data, "--repo-id", str(repo["id"]), "--apply")
+        with fixture.serve("sc-forge", data, port):
+            run("sc", "fetch", "origin", cwd=clone, env=peer)
+            assert run("sc", "forge-trust", cwd=clone, env=peer) == current
+        print("PASS pre-revocation rollback refusal, explicit recovery and compacted catch-up")
+
+    return restore
+
+
+def check_native(root, port, env, reader, alice, bob, signer, recipient):
+    unsigned_config = root / "unsigned-config"
+    env = dict(env, XDG_CONFIG_HOME=str(unsigned_config))
     source, peer, outsider = root / "native", root / "peer", root / "uninvited"
     source.mkdir()
     url = "sc+forge::" + env["SC_FORGE_REPO"]
@@ -135,7 +222,22 @@ def check_native(root, port, env, reader, alice, bob):
                               capture_output=True, timeout=15)
     assert mismatch.returncode and b"SC_FORGE_REPO" in mismatch.stderr
     request(204)
+    # Hold the enrollment lock between observing an empty remote and saving its policy.
+    failed = subprocess.run(["sc", "forge-trust", "--pin", "empty", "--signer", signer],
+                            cwd=source, env=dict(env, SC_FORGE_TOKEN=""), capture_output=True, timeout=15)
+    assert failed.returncode
+    lock, = unsigned_config.glob("sc/forge-trust/*.lock")
+    with lock.open("r+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        racing = subprocess.run(["sc", "push", "origin"], cwd=source, env=env, capture_output=True, timeout=30)
+        assert racing.returncode and b"forge trust lock" in racing.stderr, racing.stderr
+        request(204)
     write("push", "origin")
+    env["XDG_CONFIG_HOME"] = str(root / "legacy")
+    signed = subprocess.run(["sc", "push", "origin"], cwd=source, capture_output=True, timeout=15,
+                            env=dict(env, SC_FORGE_SIGNING_IDENTITY=env["SC_IDENTITY"]))
+    assert not (root / "legacy").exists()
+    assert signed.returncode and b"signing requested without enrollment" in signed.stderr, signed.stderr
     original = request(200, token=reader)
     assert original.startswith(b"SCWM")
     compact = subprocess.run(["sc", "remote", "compact", "origin"], cwd=source, env=env,
@@ -179,6 +281,7 @@ def check_native(root, port, env, reader, alice, bob):
     assert subprocess.run(["sc", "switch", "sealed"], cwd=outsider, env=other_env,
                           capture_output=True, timeout=15).returncode
     assert not (outsider / "payload").exists()
+    restore = check_trust(root, port, env, reader, signer, recipient)
     before = request(200)
     write("switch", "main")
     (source / "oversized").write_bytes(secrets.token_bytes(1_100_000))
@@ -187,7 +290,7 @@ def check_native(root, port, env, reader, alice, bob):
                              capture_output=True, timeout=30)
     assert refused.returncode and b"single object" in refused.stderr, refused.stderr
     assert request(200) == before
-    return public, (protected.encode(), secret.encode(), private.encode())
+    return restore, public, (protected.encode(), secret.encode(), private.encode())
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -223,7 +326,8 @@ with tempfile.TemporaryDirectory() as tmp:
         other = sc("keygen", "--out", tmp + "/other")
         third = next(w for w in other.split() if w.startswith("scl-pk-"))
         alice = next(w for w in owner.split() if w.startswith("scl-pk-"))
-        public, sentinels = check_native(Path(tmp), port, env, reader_token, alice, bob)
+        recipient = next(line.split()[-1] for line in reviewer.splitlines() if line.startswith("recipient id:"))
+        restore, public, sentinels = check_native(Path(tmp), port, env, reader_token, alice, bob, signer, recipient)
         if not container:
             busy = subprocess.run([*maintenance, "--apply"], capture_output=True, timeout=15)
             assert busy.returncode and b"stop sc-forge" in busy.stderr
@@ -466,6 +570,9 @@ with tempfile.TemporaryDirectory() as tmp:
             run("docker", "stop", "-t", "20", container)
             shutil.rmtree(data)
             run("docker", "cp", container + ":/data", data)
+
+    if not container:
+        restore(data)
 
     # Work on a stopped copy and keep the original generation for rollback.
     backup = Path(tmp) / "backup"

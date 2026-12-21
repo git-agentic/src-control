@@ -12,7 +12,8 @@ implicit conversion or synchronization between histories.
 
 Clients use `/api/v1/repos/{owner}/{repo}/sc/native/{key}`. The key is
 lowercase hex of the ASCII WAL name. Accept only `manifest`, `log/<seq>`,
-`checkpoints/<seq>` and `packs/<hash>.pack` or `.idx`. A sequence is a
+`checkpoints/<seq>`, `packs/<hash>.pack` or `.idx`, and the
+[`attest/<hash>` extension](0070-trusted-forge-history.md). A sequence is a
 zero-padded 20-digit u64 and a hash is 64 lowercase hex characters.
 
 * GET requires repository read access and scope. It returns 200 with

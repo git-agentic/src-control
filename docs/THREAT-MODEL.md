@@ -736,6 +736,17 @@ identity. Writers can corrupt or rewind history, bypass Git-only policy and
 consume storage. Trust publishers, check provenance locally and keep
 independent backups. See [ADR-0068](adr/0068-native-forge.md).
 
+[Trusted native history](adr/0070-trusted-forge-history.md) detects an
+unsigned replacement, changed branch map or history that fails to extend
+a client's saved pin. This includes replay of a private manifest from before
+a revocation the client has seen. A recipient retains previously accessible
+data. Trust the initial pin, publisher keys, exact URL, client environment
+and local configuration directory independently. A fresh profile lacks this
+protection until enrollment. A host can withhold updates, show different
+signed proposals to different readers or cause denial of service. An
+authorized publisher can authorize stale data. Compare pins out of band.
+Signing exposes publisher public keys and update links to forge readers.
+
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
 the current manifest. A valid older manifest can still omit newer work.

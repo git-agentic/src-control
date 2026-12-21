@@ -226,6 +226,7 @@ fn hand_built(s: &impl Store, n: u64, ck: u64) -> Vec<(String, ObjectId)> {
         }
     }
     let m = Manifest {
+        attestation: None,
         head_seq: n,
         checkpoint_seq: ck,
         head_branch: "b-1".into(),
@@ -824,6 +825,7 @@ fn a_remote_past_max_list_regains_folding_after_compaction() {
         refs.push((format!("b-{seq}"), *tip));
     }
     let m = Manifest {
+        attestation: None,
         head_seq: ENTRIES,
         checkpoint_seq: 0,
         head_branch: "b-1".into(),

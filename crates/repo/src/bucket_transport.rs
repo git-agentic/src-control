@@ -16,6 +16,8 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 mod compact;
+mod trust;
+pub use trust::forge_trust;
 mod native;
 pub use native::{forge_storage, StorageReport};
 #[cfg(test)]
@@ -76,8 +78,9 @@ struct WalView {
 /// every read method here, by
 /// construction.
 pub struct BucketTransport {
+    trust: Option<trust::Trust>,
     bucket: Box<dyn Bucket>,
-    view: RefCell<Option<WalView>>,
+    view: RefCell<Option<Box<WalView>>>,
     /// Body bytes of the most recently used pack (walk locality: `get_pack`
     /// and repeated `get_object` calls tend to hit the same pack back to
     /// back, so caching the last one avoids re-fetching it byte for byte).
@@ -370,6 +373,13 @@ impl BucketTransport {
             BucketScheme::Forge => Box::new(scl_objio::ForgeBucket::open(&parsed.bucket)?),
             BucketScheme::Git => Box::new(scl_objio::GitBucket::open(&parsed.bucket)?),
         };
+        if parsed.scheme == BucketScheme::Forge {
+            return Self::with_trust(
+                bucket,
+                false,
+                Some(trust::Trust::open(&parsed.bucket, false)?),
+            );
+        }
         BucketTransport::build(bucket, parsed.scheme == BucketScheme::Git)
     }
 
@@ -432,7 +442,16 @@ impl BucketTransport {
     }
 
     fn build(bucket: Box<dyn Bucket>, git_carrier: bool) -> Result<BucketTransport> {
+        Self::with_trust(bucket, git_carrier, None)
+    }
+
+    fn with_trust(
+        bucket: Box<dyn Bucket>,
+        git_carrier: bool,
+        trust: Option<trust::Trust>,
+    ) -> Result<Self> {
         let t = BucketTransport {
+            trust,
             bucket,
             view: RefCell::new(None),
             pack_cache: RefCell::new(None),
@@ -515,6 +534,9 @@ impl BucketTransport {
                 Ok(())
             }
             Fetched::Absent => {
+                if let Some(t) = &self.trust {
+                    t.check_empty()?;
+                }
                 *self.view.borrow_mut() = None;
                 self.absent_at.set(Some(Instant::now()));
                 Ok(())
@@ -617,7 +639,10 @@ impl BucketTransport {
             let live: std::collections::HashSet<&String> = packs.iter().collect();
             self.leaf_cache.borrow_mut().retain(|h, _| live.contains(h));
         }
-        *self.view.borrow_mut() = Some(WalView {
+        if let Some(t) = &self.trust {
+            t.check(self.bucket.as_ref(), &manifest, &refs)?;
+        }
+        *self.view.borrow_mut() = Some(Box::new(WalView {
             tag,
             manifest,
             tail: entries.iter().map(|e| e.seq).collect(),
@@ -625,7 +650,7 @@ impl BucketTransport {
             index,
             packs,
             pack_sizes,
-        });
+        }));
         Ok(())
     }
 
@@ -842,7 +867,7 @@ impl BucketTransport {
     /// next over-threshold push retries. The push that triggered this has
     /// already durably landed.
     fn maybe_fold_checkpoint(&self) -> Result<()> {
-        let (head_seq, checkpoint_seq, head_branch, tag, refs, packs) = {
+        let (head_seq, checkpoint_seq, head_branch, tag, refs, packs, attestation) = {
             let view = self.view.borrow();
             let Some(v) = view.as_ref() else {
                 return Ok(());
@@ -857,6 +882,7 @@ impl BucketTransport {
                     .map(|(b, id)| (b.clone(), *id))
                     .collect::<Vec<_>>(),
                 v.packs.clone(),
+                v.manifest.attestation,
             )
         };
         if head_seq - checkpoint_seq <= CHECKPOINT_INTERVAL {
@@ -903,6 +929,7 @@ impl BucketTransport {
         self.bucket
             .put_new(&checkpoint_key(head_seq), &ck.encode())?;
         let manifest = Manifest {
+            attestation,
             head_seq,
             checkpoint_seq: head_seq,
             head_branch,
@@ -1012,6 +1039,9 @@ impl Transport for BucketTransport {
     }
 
     fn push_inventory(&mut self, branch: &str) -> Result<(Option<ObjectId>, ObjectProbe<'_>)> {
+        if let Some(t) = &self.trust {
+            t.check_push()?;
+        }
         self.refresh()?;
         let view = self.view.get_mut().as_ref();
         let tip = view.and_then(|v| v.refs.get(branch).copied());
@@ -1240,6 +1270,27 @@ impl Transport for BucketTransport {
                 }
                 checked_against = Some((current, trusted));
             }
+            let attestation = {
+                let view = self.view.borrow();
+                if let Some(t) = &self.trust {
+                    t.sign(
+                        self.bucket.as_ref(),
+                        view.as_deref(),
+                        &head_branch,
+                        branch,
+                        *id,
+                    )?
+                } else if view
+                    .as_ref()
+                    .is_some_and(|v| v.manifest.attestation.is_some())
+                {
+                    return Err(Error::Wal(
+                        "signed refs require a native forge client".into(),
+                    ));
+                } else {
+                    None
+                }
+            };
             // Claim a log slot for this attempt. `put_new` on `log/<seq>` is
             // the claim: if another writer already landed that seq, we didn't
             // win it and try the next one — the entry we didn't win becomes
@@ -1268,6 +1319,7 @@ impl Transport for BucketTransport {
                 try_seq += 1;
             };
             let manifest = Manifest {
+                attestation,
                 head_seq: seq,
                 checkpoint_seq,
                 head_branch,
@@ -1275,10 +1327,17 @@ impl Transport for BucketTransport {
             // Last look before the commit point, to keep the window in which a
             // concurrent sweep could still remove a pack as small as possible.
             self.ensure_packs_present(&pending)?;
+            let _enrollment = match (&self.trust, &prev_tag) {
+                (Some(t), None) => t.guard_first_publish()?,
+                _ => None,
+            };
             if let Some(new_tag) =
                 self.bucket
                     .put_if_tag("manifest", &manifest.encode(), prev_tag.as_deref())?
             {
+                if let (Some(t), Some(id)) = (&self.trust, attestation) {
+                    t.advance(id)?;
+                }
                 // Committed. The manifest we wrote is the current one at the tag
                 // the CAS returned, so build the view from it instead of reading
                 // it back; if that fails, fall back to a plain re-read.
@@ -1423,6 +1482,7 @@ mod tests {
         };
         assert!(bucket.put_new(&log_key(1), &entry.encode()).unwrap());
         let m = Manifest {
+            attestation: None,
             head_seq: 1,
             checkpoint_seq: 0,
             head_branch: "main".into(),
@@ -1514,6 +1574,7 @@ mod tests {
         };
         bucket.put_new(&log_key(2), &orphan.encode()).unwrap();
         let m = Manifest {
+            attestation: None,
             head_seq: 1,
             checkpoint_seq: 0,
             head_branch: "main".into(),
@@ -2231,6 +2292,7 @@ mod tests {
             packs.push(hash);
         }
         let m = Manifest {
+            attestation: None,
             head_seq: n,
             checkpoint_seq: 0,
             head_branch: "b-1".into(),
@@ -2560,10 +2622,11 @@ mod tests {
             let branch = format!("b-{i}");
             refs.insert(branch.clone(), ObjectId::of(branch.as_bytes()));
         }
-        *t.view.borrow_mut() = Some(WalView {
+        *t.view.borrow_mut() = Some(Box::new(WalView {
             tag: "fake-tag".to_string(),
             tail: Vec::new(),
             manifest: Manifest {
+                attestation: None,
                 head_seq: CHECKPOINT_INTERVAL + 100, // well past the fold threshold
                 checkpoint_seq: 0,
                 head_branch: "main".to_string(),
@@ -2572,7 +2635,7 @@ mod tests {
             index: BTreeMap::new(),
             packs: Vec::new(),
             pack_sizes: BTreeMap::new(),
-        });
+        }));
 
         // The triggering push's own commit already landed (that's what put
         // this over-cap view in place); the fold itself must be a no-op —

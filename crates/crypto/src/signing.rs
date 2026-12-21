@@ -198,6 +198,16 @@ pub fn verify_transcript_sig(signer: &[u8; 32], id: &[u8; 32], sig: &[u8; 64]) -
     verify_id(TRANSCRIPT_SIG_DOMAIN, signer, id, sig)
 }
 
+/// Sign a native forge ref transition (ADR-0070).
+pub fn sign_forge(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
+    sign_id(b"sc-forge-refs-v1", key, digest)
+}
+
+/// Check a native forge ref transition.
+pub fn verify_forge(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify_id(b"sc-forge-refs-v1", &key.to_bytes(), digest, sig)
+}
+
 /// Sign the digest of a sandbox execution record, separately from repository objects.
 pub fn sign_execution(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     sign_id(b"sc-execution-v1", key, digest)
@@ -291,6 +301,10 @@ mod tests {
         assert!(!verify_execution(&sk.public(), &idb, &tsig));
         let execution = sign_execution(sk, &idb);
         assert!(verify_execution(&sk.public(), &idb, &execution));
+        let update = sign_forge(sk, &idb);
+        assert!(verify_forge(&sk.public(), &idb, &update));
+        assert!(!verify_forge(&sk.public(), &idb, &execution));
+        assert!(!verify_execution(&sk.public(), &idb, &update));
         assert!(!verify_snapshot_sig(
             &sk.public().to_bytes(),
             &idb,

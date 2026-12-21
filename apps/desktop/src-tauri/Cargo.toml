@@ -24,7 +24,7 @@ tauri-plugin-dialog = "2.7.1"
 toml = "1.1.2"
 
 [dev-dependencies]
-scl-crypto = { version = "0.8.0", path = "../../../crates/crypto" }
+scl-crypto = { version = "0.9.0", path = "../../../crates/crypto" }
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }

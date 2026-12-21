@@ -98,6 +98,7 @@ fn push_string(out: &mut Vec<u8>, s: &str) {
 /// successful append.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
+    pub attestation: Option<ObjectId>,
     pub head_seq: u64,
     pub checkpoint_seq: u64,
     pub head_branch: String,
@@ -108,23 +109,37 @@ impl Manifest {
     /// in declaration order, all little-endian.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(MANIFEST_MAGIC);
+        out.extend_from_slice(if self.attestation.is_some() {
+            b"SCWT"
+        } else {
+            MANIFEST_MAGIC
+        });
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&self.head_seq.to_le_bytes());
         out.extend_from_slice(&self.checkpoint_seq.to_le_bytes());
         push_string(&mut out, &self.head_branch);
+        if let Some(id) = self.attestation {
+            out.extend_from_slice(id.as_bytes());
+        }
         out
     }
 
     /// Strictly decode a manifest: bad magic, unknown version, any length
     /// that overruns the buffer, or trailing bytes are all refused.
     pub fn decode(bytes: &[u8]) -> Result<Manifest> {
-        let mut c = header(bytes, MANIFEST_MAGIC, "manifest")?;
+        let signed = bytes.starts_with(b"SCWT");
+        let mut c = header(
+            bytes,
+            if signed { b"SCWT" } else { MANIFEST_MAGIC },
+            "manifest",
+        )?;
         let head_seq = c.u64()?;
         let checkpoint_seq = c.u64()?;
         let head_branch = c.string(MAX_NAME)?;
+        let attestation = signed.then(|| c.id()).transpose()?;
         c.done()?;
         Ok(Manifest {
+            attestation,
             head_seq,
             checkpoint_seq,
             head_branch,
@@ -328,6 +343,7 @@ mod tests {
     #[test]
     fn manifest_round_trips_and_rejects_garbage() {
         let m = Manifest {
+            attestation: None,
             head_seq: 7,
             checkpoint_seq: 0,
             head_branch: "main".into(),
@@ -381,6 +397,7 @@ mod tests {
     fn decode_caps_hostile_lengths() {
         // a length prefix claiming 1 GiB must fail fast, not allocate
         let mut evil = Manifest {
+            attestation: None,
             head_seq: 1,
             checkpoint_seq: 0,
             head_branch: "m".into(),
