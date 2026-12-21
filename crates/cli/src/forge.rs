@@ -131,7 +131,7 @@ pub fn watch(mut after: u64, once: bool) -> Result<()> {
     }
 }
 
-fn tools(write: bool, private: bool) -> Vec<Value> {
+fn tools(write: bool, private: bool, checks: bool) -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: Value| {
         json!({
             "name":name,"description":description,
@@ -215,6 +215,10 @@ fn tools(write: bool, private: bool) -> Vec<Value> {
                 json!(["source", "target", "title"]),
             ));
             for (name, description) in [
+                (
+                    "private_check",
+                    "Run the locally pinned check on the encrypted pull's proposed squash",
+                ),
                 ("private_update", "Refresh both tips and clear verdict"),
                 ("private_comment", "Append an encrypted comment"),
                 (
@@ -227,6 +231,9 @@ fn tools(write: bool, private: bool) -> Vec<Value> {
                     "Squash approved changes into the private target",
                 ),
             ] {
+                if name == "private_check" && !checks {
+                    continue;
+                }
                 let mut fields = json!({"id":text,"revision":text});
                 if name == "private_comment" {
                     fields["text"] = text.clone();
@@ -255,8 +262,38 @@ fn private_tip() -> Result<String> {
     Ok(tip.to_hex())
 }
 
-fn call(name: &str, args: &Value, write: bool, private: bool) -> Result<Value> {
-    let tool = tools(write, private)
+fn run_check(
+    dir: &Path,
+    spec: &bucket_transport::PrivateCheck,
+    identity: &scl_crypto::Identity,
+) -> Result<bucket_transport::CheckOutput> {
+    use super::sandbox;
+    sandbox::validate_image(&spec.image)?;
+    let signing = identity
+        .signing
+        .as_ref()
+        .context("check needs a signing key")?;
+    let archive = sandbox::archive(dir, true)?;
+    let receipt = sandbox::execute(
+        &archive,
+        &[],
+        signing,
+        &spec.image,
+        spec.seconds,
+        &spec.command,
+        &[],
+        None,
+    )?;
+    receipt.check(&signing.public().to_key_string())?;
+    Ok(bucket_transport::CheckOutput {
+        archive: scl_core::ObjectId::of(&archive),
+        exit: receipt.execution.exit,
+        output: hex::decode(receipt.execution.output_hex)?,
+    })
+}
+
+fn call(name: &str, args: &Value, write: bool, private: bool, checks: bool) -> Result<Value> {
+    let tool = tools(write, private, checks)
         .into_iter()
         .find(|t| t["name"] == name)
         .context("unknown or disabled tool")?;
@@ -332,11 +369,17 @@ fn call(name: &str, args: &Value, write: bool, private: bool) -> Result<Value> {
                 PathBuf::from(std::env::var_os("SC_FORGE_REVIEW").context("set SC_FORGE_REVIEW")?);
             ensure!(path.is_absolute(), "use an absolute review policy path");
             let policy = std::fs::read(path)?;
+            let identity = super::load_identity_full(None)?;
             Ok(super::open_repo()?.private_review_tool(
-                &super::load_identity_full(None)?,
+                &identity,
                 &policy,
                 name,
                 args,
+                &|dir, spec| {
+                    run_check(dir, spec, &identity).map_err(|e| {
+                        scl_repo::Error::InvalidArgument(format!("check did not complete: {e}"))
+                    })
+                },
             )?)
         }
         _ => bail!("unknown tool"),
@@ -345,14 +388,14 @@ fn call(name: &str, args: &Value, write: bool, private: bool) -> Result<Value> {
 
 pub fn run(name: &str, args: &str) -> Result<()> {
     let result = if name == "list" {
-        json!(tools(true, true))
+        json!(tools(true, true, true))
     } else {
         let input = if args == "-" {
             serde_json::from_reader(std::io::stdin().lock().take(65536))?
         } else {
             serde_json::from_str(args)?
         };
-        call(name, &input, true, true)?
+        call(name, &input, true, true, true)?
     };
     super::print_line(&result.to_string());
     Ok(())
@@ -397,9 +440,9 @@ fn rpc(msg: Value, available: &[Value], handler: &Handler) -> Option<Value> {
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-pub fn mcp(write: bool, private: bool) -> Result<()> {
-    serve(&tools(write, private), &|name, args, _| {
-        call(name, args, write, private)
+pub fn mcp(write: bool, private: bool, checks: bool) -> Result<()> {
+    serve(&tools(write, private, checks), &|name, args, _| {
+        call(name, args, write, private, checks)
     })
 }
 
@@ -438,7 +481,7 @@ mod tests {
                 json!({"sha":"a".repeat(40),"context":"ci","state":"ok"}),
             ),
         ] {
-            let error = call(name, &args, true, true).unwrap_err().to_string();
+            let error = call(name, &args, true, true, true).unwrap_err().to_string();
             assert!(
                 error.starts_with("invalid") || error.starts_with("unknown argument"),
                 "{error}"

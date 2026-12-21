@@ -40,7 +40,9 @@ in-memory clones. The workspace implements the following capabilities.
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.
    [Private pulls](docs/FORGE-OPERATIONS.md#private-pull-requests) keep discussion
-   encrypted and let two people review, sign and merge locally.
+   encrypted and let two people review, sign and merge locally. Optional
+   [encrypted checks](docs/FORGE-OPERATIONS.md#encrypted-checks) run the proposed
+   squash on the reviewer's machine and seal the result for both participants.
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run
    on a Linux Docker copy of a workspace with no external network, explicit
    secret grants and a signed receipt. Changes stay inside the container.

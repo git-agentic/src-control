@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.12.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.12.0
+docker load -i "$DIR/sc-forge-0.13.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.13.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,8 +93,8 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host,
-load the previous verified v0.11.0 image too and run
-`bash "$forge" rehearse sc-forge:0.12.0 sc-forge:0.11.0`. Omit the previous
+load the previous verified v0.12.0 image too and run
+`bash "$forge" rehearse sc-forge:0.13.0 sc-forge:0.12.0`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -462,6 +462,54 @@ free. The forge sees metadata and any enrolled publisher can push directly.
 For agents, `sc mcp --private-pulls` allows plaintext reads. Adding
 `--allow-write` also grants the identity's signing and publishing powers.
 See [ADR-0073](adr/0073-private-pulls.md) for limits.
+
+### Encrypted checks
+
+Upgrade both clients before opening a gated pull. Add the same top-level
+`check` field to both review policies. For example, with a reviewed
+`ci/check` shell script in the proposed tree, use this field alongside
+`repository`, `author` and `reviewer`.
+
+```json
+{
+  "check": {
+    "image": "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4",
+    "command": ["sh", "ci/check"],
+    "seconds": 30
+  }
+}
+```
+
+On the reviewer's trusted Linux host, pre-pull the pinned image and
+provide Docker, GNU tar and tmpfs at `/dev/shm`. Use a timeout of 1–600
+seconds. The runner receives the proposed squash including target-only
+files, without host mounts, external networking or secret grants.
+Use ordinary files and executables. The archive limit is 64 MiB. As with other
+[isolated runs](adr/0062-isolated-agent-execution.md#evidence), output
+over 1 MiB aborts execution without a result and leaves the check pending.
+Use a quiet test command and reserve output for diagnostics.
+
+After inspecting the diff, the reviewer runs the check and reads the
+updated journal before signing the verdict.
+
+```sh
+sc forge private_check '{"id":"<journal>","revision":"<reviewed>"}'
+sc forge private_pull '{"id":"<journal>"}'
+```
+
+Use the returned revision for each next write. The author needs both
+`check: passed` and approval to merge. A new run replaces any prior pass
+with `pending` before execution. If interrupted, inspect again and retry
+with the latest revision. Each completed run uses two of 256 journal
+events. After either tip changes, update the pull, check and approve
+again. A different or missing policy requires closing and reopening.
+An ungated pull shows a null check.
+
+Read the signed events for the exit code and first 8192 bytes of combined
+output as `output_hex` with a `truncated` flag. Keep this output private
+and treat it as untrusted. MCP execution requires
+`sc mcp --private-pulls --allow-write --allow-checks`. The caller supplies
+only the ID and revision. See [ADR-0074](adr/0074-private-checks.md).
 
 ## Serving
 ```sh

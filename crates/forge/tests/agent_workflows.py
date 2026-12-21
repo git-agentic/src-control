@@ -331,7 +331,10 @@ def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
 
     def edit(branch, content):
         author("switch", branch)
-        (writer / (branch + ".txt")).write_text(content)
+        path = writer / (branch + ".txt")
+        path.write_text(content)
+        if branch == "candidate":
+            path.chmod(0o755)
         author("commit", "-m", "private edit")
         author("push", "origin")
         author("switch", "main")
@@ -382,7 +385,7 @@ def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
     assert closed["state"] == "closed"
     denied(review, "comment", **at(closed), text=comment)
     pull = call(author, "open", **pair)
-    assert pull["state"] == "open" and not pull["stale"]
+    assert pull["state"] == "open" and not pull["stale"] and pull["check"] is None
     mcp("pulls", "--allow-write", error=True)
     assert incoming in mcp("pull", "--private-pulls", id=pull["id"])["diff"]
     mcp("comment", "--private-pulls", error=True, **at(pull), text=comment)
@@ -429,7 +432,77 @@ def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
     assert revert["integrated"] == follow["source_tip"]
     assert "-%s follow-up" % incoming in call(review, "pull", id=revert["id"])["diff"]
     print("PASS private pull lifecycle, MCP gates, exact approvals, stale tips and sealed merge")
-    return tuple(value.encode() for value in (title, comment, incoming, existing))
+
+    # CI runs the proposed squash, including the target-only file, with no grants.
+    marker = secrets.token_hex(12)
+    for branch, content in (("candidate", "broken"), ("stable", marker)):
+        author("branch", branch, "--private", "--to", "bob")
+        edit(branch, content)
+    check = dict(image=image, seconds=30, command=["sh", "-ec", """
+        test "$(wc -c <&3)" -eq 0
+        test -z "${SC_FORGE_TOKEN-}"
+        test -x candidate.txt
+        test ! -x stable.txt
+        cat stable.txt
+        cat candidate.txt >&2
+        test "$(cat candidate.txt)" = fixed || { head -c 8192 /dev/zero; exit 17; }
+    """])
+    policy = dict(json.loads(pins), check=check)
+    config.write_text(json.dumps(policy))
+    assert any(p["id"] == merged["id"] for p in call(review, "pulls"))
+    ci = call(author, "open", source="candidate", target="stable", title=title)
+    assert ci["check"] == "required"
+    approved = call(review, "verdict", **at(ci), verdict="approve")
+    denied(author, "merge", **at(approved))
+    denied(author, "check", **at(approved))
+    for override in (dict(command=["true"]), dict(image=image), dict(grants=["API_TOKEN"])):
+        denied(review, "check", **at(approved), **override)
+    mcp("check", "--private-pulls", "--allow-write", error=True, **at(approved))
+    failed = call(review, "check", **at(approved))
+    assert failed["check"] == "failed"
+    denied(author, "merge", **at(failed))
+
+    def receipt(sc, summary, code, output):
+        view = call(sc, "pull", id=summary["id"])
+        event = view["events"][-1]
+        assert event["source_tip"] == summary["source_tip"] and event["target_tip"] == summary["target_tip"]
+        result = event["action"]["check"]
+        assert result["exit"] == code and bytes.fromhex(result["output_hex"]) == output.encode()[:8192]
+        assert result["truncated"] == (len(output.encode()) > 8192)
+        assert len(result["tree"]) == len(result["archive"]) == 64
+        return result
+
+    receipt(author, failed, 17, marker + "broken" + "\0" * 8192)
+    edit("candidate", "fixed")
+    denied(review, "check", **at(failed))
+    updated = call(author, "update", **at(failed))
+    assert updated["check"] == "required" and updated["verdict"] is None
+    passed = mcp("check", "--private-pulls", "--allow-write", "--allow-checks", **at(updated))
+    assert passed["check"] == "passed"
+    first = receipt(author, passed, 0, marker + "fixed")
+    denied(author, "merge", **at(passed))
+    approved = call(review, "verdict", **at(passed), verdict="approve")
+    edit("stable", marker + "2")
+    stale = call(author, "pull", id=ci["id"])
+    assert stale["check"] == "stale" and stale["verdict"] is None
+    denied(author, "merge", **at(approved))
+    updated = call(author, "update", **at(approved))
+    assert updated["check"] == "required" and updated["verdict"] is None
+    passed = call(review, "check", **at(updated))
+    second = receipt(author, passed, 0, marker + "2fixed")
+    assert first["tree"] != second["tree"] and first["archive"] != second["archive"]
+    approved = call(review, "verdict", **at(passed), verdict="approve")
+    for altered in (pins, json.dumps(dict(policy, check=dict(check, command=["true"])))):
+        config.write_text(altered)
+        denied(author, "merge", **at(approved))
+    config.write_text(json.dumps(policy))
+    assert call(author, "merge", **at(approved))["state"] == "merged"
+    fresh = clone("after-ci")
+    fresh("switch", "stable")
+    assert (root / "after-ci/candidate.txt").read_text() == "fixed"
+    assert (root / "after-ci/stable.txt").read_text() == marker + "2"
+    print("PASS encrypted CI, pinned policy, CLI/MCP gates, sealed logs and exact squash")
+    return tuple(value.encode() for value in (title, comment, incoming, existing, marker, marker.encode().hex()))
 
 
 def check_native(root, port, env, reader, alice, bob, signer, recipient):

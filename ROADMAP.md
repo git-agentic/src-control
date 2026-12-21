@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P56 — Encrypted checks** | Test a private squash locally | Require a signed reviewer check and current approval, with encrypted logs and explicit MCP execution permission. | [0074](docs/adr/0074-private-checks.md) |
 | **P55 — Private pull requests** | Review encrypted changes locally | Discuss and sign exact revisions via CLI or MCP, then squash approved changes atomically on a native forge. | [0073](docs/adr/0073-private-pulls.md) |
 | **P54 — Multi-client trust** | Coordinate checkpoints across clients | Export, compare and import verified pins, including missed publisher rotations. Inspect trust through JSON and MCP. | [0072](docs/adr/0072-trust-bundles.md) |
 | **P53 — Publisher rotation** | Replace trusted publishers without rewriting branch history | Verify local and remote pins, rotate the signer set and confirm it independently on peers. | [0071](docs/adr/0071-publisher-rotation.md) |

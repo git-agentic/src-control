@@ -10,6 +10,12 @@ use crate::private::{copy_closure_public, wrapped_ids, PrivateCtx};
 use crate::repo::{push_file_diff, Repo};
 use crate::worktree::tree_file_entries_with_perms;
 
+enum Purpose<'a> {
+    Review,
+    Publish,
+    Check(&'a std::path::Path),
+}
+
 struct PullTree {
     target: PrivateCtx,
     snapshot: Snapshot,
@@ -30,8 +36,22 @@ impl Repo {
         readers: &[PublicKey],
     ) -> Result<String> {
         Ok(self
-            .private_pull_tree(source, target, integrated, sk, readers, false)?
+            .private_pull_tree(source, target, integrated, sk, readers, Purpose::Review)?
             .diff)
+    }
+
+    pub(crate) fn checkout_pull(
+        &self,
+        source: ObjectId,
+        target: ObjectId,
+        integrated: Option<ObjectId>,
+        sk: &SecretKey,
+        readers: &[PublicKey],
+        dir: &std::path::Path,
+    ) -> Result<ObjectId> {
+        let tree =
+            self.private_pull_tree(source, target, integrated, sk, readers, Purpose::Check(dir))?;
+        Ok(crate::private::build_tree_objects(&tree.entries)?.0)
     }
 
     /// Seal a squash with only the target tip as parent. The caller must
@@ -50,7 +70,7 @@ impl Repo {
             entries,
             blobs,
             ..
-        } = self.private_pull_tree(source, target, integrated, sk, readers, true)?;
+        } = self.private_pull_tree(source, target, integrated, sk, readers, Purpose::Publish)?;
         let arc = self.vfs().store();
         let mut store = arc.lock().unwrap();
         let mut index = target.index.clone();
@@ -90,7 +110,7 @@ impl Repo {
         integrated: Option<ObjectId>,
         sk: &SecretKey,
         readers: &[PublicKey],
-        publishing: bool,
+        purpose: Purpose<'_>,
     ) -> Result<PullTree> {
         self.guard_states()?;
         self.refuse_on_partial("private pull requests")?;
@@ -187,10 +207,30 @@ impl Repo {
             .into_iter()
             .map(|f| (f.path, f.bytes, f.mode))
             .collect();
-        if publishing {
+        if matches!(purpose, Purpose::Publish) {
             let report = self.scan_files(&files)?;
             if !report.is_empty() {
                 return Err(Error::SecretDetected(report));
+            }
+        }
+        if let Purpose::Check(dir) = purpose {
+            std::fs::create_dir(dir)?;
+            for (path, bytes, mode) in &files {
+                // The sandbox archive excludes Git metadata and carries only regular files.
+                if path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+                    || !matches!(*mode, scl_core::FileMode::FILE | scl_core::FileMode::EXEC)
+                {
+                    return Err(Error::PrivateUnsupported("unsupported check input".into()));
+                }
+                let full = crate::worktree::safe_join(dir, path)?;
+                std::fs::create_dir_all(full.parent().unwrap())?;
+                std::fs::write(&full, bytes)?;
+                // Preserve the signed mode regardless of the reviewer's umask.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode.0))?;
+                }
             }
         }
         let mut entries = BTreeMap::new();
