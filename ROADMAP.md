@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P53 — Publisher rotation** | Replace trusted publishers without rewriting branch history | Verify local and remote pins, rotate the signer set and confirm it independently on peers. | [0071](docs/adr/0071-publisher-rotation.md) |
 | **P52 — Trusted native history** | Detect replay of previously seen forge history | Enroll publishers, verify signed branch updates and explicitly recover a restored pin with `sc forge-trust`. | [0070](docs/adr/0070-trusted-forge-history.md) |
 | **P51 — Native storage** | Maintain a stopped forge | Inspect bytes and live packs, verify the WAL, merge small packs and reclaim aged orphans with `sc forge-storage`. | [0069](docs/adr/0069-native-storage.md) |
 | **P50 — Native forge** | Share encrypted sc history directly on a private forge | Push, clone and fetch via `sc+forge::` with local decryption, scoped repository tokens and a separate Git history. | [0068](docs/adr/0068-native-forge.md) |

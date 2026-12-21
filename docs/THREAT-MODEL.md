@@ -747,6 +747,13 @@ signed proposals to different readers or cause denial of service. An
 authorized publisher can authorize stale data. Compare pins out of band.
 Signing exposes publisher public keys and update links to forge readers.
 
+[Publisher rotation](adr/0071-publisher-rotation.md) requires each client
+to confirm a new set independently. A publisher removed from that set
+cannot authorize new updates on clients that adopted it. Clients on an
+older view still trust the old set. Remove obsolete forge tokens and
+repository permissions separately. Rotate recipient keys separately if
+the same identity could decrypt data. The server sees a digest of the set.
+
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
 the current manifest. A valid older manifest can still omit newer work.

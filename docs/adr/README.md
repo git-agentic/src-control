@@ -81,6 +81,7 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0068](0068-native-forge.md) | Native collaboration on sc-forge | Accepted, offline compaction added by 0069 | 50 |
 | [0069](0069-native-storage.md) | Offline native forge maintenance | Accepted | 51 |
 | [0070](0070-trusted-forge-history.md) | Client-pinned native forge history | Accepted | 52 |
+| [0071](0071-publisher-rotation.md) | Native forge publisher rotation | Accepted | 53 |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,

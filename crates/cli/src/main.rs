@@ -66,8 +66,14 @@ enum Cmd {
         #[arg(long)]
         pin: Option<String>,
         /// Authorized public signing key (repeat for multiple publishers).
-        #[arg(long, requires = "pin")]
+        #[arg(long)]
         signer: Vec<String>,
+        /// Replace all publishers at this exact local pin. Add --pin NEW to adopt a rotation.
+        #[arg(long, requires = "signer", conflicts_with = "recover_from")]
+        rotate_from: Option<String>,
+        /// List local publishers and verify the remote without advancing the pin.
+        #[arg(long, conflicts_with_all = ["pin", "signer", "rotate_from", "recover_from"])]
+        status: bool,
         /// Confirm the full current local pin before accepting a restored backup.
         #[arg(long, requires = "pin", conflicts_with = "signer")]
         recover_from: Option<String>,
@@ -1287,15 +1293,20 @@ fn real_main() -> Result<()> {
             pin,
             signer,
             recover_from,
+            rotate_from,
+            status,
         } => {
-            println!(
-                "{}",
-                scl_repo::bucket_transport::forge_trust(
-                    pin.as_deref(),
-                    &signer,
-                    recover_from.as_deref()
-                )?
-            );
+            use scl_repo::bucket_transport::{forge_trust, forge_trust_status, rotate_publishers};
+            if status {
+                println!("{}", forge_trust_status()?);
+            } else if let Some(from) = rotate_from {
+                println!("{}", rotate_publishers(&from, pin.as_deref(), &signer)?);
+            } else {
+                println!(
+                    "{}",
+                    forge_trust(pin.as_deref(), &signer, recover_from.as_deref())?
+                );
+            }
             Ok(())
         }
         Cmd::ForgeStorage {
