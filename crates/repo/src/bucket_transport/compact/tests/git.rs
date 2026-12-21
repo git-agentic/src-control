@@ -1168,6 +1168,7 @@ fn chain(
         hashes.push(hash);
     }
     let m = Manifest {
+        attestation: None,
         head_seq: packs.len() as u64,
         checkpoint_seq: 0,
         head_branch: "b-1".into(),

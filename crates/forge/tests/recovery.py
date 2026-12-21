@@ -26,9 +26,11 @@ def serve_args(binary, data):
 
 
 @contextlib.contextmanager
-def serve(binary, data):
+def serve(binary, data, port=0):
+    args = serve_args(binary, data)
+    args[args.index("--listen") + 1] = f"127.0.0.1:{port}"
     with tempfile.TemporaryFile() as log:
-        child = subprocess.Popen(serve_args(binary, data), stderr=log)
+        child = subprocess.Popen(args, stderr=log)
         try:
             deadline = time.monotonic() + 15
             while True:

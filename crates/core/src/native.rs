@@ -20,6 +20,7 @@ pub fn decode_key(encoded: &str) -> Option<String> {
         Some(("log" | "checkpoints", seq)) => {
             seq.len() == 20 && seq.bytes().all(|b| b.is_ascii_digit()) && seq.parse::<u64>().is_ok()
         }
+        Some(("attest", hash)) => digest(hash),
         Some(("packs", file)) => {
             matches!(file.split_once('.'), Some((hash, "pack" | "idx")) if digest(hash))
         }

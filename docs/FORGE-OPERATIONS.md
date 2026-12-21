@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.8.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.8.0
+docker load -i "$DIR/sc-forge-0.9.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.9.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,7 +93,7 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
-`bash "$forge" rehearse sc-forge:0.8.0 PREVIOUS_IMAGE`. Omit the previous
+`bash "$forge" rehearse sc-forge:0.9.0 PREVIOUS_IMAGE`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -140,7 +140,8 @@ Create a private forge repository first. Install curl 8.3 or newer on the
 client. Supply `SC_FORGE_TOKEN` through the environment with
 `write:repository` for push or `read:repository` for clone and fetch.
 Set the exact repository URL independently of the checkout. Use HTTPS
-except for a local `http://127.0.0.1:PORT` instance.
+except for a local `http://127.0.0.1:PORT` instance. For signed updates,
+[enroll before the first push](#trusted-native-history).
 
 ```sh
 export SC_FORGE_REPO=https://git.example.com/team/project
@@ -170,6 +171,54 @@ increases memory exposure on other routes. A 413 means the upload is
 too large. Retry a 503 after other requests finish. Monitor owner quota
 and disk space. Interrupted uploads can leave orphans. See
 [ADR-0068](adr/0068-native-forge.md) and the maintenance procedure below.
+
+### Trusted native history
+
+Pause all publishers before enrolling a new empty native store. Configure the exact `SC_FORGE_REPO` and
+token as above. Exchange public signing keys from `sc keygen` through an
+independent authenticated channel. Repeat `--signer` for every authorized
+publisher on every client. Each can sign all branch tips.
+
+```sh
+# First publisher, before the first push
+sc forge-trust --pin empty --signer "$PUBLISHER_PUBLIC_KEY"
+SC_FORGE_SIGNING_IDENTITY="$HOME/.config/sc/identity" sc push hosted
+sc forge-trust
+```
+
+Share the printed full pin with readers independently. Pause pushes during
+enrollment. Every publisher supplies an absolute v2 identity path on pushes.
+
+```sh
+# Each additional client, before clone
+sc forge-trust --pin "$VERIFIED_PIN" --signer "$PUBLISHER_PUBLIC_KEY"
+sc clone "sc+forge::$SC_FORGE_REPO" project
+```
+
+Keep the same trusted, writable `$XDG_CONFIG_HOME/sc/forge-trust` (default
+`$HOME/.config/sc/forge-trust`) outside checkouts. Back it up independently.
+The local pin advances on verified reads and acknowledged pushes. Missing
+updates, divergent histories and unsigned replacements stop synchronization.
+Compare full pins with publishers if this happens. A fresh profile cannot
+detect an unsigned substitute before enrollment. An old unsigned store
+continues to work. To migrate, verify tips independently and republish to a
+new empty repository. Older clients cannot read signed stores. Retain the
+pre-upgrade backup for software rollback.
+
+Record the pin with every stopped backup. To accept an intentional restore,
+freeze writes, confirm the restored generation independently and inspect
+lost work and recipient changes. On each enrolled client run
+
+```sh
+sc forge-trust --recover-from "$CURRENT_LOCAL_PIN" --pin "$VERIFIED_BACKUP_PIN"
+```
+
+The current pin must match local state and the target must match the
+signed remote. This explicitly permits going backwards. Reapply revocations
+and rotate affected secrets before allowing further work. Never reset a pin
+merely because a fetch failed. Compare pins regularly to detect split views.
+See [ADR-0070](adr/0070-trusted-forge-history.md) for the 4096-record limit
+and trust assumptions.
 
 ### Offline native storage
 

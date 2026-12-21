@@ -401,7 +401,7 @@ impl BucketTransport {
             // Fence + fold in one CAS: the manifest tag we read is the state
             // the checkpoint describes, so a lost CAS just replans.
             self.refresh()?;
-            let (tag, head_seq, head_branch, refs, packs) = {
+            let (tag, head_seq, head_branch, refs, packs, attestation) = {
                 let view = self.view.borrow();
                 let v = view.as_ref().expect("checked non-empty");
                 (
@@ -413,6 +413,7 @@ impl BucketTransport {
                         .map(|(b, id)| (b.clone(), *id))
                         .collect::<Vec<_>>(),
                     v.packs.clone(),
+                    v.manifest.attestation,
                 )
             };
             let packs_now: BTreeSet<String> = packs.iter().cloned().collect();
@@ -470,6 +471,7 @@ impl BucketTransport {
                 continue 'attempt; // slot debris from a crashed run: claim a later one
             }
             let manifest = Manifest {
+                attestation,
                 head_seq: seq,
                 checkpoint_seq: seq,
                 head_branch,
