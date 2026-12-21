@@ -119,6 +119,9 @@ enum Cmd {
         /// Allow this client to see decrypted private pull content.
         #[arg(long)]
         private_pulls: bool,
+        /// Allow executing the pinned private pull check in local Docker.
+        #[arg(long, requires_all=["allow_write","private_pulls"])]
+        allow_checks: bool,
     },
     /// Spin up N parallel in-memory agent worktrees, edit + checkout each, then
     /// tear down and verify zero residual files on disk.
@@ -1366,7 +1369,8 @@ fn real_main() -> Result<()> {
         Cmd::Mcp {
             allow_write,
             private_pulls,
-        } => forge::mcp(allow_write, private_pulls),
+            allow_checks,
+        } => forge::mcp(allow_write, private_pulls, allow_checks),
         Cmd::Init => run_init(),
         Cmd::Commit {
             message,

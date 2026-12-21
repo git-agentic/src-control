@@ -240,13 +240,33 @@ pub(crate) fn create_session_root(path: &Path) -> Result<()> {
 }
 
 /// Clean up unless a recovery manifest takes ownership of the checkouts.
-struct Teardown(Option<std::path::PathBuf>);
+pub(crate) struct Teardown(Option<std::path::PathBuf>);
 impl Drop for Teardown {
     fn drop(&mut self) {
         if let Some(root) = &self.0 {
             let _ = std::fs::remove_dir_all(root);
         }
     }
+}
+
+/// Plaintext private checkouts stay on owner-only Linux shared memory.
+pub(crate) fn private_scratch() -> Result<(std::path::PathBuf, Teardown)> {
+    let root = Path::new("/dev/shm");
+    if !cfg!(target_os = "linux")
+        || root.canonicalize()? != root
+        || !std::fs::read_to_string("/proc/self/mountinfo")?
+            .lines()
+            .any(|line| {
+                line.split_whitespace().nth(4) == Some("/dev/shm") && line.contains(" - tmpfs ")
+            })
+    {
+        return Err(Error::PrivateUnsupported("requires /dev/shm tmpfs".into()));
+    }
+    let root = root.join(format!("sc-agent-{}", scl_crypto::random_hex(16)));
+    create_session_root(&root)?;
+    let dir = root.join("tree");
+    let cleanup = Teardown(Some(root));
+    Ok((dir, cleanup))
 }
 
 /// An isolated copy of the current committed tree, never the user's files.
@@ -463,21 +483,7 @@ impl Repo {
                 "noncanonical agent input tree".into(),
             ));
         }
-        let root = Path::new("/dev/shm");
-        if !cfg!(target_os = "linux")
-            || root.canonicalize()? != root
-            || !std::fs::read_to_string("/proc/self/mountinfo")?
-                .lines()
-                .any(|line| {
-                    line.split_whitespace().nth(4) == Some("/dev/shm") && line.contains(" - tmpfs ")
-                })
-        {
-            return Err(Error::PrivateUnsupported("requires /dev/shm tmpfs".into()));
-        }
-        let root = root.join(format!("sc-agent-{}", scl_crypto::random_hex(16)));
-        create_session_root(&root)?;
-        let dir = root.join("tree");
-        let cleanup = Teardown(Some(root));
+        let (dir, cleanup) = private_scratch()?;
         self.checkout_agent(&ctx, &dir)?;
         Ok(AgentCheckout {
             repo: self,

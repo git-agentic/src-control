@@ -36,7 +36,28 @@ struct Policy {
     repository: String,
     author: Member,
     reviewer: Member,
+    // Pin the check in Open so older journals remain verifiable across policy changes.
+    #[serde(default, skip_serializing)]
+    check: Option<PrivateCheck>,
 }
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateCheck {
+    pub image: String,
+    pub command: Vec<String>,
+    pub seconds: u32,
+}
+
+pub struct CheckOutput {
+    pub archive: ObjectId,
+    pub exit: i32,
+    pub output: Vec<u8>,
+}
+
+const LOG_BYTES: usize = 8192;
+
+type Runner<'a> = dyn Fn(&std::path::Path, &PrivateCheck) -> Result<CheckOutput> + 'a;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +72,16 @@ enum Action {
         source: String,
         target: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check: Option<PrivateCheck>,
+    },
+    CheckStarted,
+    Check {
+        tree: String,
+        archive: String,
+        exit: i32,
+        output_hex: String,
+        truncated: bool,
     },
     Update,
     Comment {
@@ -98,12 +129,47 @@ impl Pull {
             source,
             target,
             title,
+            ..
         } = &self.events[0].action
         else {
             unreachable!()
         };
         (source, target, title)
     }
+    fn policy(&self) -> Option<&PrivateCheck> {
+        match &self.events.first()?.action {
+            Action::Open { check, .. } => check.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn check(&self) -> Option<(&'static str, Option<&str>)> {
+        self.policy()?;
+        for event in self.events.iter().rev() {
+            match &event.action {
+                Action::Update => break,
+                Action::CheckStarted => return Some(("pending", None)),
+                Action::Check { tree, exit, .. } => {
+                    return Some(if *exit == 0 {
+                        ("passed", Some(tree))
+                    } else {
+                        ("failed", None)
+                    })
+                }
+                _ => {}
+            }
+        }
+        Some(("required", None))
+    }
+
+    fn checked_tree(&self) -> Result<Option<ObjectId>> {
+        match self.check() {
+            None => Ok(None),
+            Some((_, Some(tree))) => Ok(Some(parse(tree)?)),
+            _ => Err(invalid("passing check required")),
+        }
+    }
+
     fn integrated(&self) -> Result<Option<ObjectId>> {
         self.events
             .last()
@@ -137,7 +203,24 @@ impl Pull {
                 source,
                 target,
                 title,
+                check,
             } => {
+                if let Some(c) = check {
+                    let pinned = c.image.split_once("@sha256:").is_some_and(|(name, d)| {
+                        !name.is_empty()
+                            && !name.starts_with('-')
+                            && d.len() == 64
+                            && d.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                    require(
+                        pinned
+                            && (1..=600).contains(&c.seconds)
+                            && c.command.first().is_some_and(|cmd| !cmd.is_empty())
+                            && !c.command.iter().any(|s| s.contains('\0'))
+                            && serde_json::to_vec(c).is_ok_and(|v| v.len() <= 8192),
+                        "invalid check policy",
+                    )?;
+                }
                 require(
                     author && old.is_none() && source != target && valid(title),
                     "invalid opening event",
@@ -146,6 +229,33 @@ impl Pull {
                     crate::refs::validate_branch_name(name)?;
                     require(!name.starts_with(PREFIX), "reserved journal name")?;
                 }
+            }
+            Action::CheckStarted => {
+                require(
+                    !author && same && self.policy().is_some() && self.events.len() + 2 < LIMIT,
+                    "configured reviewer check and space for result required",
+                )?;
+            }
+            Action::Check {
+                tree,
+                archive,
+                exit,
+                output_hex,
+                ..
+            } => {
+                require(
+                    !author && same && matches!(old.map(|e| &e.action), Some(Action::CheckStarted)),
+                    "expected reviewer check after start",
+                )?;
+                parse(tree)?;
+                parse(archive)?;
+                require(
+                    (0..=255).contains(exit)
+                        && !matches!(exit, 126 | 127)
+                        && output_hex.len() <= 2 * LOG_BYTES
+                        && hex::decode(output_hex).is_ok(),
+                    "invalid check result",
+                )?;
             }
             Action::Update => {
                 require(
@@ -171,6 +281,7 @@ impl Pull {
                     author && same && self.verdict.as_deref() == Some("approve"),
                     "author and current approval required",
                 )?;
+                self.checked_tree()?;
                 parse(result)?;
                 self.state = "merged";
             }
@@ -202,6 +313,7 @@ impl Pull {
         Ok(
             json!({"id":id,"revision":revision.to_hex(),"state":self.state,"stale":stale,
             "source":source,"target":target,"title":title,"integrated":self.integrated()?.map(|id|id.to_hex()),"source_tip":a.to_hex(),"target_tip":b.to_hex(),
+            "check":self.check().map(|(state,_)|if stale{"stale"}else{state}),
             "verdict":if stale {None} else {self.verdict.as_ref()}}),
         )
     }
@@ -231,6 +343,7 @@ impl Repo {
         policy: &[u8],
         name: &str,
         args: &Value,
+        runner: &Runner<'_>,
     ) -> Result<Value> {
         self.guard_states()?;
         self.refuse_on_partial("private pulls")?;
@@ -306,7 +419,7 @@ impl Repo {
             refs,
             tag,
         }
-        .run(name, args)
+        .run(name, args, runner)
     }
 }
 
@@ -404,7 +517,7 @@ impl Session<'_> {
         Ok(base)
     }
 
-    fn run(&self, name: &str, args: &Value) -> Result<Value> {
+    fn run(mut self, name: &str, args: &Value, runner: &Runner<'_>) -> Result<Value> {
         if name == "private_pulls" {
             let mut list = Vec::new();
             for (id, &mid) in self.refs.iter().filter(|(k, _)| k.starts_with(PREFIX)) {
@@ -445,6 +558,10 @@ impl Session<'_> {
                 return Ok(out);
             }
             require(
+                name == "private_close" || p.policy() == self.policy.check.as_ref(),
+                "check policy changed, open a new pull",
+            )?;
+            require(
                 field("revision")? == mid.to_hex() && p.state == "open",
                 "revision changed or pull closed",
             )?;
@@ -469,7 +586,7 @@ impl Session<'_> {
         };
         let integrated = if matches!(name, "private_open" | "private_update") {
             self.last_integration(source, target)?
-        } else if matches!(name, "private_verdict" | "private_merge") {
+        } else if matches!(name, "private_verdict" | "private_merge" | "private_check") {
             self.checked_base(&p)?
         } else {
             p.integrated()?
@@ -480,7 +597,9 @@ impl Session<'_> {
                 source: field("source")?.into(),
                 target: field("target")?.into(),
                 title: field("title")?.into(),
+                check: self.policy.check.clone(),
             },
+            "private_check" => Action::CheckStarted,
             "private_update" => Action::Update,
             "private_comment" => Action::Comment {
                 text: field("text")?.into(),
@@ -494,6 +613,7 @@ impl Session<'_> {
                     self.role == Role::Author && p.verdict.as_deref() == Some("approve"),
                     "author and current approval required",
                 )?;
+                let checked = p.checked_tree()?;
                 let new = self.repo.private_pull_merge(
                     source,
                     target,
@@ -501,6 +621,12 @@ impl Session<'_> {
                     &self.identity.enc,
                     &self.readers,
                 )?;
+                if let Some(tree) = checked {
+                    require(
+                        self.repo.agent_snapshot(&self.open(new)?)?.root == tree,
+                        "squash differs from checked tree",
+                    )?;
+                }
                 merge = Some(RefUpdate {
                     branch: p.names().1.into(),
                     old: Some(target),
@@ -512,29 +638,73 @@ impl Session<'_> {
             }
             _ => return Err(invalid("unknown tool")),
         };
-        let event = Event {
+        let event = |action| Event {
             role: self.role,
             integrated: integrated.map(|id| id.to_hex()),
             source_tip: source.to_hex(),
             target_tip: target.to_hex(),
             action,
         };
-        p.apply(event)?;
+        p.apply(event(action))?;
         if matches!(name, "private_open" | "private_update" | "private_verdict") {
             diff(source, target, integrated)?;
         }
+        let mut mid = self.append(&id, prev, &p, merge)?;
+        if name == "private_check" {
+            // Publish pending first. An interruption must never leave an older pass green.
+            self.refs.insert(id.clone(), mid);
+            {
+                let view = self.transport.view.borrow();
+                let current = view
+                    .as_ref()
+                    .filter(|v| v.refs == self.refs)
+                    .ok_or_else(|| invalid("refs changed during check"))?;
+                self.tag = current.tag.clone();
+            }
+            let spec = p.policy().ok_or_else(|| invalid("check required"))?;
+            let (dir, _cleanup) = crate::workspace::private_scratch()?;
+            let tree = self.repo.checkout_pull(
+                source,
+                target,
+                integrated,
+                &self.identity.enc,
+                &self.readers,
+                &dir,
+            )?;
+            let result = runner(&dir, spec)?;
+            let output = &result.output;
+            p.apply(event(Action::Check {
+                tree: tree.to_hex(),
+                archive: result.archive.to_hex(),
+                exit: result.exit,
+                output_hex: hex::encode(&output[..output.len().min(LOG_BYTES)]),
+                truncated: output.len() > LOG_BYTES,
+            }))?;
+            mid = self.append(&id, Some(mid), &p, None)?;
+        }
+        p.summary(&id, mid, &self.refs)
+    }
+
+    fn append(
+        &self,
+        id: &str,
+        prev: Option<ObjectId>,
+        p: &Pull,
+        merge: Option<RefUpdate>,
+    ) -> Result<ObjectId> {
+        let (_, target) = p.tips()?;
         let event = p.events.last().unwrap();
         let sig = signing::sign_pull(
             self.identity.signing.as_ref().unwrap(),
-            digest(&self.policy, &id, prev, event).as_bytes(),
+            digest(&self.policy, id, prev, event).as_bytes(),
         );
         let bytes = serde_json::to_vec(&json!({"event":event,"signature":hex::encode(sig)}))
             .map_err(|_| invalid("cannot serialize event"))?;
         let mid = self
             .repo
             .seal_bundle(&self.open(target)?, prev, &self.readers, bytes)?;
-        self.publish(&id, prev, mid, merge)?;
-        p.summary(&id, mid, &self.refs)
+        self.publish(id, prev, mid, merge)?;
+        Ok(mid)
     }
 
     fn publish(
@@ -573,5 +743,77 @@ impl Session<'_> {
             .put_pack(&mut std::fs::File::open(pack.path())?)?;
         self.transport
             .commit_refs(id, &mid, prev.as_ref(), Some(&self.tag), merge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_rerun_invalidates_even_an_approved_pass() {
+        let mut p = Pull {
+            events: vec![],
+            state: "open",
+            verdict: None,
+        };
+        let event = |role, action| Event {
+            role,
+            action,
+            source_tip: ObjectId::of(b"source").to_hex(),
+            target_tip: ObjectId::of(b"target").to_hex(),
+            integrated: None,
+        };
+        let spec = PrivateCheck {
+            image: format!("test@sha256:{}", "a".repeat(64)),
+            command: vec!["true".into()],
+            seconds: 30,
+        };
+        p.apply(event(
+            Role::Author,
+            Action::Open {
+                source: "a".into(),
+                target: "b".into(),
+                title: "test".into(),
+                check: Some(spec),
+            },
+        ))
+        .unwrap();
+        let tree = ObjectId::of(b"tree");
+        let pass = || {
+            event(
+                Role::Reviewer,
+                Action::Check {
+                    tree: tree.to_hex(),
+                    archive: ObjectId::of(b"archive").to_hex(),
+                    exit: 0,
+                    output_hex: String::new(),
+                    truncated: false,
+                },
+            )
+        };
+        assert!(p.apply(pass()).is_err());
+        p.apply(event(Role::Reviewer, Action::CheckStarted))
+            .unwrap();
+        p.apply(pass()).unwrap();
+        p.apply(event(
+            Role::Reviewer,
+            Action::Verdict {
+                verdict: "approve".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(p.checked_tree().unwrap(), Some(tree));
+        p.apply(event(Role::Reviewer, Action::CheckStarted))
+            .unwrap();
+        assert_eq!(p.check(), Some(("pending", None)));
+        assert!(p
+            .apply(event(
+                Role::Author,
+                Action::Merge {
+                    result: tree.to_hex()
+                }
+            ))
+            .is_err());
     }
 }

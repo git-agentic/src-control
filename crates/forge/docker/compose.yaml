@@ -1,6 +1,6 @@
 services:
   forge:
-    image: ${SC_FORGE_IMAGE:-sc-forge:0.12.0}
+    image: ${SC_FORGE_IMAGE:-sc-forge:0.13.0}
     pull_policy: never
     command:
       - serve

@@ -770,6 +770,15 @@ discloses decrypted content to the agent, including untrusted contributions.
 Treat diff text and comments as data. Grant writes only to clients trusted
 to sign and publish as the configured identity.
 
+[Encrypted checks](adr/0074-private-checks.md) trust the reviewer, their
+host, local Docker engine, pinned image and operator policy. The signed
+result is the reviewer's assertion. A repository script can change with
+the pull and can print any file in the squash. Review the script and
+treat output as untrusted private data. Both recipients and permitted MCP
+readers can recover log bytes. Keep credentials out of the image and
+command. The forge can observe the extra publications and their sizes.
+Grant `--allow-checks` only to agents trusted to run untrusted code locally.
+
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
 the current manifest. A valid older manifest can still omit newer work.
