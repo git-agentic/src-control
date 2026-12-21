@@ -31,6 +31,7 @@ pub fn forge_storage(data: &Path, id: NonZeroU64, apply: bool) -> Result<Storage
     guard
         .try_lock()
         .map_err(|e| Error::Wal(format!("stop sc-forge and retry: {e}")))?;
+    let _lock = crate::lock::AdvisoryLock(guard);
     let mut dir = data.to_owned();
     for part in ["repos", &format!("{id}.git"), ".sc-native"] {
         dir.push(part);
