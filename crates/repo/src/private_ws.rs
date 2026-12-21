@@ -312,6 +312,19 @@ impl Repo {
         if reviewer.recipient_id() != keys[0].recipient_id() {
             keys.push(reviewer);
         }
+        let mid = self.seal_bundle(&ctx, None, &keys, bytes)?;
+        self.accept_keys(&crate::accepted::branch_scope(branch), &keys)?;
+        self.record_agent_branch(branch, mid)?;
+        Ok(mid)
+    }
+
+    pub(crate) fn seal_bundle(
+        &self,
+        ctx: &PrivateCtx,
+        prev: Option<ObjectId>,
+        keys: &[PublicKey],
+        bytes: Vec<u8>,
+    ) -> Result<ObjectId> {
         let mut index = scl_crypto::BranchIndex {
             inner_tip: None,
             entries: BTreeMap::new(),
@@ -321,7 +334,7 @@ impl Repo {
         let mut store = arc.lock().unwrap();
         self.seal_commit(
             &mut store,
-            &ctx,
+            ctx,
             &mut index,
             &Default::default(),
             BTreeMap::from([("receipts".into(), (id, scl_core::FileMode::FILE, 0))]),
@@ -335,7 +348,7 @@ impl Repo {
         let kek = scl_crypto::generate_kek();
         let mid = store.put(Object::Manifest(BranchManifest {
             base: ctx.manifest.base,
-            prev: None,
+            prev,
             anchors: vec![],
             closure: index.entries.values().map(|e| e.sealed).collect(),
             index_ct: index.encrypt(&kek),
@@ -344,9 +357,6 @@ impl Repo {
                 .map(|k| scl_crypto::wrap_kek_for(&kek, k))
                 .collect(),
         }))?;
-        drop(store);
-        self.accept_keys(&crate::accepted::branch_scope(branch), &keys)?;
-        self.record_agent_branch(branch, mid)?;
         Ok(mid)
     }
 
@@ -369,6 +379,10 @@ impl Repo {
             .manifest_at(&mid)?
             .ok_or_else(|| Error::NotPrivateBranch(branch.into()))?;
         let ctx = self.open_private(branch, mid, manifest, Some(sk))?;
+        Ok(Some(self.read_bundle(ctx)?))
+    }
+
+    pub(crate) fn read_bundle(&self, ctx: PrivateCtx) -> Result<Vec<u8>> {
         let arc = self.vfs().store();
         let mut store = arc.lock().unwrap();
         let root = self
@@ -378,7 +392,7 @@ impl Repo {
         let (id, _, _) = entries
             .get("receipts")
             .ok_or_else(|| Error::InvalidArgument("missing receipts".into()))?;
-        Ok(Some(self.inner_blob(&mut store, &ctx, id)?))
+        self.inner_blob(&mut store, &ctx, id)
     }
 
     /// Push only the exact manifest recorded locally after execution.

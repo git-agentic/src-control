@@ -91,7 +91,7 @@ After verification, use a disposable Linux amd64 Docker host with the
 [Compose prerequisites](../docs/FORGE-OPERATIONS.md#local-compose-quickstart),
 Git, OpenSSL and curl 8.3+ for the native forge client. The commands pull the [pinned BusyBox image](../docs/adr/0062-isolated-agent-execution.md).
 Loading a Docker archive can replace an existing tag. Use a clean daemon
-and load the previous verified forge archive (v0.10.0 for the v0.11.0 preview)
+and load the previous verified forge archive (v0.11.0 for the v0.12.0 preview)
 under its original versioned tag. From the matching release checkout,
 set `PREVIOUS_IMAGE` to that previous tag and run
 
@@ -115,7 +115,10 @@ checkout after upgrade, then restores the stopped backup into a new volume
 and starts the previous image on it.
 Record both image IDs, the version and revision, recovery and restart results,
 the 503 and 507 admission checks, encrypted collaboration and signed
-publisher enrollment, key replacement and stale-client refusal results. Run the same workflow without `--forge-image`
+publisher enrollment, key replacement and stale-client refusal results.
+Require the private pull lifecycle to pass, including the plaintext scan,
+both stale-tip refusals and a fresh clone after the signed squash.
+Run the same workflow without `--forge-image`
 with the matching forge binary to check refusal of pre-revocation history,
 explicit recovery and signed catch-up after compaction. Preserve pre-rotation
 data and client policies for rollback since v0.9.0 cannot read rotated history. The

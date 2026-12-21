@@ -116,6 +116,9 @@ enum Cmd {
     Mcp {
         #[arg(long)]
         allow_write: bool,
+        /// Allow this client to see decrypted private pull content.
+        #[arg(long)]
+        private_pulls: bool,
     },
     /// Spin up N parallel in-memory agent worktrees, edit + checkout each, then
     /// tear down and verify zero residual files on disk.
@@ -1360,7 +1363,10 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::Forge { tool, arguments } => forge::run(&tool, &arguments),
-        Cmd::Mcp { allow_write } => forge::mcp(allow_write),
+        Cmd::Mcp {
+            allow_write,
+            private_pulls,
+        } => forge::mcp(allow_write, private_pulls),
         Cmd::Init => run_init(),
         Cmd::Commit {
             message,

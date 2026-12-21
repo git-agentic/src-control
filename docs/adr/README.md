@@ -83,6 +83,7 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0070](0070-trusted-forge-history.md) | Client-pinned native forge history | Accepted | 52 |
 | [0071](0071-publisher-rotation.md) | Native forge publisher rotation | Accepted | 53 |
 | [0072](0072-trust-bundles.md) | Native trust bundles | Accepted | 54 |
+| [0073](0073-private-pulls.md) | Native private pull requests | Accepted | 55 |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,

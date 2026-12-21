@@ -894,7 +894,7 @@ fn transfer_objects(
 /// [`transfer_objects`] with `no_transcripts`: ingest through
 /// [`crate::transport::ingest_pack_file_without_transcripts`], which verifies
 /// but does not store transcripts.
-fn transfer_objects_opts(
+pub(crate) fn transfer_objects_opts(
     layout: &Layout,
     transport: &dyn Transport,
     store: &mut Store,

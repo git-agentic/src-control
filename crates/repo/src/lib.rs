@@ -40,6 +40,7 @@ pub mod pick_state;
 pub mod private;
 #[cfg(test)]
 mod private_abort;
+mod private_pull;
 #[cfg(test)]
 mod private_sparse;
 mod private_ws;

@@ -293,6 +293,145 @@ exec "$REAL_CURL" "$@"
     return restore
 
 
+def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
+    fixture.api(port, "/api/v1/user/repos", "POST", {"name": "reviews", "private": True})
+    project = f"http://127.0.0.1:{port}/siteadmin/reviews"
+    url = "sc+forge::" + project
+    config = root / "review.json"
+    config.write_text(json.dumps({"repository": project,
+                                  "author": {"encryption": alice, "signing": signer},
+                                  "reviewer": {"encryption": bob, "signing": reviewer}}))
+    signers = ("--signer", signer, "--signer", reviewer)
+
+    def client(name, identity, pin=None):
+        work = root / name
+        profile = dict(env, SC_FORGE_REPO=project, SC_FORGE_REVIEW=str(config),
+                       XDG_CONFIG_HOME=str(root / (name + "-config")),
+                       SC_IDENTITY=identity, SC_FORGE_SIGNING_IDENTITY=identity)
+        if pin:
+            run("sc", "forge-trust", "--pin", pin, *signers, cwd=root, env=profile)
+            run("sc", "clone", url, work, "--allow-private-branches", cwd=root, env=profile)
+        else:
+            work.mkdir()
+
+        def sc(*args, **kwargs):
+            return run("sc", *args, cwd=work, env=profile, **kwargs)
+
+        return sc
+
+    author = client("writer", env["SC_IDENTITY"])
+    writer = root / "writer"
+    author("init")
+    (writer / ".sc/recipients.toml").write_text(f'[recipients]\nbob = "{bob}"\n')
+    (writer / "shared").write_text("base\n")
+    author("commit", "-m", "base")
+    author("remote", "add", "origin", url, "--allow-private-branches")
+    author("forge-trust", "--pin", "empty", *signers)
+    author("push", "origin")
+
+    def edit(branch, content):
+        author("switch", branch)
+        (writer / (branch + ".txt")).write_text(content)
+        author("commit", "-m", "private edit")
+        author("push", "origin")
+        author("switch", "main")
+
+    title, comment, incoming, existing = (secrets.token_hex(12) for _ in range(4))
+    for branch, content in (("topic", incoming), ("release", existing)):
+        author("branch", branch, "--private", "--to", "bob")
+        edit(branch, content)
+
+    def clone(name):
+        pin = json.loads(author("forge-trust", "--status", "--json"))["remote"]
+        return client(name, str(root / "bob"), pin)
+
+    review = clone("critic")
+
+    def call(sc, tool, **args):
+        return json.loads(sc("forge", "private_" + tool, json.dumps(args)))
+
+    def denied(sc, tool, **args):
+        try:
+            call(sc, tool, **args)
+        except subprocess.CalledProcessError:
+            return
+        raise AssertionError("unexpected private " + tool)
+
+    def mcp(tool, *flags, error=False, **args):
+        req = dict(jsonrpc="2.0", id=1, method="tools/call",
+                   params=dict(name="private_" + tool, arguments=args))
+        result = json.loads(review("mcp", *flags, input=json.dumps(req)+"\n"))["result"]
+        assert result["isError"] == error, result
+        if not error:
+            return json.loads(result["content"][0]["text"])
+
+    def at(summary):
+        return {"id": summary["id"], "revision": summary["revision"]}
+
+    pair = dict(source="topic", target="release", title=title)
+    opened = json.loads(author("forge", "private_open", "-", input=json.dumps(pair)))
+    denied(client("outside-review", str(root / "other"), json.loads(author("forge-trust", "--status", "--json"))["remote"]),
+           "pull", id=opened["id"])
+    pins = config.read_text()
+    swapped = json.loads(pins)
+    swapped["author"], swapped["reviewer"] = swapped["reviewer"], swapped["author"]
+    config.write_text(json.dumps(swapped))
+    denied(review, "pull", id=opened["id"])
+    config.write_text(pins)
+    closed = call(author, "close", **at(opened))
+    assert closed["state"] == "closed"
+    denied(review, "comment", **at(closed), text=comment)
+    pull = call(author, "open", **pair)
+    assert pull["state"] == "open" and not pull["stale"]
+    mcp("pulls", "--allow-write", error=True)
+    assert incoming in mcp("pull", "--private-pulls", id=pull["id"])["diff"]
+    mcp("comment", "--private-pulls", error=True, **at(pull), text=comment)
+    changed = mcp("comment", "--private-pulls", "--allow-write", **at(pull), text=comment)
+    assert changed["revision"] != pull["revision"]
+    denied(author, "close", **at(pull))
+    denied(author, "verdict", **at(changed), verdict="approve")
+    positive = call(review, "verdict", **at(changed), verdict="approve")
+    current = call(review, "verdict", **at(positive), verdict="request_changes")
+    denied(author, "merge", **at(positive))
+    assert current["verdict"] == "request_changes"
+    denied(author, "merge", **at(current))
+    for branch, content in (("topic", incoming), ("release", existing)):
+        approved = call(review, "verdict", **at(current), verdict="approve")
+        assert approved["verdict"] == "approve"
+        edit(branch, content + " updated")
+        assert next(p for p in call(author, "pulls") if p["id"] == pull["id"])["stale"]
+        denied(author, "merge", **at(approved))
+        current = call(author, "update", **at(approved))
+        assert not current["stale"] and current["verdict"] is None
+        denied(author, "merge", **at(current))
+    approved = call(review, "verdict", **at(current), verdict="approve")
+    merged = call(author, "merge", **at(approved))
+    assert merged["state"] == "merged"
+    fresh = clone("after-review")
+    assert comment in str(call(fresh, "pull", id=pull["id"])["events"])
+    fresh("switch", "release")
+    checkout = root / "after-review"
+    assert (checkout / "topic.txt").read_text() == incoming + " updated"
+    assert (checkout / "release.txt").read_text() == existing + " updated"
+    # Reuse the same source after a squash, then revert its original addition.
+    edit("topic", incoming + " follow-up")
+    follow = call(author, "open", **pair)
+    assert follow["integrated"] == approved["source_tip"]
+    assert "+%s follow-up" % incoming in call(review, "pull", id=follow["id"])["diff"]
+    accepted = call(review, "verdict", **at(follow), verdict="approve")
+    call(author, "merge", **at(accepted))
+    author("switch", "topic")
+    (writer / "topic.txt").unlink()
+    author("commit", "-m", "revert addition")
+    author("push", "origin")
+    author("switch", "main")
+    revert = call(author, "open", **pair)
+    assert revert["integrated"] == follow["source_tip"]
+    assert "-%s follow-up" % incoming in call(review, "pull", id=revert["id"])["diff"]
+    print("PASS private pull lifecycle, MCP gates, exact approvals, stale tips and sealed merge")
+    return tuple(value.encode() for value in (title, comment, incoming, existing))
+
+
 def check_native(root, port, env, reader, alice, bob, signer, recipient):
     unsigned_config = root / "unsigned-config"
     env = dict(env, XDG_CONFIG_HOME=str(unsigned_config))
@@ -444,6 +583,8 @@ with tempfile.TemporaryDirectory() as tmp:
         alice = next(w for w in owner.split() if w.startswith("scl-pk-"))
         recipient = next(line.split()[-1] for line in reviewer.splitlines() if line.startswith("recipient id:"))
         restore, public, sentinels = check_native(Path(tmp), port, env, reader_token, alice, bob, signer, recipient)
+        bob_signer = next(w for w in reviewer.split() if w.startswith("scl-sig-"))
+        sentinels += check_private_pulls(Path(tmp), port, env, alice, bob, signer, bob_signer)
         if not container:
             busy = subprocess.run([*maintenance, "--apply"], capture_output=True, timeout=15)
             assert busy.returncode and b"stop sc-forge" in busy.stderr

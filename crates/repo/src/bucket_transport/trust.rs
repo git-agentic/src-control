@@ -556,15 +556,16 @@ impl Trust {
         bucket: &dyn Bucket,
         view: Option<&WalView>,
         head: &str,
-        branch: &str,
-        tip: ObjectId,
+        updates: &[super::RefUpdate],
     ) -> Result<Option<ObjectId>> {
         self.check_push()?;
         if self.keys.is_empty() {
             return Ok(None);
         }
         let mut refs = view.map(|v| v.refs.clone()).unwrap_or_default();
-        refs.insert(branch.into(), tip);
+        for update in updates {
+            refs.insert(update.branch.clone(), update.new);
+        }
         Ok(Some(self.publish(bucket, state(head, &refs))?))
     }
 
