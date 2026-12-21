@@ -725,6 +725,7 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P51 — Native storage** | Maintain a stopped forge | Inspect bytes and live packs, verify the WAL, merge small packs and reclaim aged orphans with `sc forge-storage`. | [0069](docs/adr/0069-native-storage.md) |
 | **P50 — Native forge** | Share encrypted sc history directly on a private forge | Push, clone and fetch via `sc+forge::` with local decryption, scoped repository tokens and a separate Git history. | [0068](docs/adr/0068-native-forge.md) |
 | **P49 — Forge browser** | Review code on a self-hosted forge | Browse branches and history, inspect PRs, follow checks, comment, review and merge from the packaged image. | [0067](docs/adr/0067-forge-browser.md) |
 | **P48 — Self-hosted forge** | Install and recover a local forge | Verify a versioned Docker archive, bootstrap with Compose, rehearse upgrade and restore, and test encrypted collaboration and admission limits on the image. | [Operations](docs/FORGE-OPERATIONS.md#local-compose-quickstart) |

@@ -31,7 +31,8 @@ in-memory clones. The workspace implements the following capabilities.
    files, pull requests and live checks. Review and merge with a scoped token.
    [Native collaboration](docs/FORGE-OPERATIONS.md#native-collaboration)
    uses `sc+forge::` for private branches, protected files and secrets
-   with client-side decryption. Separately, `sc+git::` stores a native bucket remote
+   with client-side decryption. Operators can [inspect and compact native storage](docs/FORGE-OPERATIONS.md#offline-native-storage)
+   during a maintenance window. Separately, `sc+git::` stores a native bucket remote
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run

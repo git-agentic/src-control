@@ -8,6 +8,7 @@ pub mod display;
 pub mod error;
 pub mod fsutil;
 pub mod id;
+pub mod native;
 pub mod object;
 pub mod owner_only;
 pub mod pack;

@@ -1,44 +1,17 @@
 //! Private repository WAL. The client owns the format, keys and branch policy.
 use crate::http::{error, Resp};
 use crate::routes::Ctx;
+use scl_core::native::{digest, MAX_BYTES};
 use scl_core::{fsutil, ObjectId};
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-const MAX_BYTES: usize = 64 << 20;
 // Bound buffered replies even when clients are slow or the operator lowers the PUT limit.
 static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-// Keep the encoded name on disk. Neither a decoded slash nor a user path reaches Git.
 fn valid_key(encoded: &str) -> bool {
-    if encoded.len() > 2 * ("packs/".len() + 64 + ".pack".len())
-        || encoded.bytes().any(|b| b.is_ascii_uppercase())
-    {
-        return false;
-    }
-    let Some(key) = hex::decode(encoded)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-    else {
-        return false;
-    };
-    match key.split_once('/') {
-        None => key == "manifest",
-        Some(("log" | "checkpoints", seq)) => {
-            seq.len() == 20 && seq.bytes().all(|b| b.is_ascii_digit()) && seq.parse::<u64>().is_ok()
-        }
-        Some(("packs", file)) => {
-            matches!(file.split_once('.'), Some((hash, "pack" | "idx")) if digest(hash))
-        }
-        _ => false,
-    }
+    scl_core::native::decode_key(encoded).is_some()
 }
 
 fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {

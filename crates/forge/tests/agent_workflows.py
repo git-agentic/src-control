@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -195,8 +196,9 @@ args = parser.parse_args()
 with tempfile.TemporaryDirectory() as tmp:
     data = Path(tmp) / "data"
     with serve(data, args.forge_image) as (port, container, reader_token):
-        fixture.api(port, "/api/v1/user/repos", "POST",
-                    {"name": "sample", "private": True, "auto_init": True, "default_branch": "main"})
+        sample = fixture.api(port, "/api/v1/user/repos", "POST",
+                             {"name": "sample", "private": True, "auto_init": True, "default_branch": "main"})
+        maintenance = ["sc", "forge-storage", "--data-dir", data, "--repo-id", str(sample["id"])]
         if container:
             check_limits(port)
         url = f"http://127.0.0.1:{port}/siteadmin/sample"
@@ -222,6 +224,9 @@ with tempfile.TemporaryDirectory() as tmp:
         third = next(w for w in other.split() if w.startswith("scl-pk-"))
         alice = next(w for w in owner.split() if w.startswith("scl-pk-"))
         public, sentinels = check_native(Path(tmp), port, env, reader_token, alice, bob)
+        if not container:
+            busy = subprocess.run([*maintenance, "--apply"], capture_output=True, timeout=15)
+            assert busy.returncode and b"stop sc-forge" in busy.stderr
         sc("init")
         (work / "payload").write_text("base")
         sc("commit", "-m", "base")
@@ -456,3 +461,52 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(e["context"] == "sc/isolated" and e["tip"] == sha for e in events)
         assert [e["state"] for e in events] == ["pending", "success", "pending", "failure"]
         print("PASS sealed agent proposals, sealed verdict, stale tip refusal, MCP, isolated success/failure, replay")
+
+        if container:
+            run("docker", "stop", "-t", "20", container)
+            shutil.rmtree(data)
+            run("docker", "cp", container + ":/data", data)
+
+    # Work on a stopped copy and keep the original generation for rollback.
+    backup = Path(tmp) / "backup"
+    shutil.copytree(data, backup, symlinks=True)
+    assert (backup / "hooks/pre-receive").is_symlink()
+    native = data / "repos" / f"{sample['id']}.git" / ".sc-native"
+    old = native / ("packs/" + "a"*64 + ".pack").encode().hex()
+    young = native / ("packs/" + "b"*64 + ".idx").encode().hex()
+    old.write_bytes(b"interrupted")
+    os.utime(old, (1, 1))
+    young.write_bytes(b"recent")
+
+    def snapshot():
+        return {p.name: p.read_bytes() for p in native.iterdir()}
+
+    before = snapshot()
+    plan = run(*maintenance)
+    assert "[dry run]" in plan and "would merge 0" not in plan and snapshot() == before
+    manifest = native / b"manifest".hex()
+    for path in (manifest, next(p for p in native.iterdir() if public[:24] in p.read_bytes())):
+        path.write_bytes(b"corrupt")
+        damaged = snapshot()
+        failed = subprocess.run([*maintenance, "--apply"], capture_output=True, timeout=15)
+        assert failed.returncode and snapshot() == damaged
+        path.write_bytes(before[path.name])
+    applied = run(*maintenance, "--apply")
+    assert "merged 0" not in applied and "after:" in applied
+    assert young.exists() and not old.exists() and manifest.read_bytes() != before[manifest.name]
+    assert "would merge 0" in run(*maintenance)
+    print("PASS offline native accounting, corruption refusal, compaction and aged orphan sweep")
+
+    if not container:
+        for generation in (data, backup):
+            with fixture.serve("sc-forge", generation) as port:
+                url = f"http://127.0.0.1:{port}/siteadmin/sample"
+                reader = dict(env, SC_FORGE_REPO=url, SC_FORGE_TOKEN=reader_token, SC_IDENTITY=tmp + "/bob")
+                clone = Path(tmp) / ("cold-" + generation.name)
+                run("sc", "clone", "sc+forge::" + url, clone, cwd=tmp, env=reader)
+                run("sc", "switch", "main", cwd=clone, env=reader)
+                assert (clone / "public.bin").read_bytes() == public
+                assert (clone / "config/settings").read_bytes() == sentinels[0]
+                run("sc", "switch", "sealed", cwd=clone, env=reader)
+                assert (clone / "payload").read_bytes() == sentinels[2] + b" updated"
+        print("PASS fresh encrypted clone from compacted and backup generations")

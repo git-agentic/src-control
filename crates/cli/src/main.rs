@@ -60,6 +60,16 @@ enum Cmd {
         #[arg(long)]
         once: bool,
     },
+    /// Inspect a stopped forge's native repository and plan compaction.
+    ForgeStorage {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        repo_id: std::num::NonZeroU64,
+        /// Merge small packs and sweep aged debris after taking a stopped backup.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Call a forge tool with a JSON object. Use "list" for schemas.
     Forge {
         tool: String,
@@ -1261,6 +1271,22 @@ fn real_main() -> Result<()> {
             after,
             once,
         } => forge::watch(after, once),
+        Cmd::ForgeStorage {
+            data_dir,
+            repo_id,
+            apply,
+        } => {
+            let report = scl_repo::bucket_transport::forge_storage(&data_dir, repo_id, apply)?;
+            print_compact_report(&repo_id.to_string(), "native forge", &report.compact);
+            println!(
+                "  before: {} files, {} bytes, {} live packs",
+                report.files, report.bytes, report.live_packs
+            );
+            if apply {
+                println!("  after: {} bytes", report.after_bytes);
+            }
+            Ok(())
+        }
         Cmd::Forge { tool, arguments } => forge::run(&tool, &arguments),
         Cmd::Mcp { allow_write } => forge::mcp(allow_write),
         Cmd::Init => run_init(),

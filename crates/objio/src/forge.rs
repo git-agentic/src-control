@@ -132,7 +132,7 @@ impl ForgeBucket {
 
 fn unsupported<T>() -> Result<T> {
     Err(Error::Backend(
-        "native forge stores do not support compaction".into(),
+        "native forge stores do not support compaction over HTTP. Stop sc-forge and use sc forge-storage".into(),
     ))
 }
 
