@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.7.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.7.0
+docker load -i "$DIR/sc-forge-0.8.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.8.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,7 +93,7 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
-`bash "$forge" rehearse sc-forge:0.7.0 PREVIOUS_IMAGE`. Omit the previous
+`bash "$forge" rehearse sc-forge:0.8.0 PREVIOUS_IMAGE`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -168,9 +168,55 @@ single packed object exceeds the limit, size the proxy and `--max-body-bytes`
 together, up to 64 MiB per native object. Raising the REST limit also
 increases memory exposure on other routes. A 413 means the upload is
 too large. Retry a 503 after other requests finish. Monitor owner quota
-and disk space. Interrupted uploads can leave orphans and native
-compaction is unavailable. Use stopped volume backups. See
-[ADR-0068](adr/0068-native-forge.md).
+and disk space. Interrupted uploads can leave orphans. See
+[ADR-0068](adr/0068-native-forge.md) and the maintenance procedure below.
+
+### Offline native storage
+
+Record the numeric repository `id` from the repository API and compare
+the expected tips with a trusted clone. Block traffic, automatic restarts
+and admin writes. Take a [stopped backup](#backup-and-restore) and keep it
+outside the data volume. Reserve space for both generations of packs.
+The offline command bypasses HTTP admission and owner quota checks.
+
+Run the matching verified CLI as the service user on a trusted local
+filesystem. Supply the forge data root and the recorded ID. No token or
+client identity is needed. The first command verifies the live history
+and reports native file bytes, live packs and proposed cleanup.
+
+```bash
+sc forge-storage --data-dir /data --repo-id "$id"
+sc forge-storage --data-dir /data --repo-id "$id" --apply
+sc forge-storage --data-dir /data --repo-id "$id"
+```
+
+For Compose, after the [stopped backup](#compose-backup-and-upgrade),
+use the same project and image as the quickstart. Mount the verified
+Linux CLI executable read-only. Repeat with `--apply` after reviewing
+the plan, then repeat without it to verify.
+
+```bash
+docker compose --env-file /dev/null -f crates/forge/docker/compose.yaml \
+  -p "${SC_FORGE_PROJECT:-sc-forge}" run --rm -T --no-deps \
+  -v "$(command -v sc):/usr/local/bin/sc:ro" --entrypoint /usr/local/bin/sc forge \
+  forge-storage --data-dir /data --repo-id "$id"
+```
+
+The lock excludes a running server. Never remove it. Counts cover WAL
+files and exclude temporary files, Git and SQLite. A merge can temporarily
+increase usage. Cleanup can also publish a checkpoint without merging
+to retire abandoned log or checkpoint uploads at least 24 hours old.
+Return after 24 hours to reclaim old packs once their
+replacement checkpoint has aged and no retained log or checkpoint names
+them. Keep the clock accurate. The dry run estimates deletions against
+the current generation.
+
+After an interruption, inspect disk space and rerun the dry run while
+stopped. On missing or damaged history, preserve the directory and
+restore the trusted backup into a fresh volume. Never delete individual
+WAL files to repair it. Restart with traffic restricted, check health and
+verify a fresh clone including a private branch from a recipient client
+before reopening access. See [ADR-0069](adr/0069-native-storage.md).
 
 ## Agent workflows
 

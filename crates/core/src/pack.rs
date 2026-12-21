@@ -24,7 +24,7 @@ const FORMAT_VERSION: u32 = 1;
 const COMPRESSION_LEVEL: i32 = 3;
 
 /// One `.idx` row: an object id and where its record begins in the `.pack`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
     pub id: ObjectId,
     /// Byte offset of the record's `u32` length prefix within the `.pack`.
@@ -388,10 +388,43 @@ pub fn parse_pack_reader<R: Read>(
 /// [`parse_pack_reader`] with an explicit per-object cap `max` (the live
 /// [`crate::max_object_size`] in production).
 pub fn parse_pack_reader_max<R: Read>(
-    mut r: R,
+    r: R,
     max: usize,
     mut f: impl FnMut(ObjectId, Object) -> Result<()>,
 ) -> Result<()> {
+    parse_records(r, max, |row, obj| f(row.id, obj))
+}
+
+/// Verify that every physical record has exactly one matching index row.
+/// Return the canonical byte count for planning bounded in-memory merges.
+pub fn verify_indexed_pack(body: &[u8], index: &[u8]) -> Result<u64> {
+    let mut rows = parse_index(index)?;
+    rows.sort_unstable_by_key(|r| r.offset);
+    let mut rows = rows.into_iter();
+    let mut decoded = 0u64;
+    parse_records(body, crate::max_object_size(), |row, object| {
+        if rows.next() != Some(row) {
+            return Err(Error::BadPackIndex("record mismatch".into()));
+        }
+        let bytes = object.encode();
+        if ObjectId::of(&bytes) != row.id {
+            return Err(Error::PackCorrupt("noncanonical object".into()));
+        }
+        decoded += bytes.len() as u64;
+        Ok(())
+    })?;
+    if rows.next().is_some() {
+        return Err(Error::BadPackIndex("extra rows".into()));
+    }
+    Ok(decoded)
+}
+
+fn parse_records<R: Read>(
+    mut r: R,
+    max: usize,
+    mut f: impl FnMut(IndexEntry, Object) -> Result<()>,
+) -> Result<()> {
+    let mut offset = 8u64;
     let mut header = [0u8; 8];
     r.read_exact(&mut header)
         .map_err(|e| Error::PackCorrupt(format!("truncated header: {e}")))?;
@@ -459,7 +492,16 @@ pub fn parse_pack_reader_max<R: Read>(
         }
         let obj = Object::decode(&canonical)?;
         drop(canonical);
-        f(actual_id, obj)?;
+        offset += 32;
+        f(
+            IndexEntry {
+                id: actual_id,
+                offset,
+                length: len as u64,
+            },
+            obj,
+        )?;
+        offset += 4 + len as u64;
     }
 }
 
@@ -511,6 +553,13 @@ mod tests {
             let got = read_object_at(&pack, e.offset, &id).unwrap();
             assert_eq!(got.encode(), want);
         }
+        assert_eq!(
+            verify_indexed_pack(&pack, &idx).unwrap(),
+            (a.encode().len() + b.encode().len()) as u64
+        );
+        let mut bad = idx;
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(verify_indexed_pack(&pack, &bad).is_err());
         // parse_pack recovers every object standalone (no idx).
         let all = parse_pack(&pack).unwrap();
         assert_eq!(all.len(), 2);

@@ -16,6 +16,8 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 mod compact;
+mod native;
+pub use native::{forge_storage, StorageReport};
 #[cfg(test)]
 mod git_push_tests;
 #[cfg(test)]
@@ -43,6 +45,8 @@ struct WalView {
     /// unchanged manifest costs one conditional GET, not a full rebuild.
     tag: String,
     manifest: Manifest,
+    /// Log slots replayed above the checkpoint, excluding abandoned claims.
+    tail: Vec<u64>,
     /// branch -> tip, after replaying the parent chain oldest-first.
     refs: BTreeMap<String, ObjectId>,
     /// object id -> (pack hash, offset, length), from every on-chain pack's idx.
@@ -616,6 +620,7 @@ impl BucketTransport {
         *self.view.borrow_mut() = Some(WalView {
             tag,
             manifest,
+            tail: entries.iter().map(|e| e.seq).collect(),
             refs,
             index,
             packs,
@@ -2557,6 +2562,7 @@ mod tests {
         }
         *t.view.borrow_mut() = Some(WalView {
             tag: "fake-tag".to_string(),
+            tail: Vec::new(),
             manifest: Manifest {
                 head_seq: CHECKPOINT_INTERVAL + 100, // well past the fold threshold
                 checkpoint_seq: 0,

@@ -14,8 +14,8 @@ regex = "1"
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 libc = "0.2.186"
-scl-tlsio = { version = "0.7.0", path = "../tlsio" }
-scl-objio = { version = "0.7.0", path = "../objio" }
+scl-tlsio = { version = "0.8.0", path = "../tlsio" }
+scl-objio = { version = "0.8.0", path = "../objio" }
 hex = "0.4.3"
 blake3 = "1.8.5"
 

@@ -203,7 +203,20 @@ impl BucketTransport {
     /// window). Needs bucket list and delete rights (on a Git repository, push
     /// access).
     pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport> {
+        self.compact_with(opts, &BTreeSet::new(), None)
+    }
+
+    /// Only a stopped forge can prove that abandoned WAL claims have no active writer.
+    pub(super) fn compact_with(
+        &self,
+        opts: &CompactOptions,
+        excluded: &BTreeSet<String>,
+        offline: Option<&BTreeSet<String>>,
+    ) -> Result<CompactReport> {
         self.bucket.check_compaction()?;
+        let empty = BTreeSet::new();
+        let abandoned = offline.unwrap_or(&empty);
+        let mut published = None;
         let mut rep = CompactReport {
             dry_run: opts.dry_run,
             ..CompactReport::default()
@@ -224,9 +237,24 @@ impl BucketTransport {
                 .borrow()
                 .as_ref()
                 .map_or(0, |v| v.manifest.checkpoint_seq);
-            self.consolidate(opts, &mut rep)?;
+            let fence = !abandoned.is_empty();
+            if fence {
+                rep.notes.push(
+                    "publish a fresh checkpoint before reclaiming abandoned WAL records".into(),
+                );
+            }
+            let prior = rep.checkpoint_seq;
+            // A skipped checkpoint can age between runs without ever having
+            // been committed. Only the starting manifest proves publication.
+            published = offline.map(|_| prior);
+            self.consolidate(opts, &mut rep, excluded, fence)?;
+            if fence && !opts.dry_run && rep.checkpoint_seq == prior {
+                return Err(Error::Wal(
+                    "cannot reclaim abandoned claims without advancing the manifest".into(),
+                ));
+            }
         }
-        self.sweep(opts, &mut rep)?;
+        self.sweep(opts, &mut rep, abandoned, published)?;
         if self.git_carrier && rep.logs_deleted + rep.checkpoints_deleted + rep.packs_deleted > 0 {
             rep.notes.push(
                 "Git carrier: byte counts are the pack bodies their idx declares; log entries, \
@@ -238,7 +266,13 @@ impl BucketTransport {
     }
 
     /// Phase 1: merge small live packs and commit with one manifest CAS.
-    fn consolidate(&self, opts: &CompactOptions, rep: &mut CompactReport) -> Result<()> {
+    fn consolidate(
+        &self,
+        opts: &CompactOptions,
+        rep: &mut CompactReport,
+        excluded: &BTreeSet<String>,
+        fence: bool,
+    ) -> Result<()> {
         // Manifest tag of an attempt that found a planned member pack missing.
         let mut missing_on: Option<String> = None;
         'attempt: for _ in 0..MAX_ATTEMPTS {
@@ -258,7 +292,7 @@ impl BucketTransport {
             // A Git carrier's `list_meta` downloads every value, so its sizes
             // come from the idx files the view already parsed (a hint: the idx is
             // writer-controlled, which the body check below backs up).
-            let sizes: BTreeMap<String, u64> = if self.git_carrier {
+            let mut sizes: BTreeMap<String, u64> = if self.git_carrier {
                 self.view
                     .borrow()
                     .as_ref()
@@ -272,8 +306,11 @@ impl BucketTransport {
                     .filter_map(|m| hash_of(&m.key).map(|h| (h.to_string(), m.size)))
                     .collect()
             };
+            for hash in excluded {
+                sizes.remove(hash);
+            }
             let groups = plan_groups(&live, &sizes, opts);
-            if groups.is_empty() {
+            if groups.is_empty() && !fence {
                 if live.len() > MAX_LIST {
                     rep.notes.push(format!(
                         "{} live packs exceed the checkpoint cap of {MAX_LIST} and none is small \
@@ -340,7 +377,7 @@ impl BucketTransport {
                 }
                 self.flush_part(&mut objects, &mut part, &mut created, &mut merged, opts)?;
             }
-            if created.is_empty() {
+            if created.is_empty() && !fence {
                 rep.notes.push(
                     "no merge would reduce the pack count: every candidate is large once decoded, \
                      nothing merged"
@@ -404,7 +441,7 @@ impl BucketTransport {
             if !merged.is_subset(&packs_now) {
                 continue 'attempt;
             }
-            let mut try_seq = head_seq + 1;
+            let mut try_seq = head_seq;
             let entry = LogEntry {
                 seq: 0,
                 parent_seq: head_seq,
@@ -412,6 +449,9 @@ impl BucketTransport {
                 updates: vec![],
             };
             let seq = loop {
+                try_seq = try_seq
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Wal("log sequence exhausted".into()))?;
                 let mut candidate = entry.clone();
                 candidate.seq = try_seq;
                 if self
@@ -420,7 +460,6 @@ impl BucketTransport {
                 {
                     break try_seq;
                 }
-                try_seq += 1;
             };
             let ck = Checkpoint {
                 seq,
@@ -487,7 +526,13 @@ impl BucketTransport {
     }
 
     /// Phase 2: delete what is behind the cutoff and what nothing names.
-    fn sweep(&self, opts: &CompactOptions, rep: &mut CompactReport) -> Result<()> {
+    fn sweep(
+        &self,
+        opts: &CompactOptions,
+        rep: &mut CompactReport,
+        abandoned: &BTreeSet<String>,
+        published: Option<u64>,
+    ) -> Result<()> {
         // What stopped the last attempt, for the note if they all stop.
         let mut lost_record = false;
         'attempt: for _ in 0..MAX_ATTEMPTS {
@@ -521,25 +566,25 @@ impl BucketTransport {
             let old = |m: &ObjectMeta| m.modified <= old_before;
             let cutoff = ckpts
                 .iter()
-                .filter(|(s, m)| *s <= ck_seq && old(m))
+                .filter(|(s, m)| *s <= ck_seq && old(m) && published.is_none_or(|seq| *s == seq))
                 .map(|(s, _)| *s)
                 .max()
                 .unwrap_or(0);
             if cutoff == 0 && ck_seq > 0 {
                 rep.notes.push(
-                    "no checkpoint is older than the grace window yet: log entries and older \
+                    "no eligible checkpoint has aged yet: committed logs and older \
                      checkpoints are kept"
                         .into(),
                 );
             }
             let del_logs: Vec<&ObjectMeta> = logs
                 .iter()
-                .filter(|(s, _)| cutoff > 0 && *s <= cutoff)
+                .filter(|(s, m)| (cutoff > 0 && *s <= cutoff) || abandoned.contains(&m.key))
                 .map(|(_, m)| m)
                 .collect();
             let del_ckpts: Vec<&ObjectMeta> = ckpts
                 .iter()
-                .filter(|(s, _)| cutoff > 0 && *s < cutoff)
+                .filter(|(s, m)| (cutoff > 0 && *s < cutoff) || abandoned.contains(&m.key))
                 .map(|(_, m)| m)
                 .collect();
 
@@ -556,7 +601,7 @@ impl BucketTransport {
             if !aged.is_empty() {
                 // Retained structure may still name them: every kept
                 // checkpoint and every kept log entry (on-chain or not).
-                match self.retained_packs(&ckpts, &logs, cutoff, &tags) {
+                match self.retained_packs(&ckpts, &logs, cutoff, &tags, abandoned) {
                     Ok(named) => {
                         del_packs = aged
                             .into_iter()
@@ -878,6 +923,7 @@ impl BucketTransport {
         logs: &[(u64, ObjectMeta)],
         cutoff: u64,
         tags: &BTreeMap<String, String>,
+        abandoned: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>> {
         let listed = |key: &str, got: &str| match tags.get(key) {
             Some(want) if want != got => Err(Error::Wal(format!(
@@ -887,7 +933,7 @@ impl BucketTransport {
         };
         let mut named = BTreeSet::new();
         for (seq, m) in ckpts {
-            if cutoff == 0 || *seq >= cutoff {
+            if (cutoff == 0 || *seq >= cutoff) && !abandoned.contains(&m.key) {
                 let Fetched::New { bytes, tag } = self.bucket.get(&m.key, None)? else {
                     continue; // deleted since the listing: no longer retained
                 };
@@ -900,7 +946,7 @@ impl BucketTransport {
             }
         }
         for (seq, m) in logs {
-            if cutoff == 0 || *seq > cutoff {
+            if (cutoff == 0 || *seq > cutoff) && !abandoned.contains(&m.key) {
                 let Fetched::New { bytes, tag } = self.bucket.get(&m.key, None)? else {
                     continue;
                 };

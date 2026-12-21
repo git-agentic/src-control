@@ -1071,3 +1071,177 @@ fn declared_body_bytes_count_only_when_the_pack_key_is_listed() {
     assert_eq!(pack_bytes(&packs, &declared, ".idx"), 0);
     assert_eq!(pack_bytes(&packs[..1], &declared, ".pack"), 0);
 }
+
+#[test]
+fn offline_forge_retries_interrupted_publication_and_rejects_conflicting_indexes() {
+    use crate::bucket_transport::forge_storage;
+    use std::fs;
+
+    let root = scratch("native");
+    let dir = root.join("repos/7.git/.sc-native");
+    fs::create_dir_all(&dir).unwrap();
+    fs::File::create(root.join(".lock")).unwrap();
+    let path = |key: &str| dir.join(hex::encode(key));
+    let source = Arc::new(MemBucket::default());
+    hand_built(&source, 3, 0);
+    for (key, (bytes, _)) in source.map.lock().unwrap().iter() {
+        fs::write(path(key), bytes).unwrap();
+    }
+    let apply = || forge_storage(&root, 7u64.try_into().unwrap(), true);
+    let manifest = path("manifest");
+    let original = fs::read(&manifest).unwrap();
+    let first = apply().unwrap();
+    assert_eq!(first.compact.packs_merged, 3);
+    let ck = Checkpoint::decode(&fs::read(path(&checkpoint_key(4))).unwrap()).unwrap();
+    let index = path(&idx_key(&ck.packs[0]));
+    let good = fs::read(&index).unwrap();
+
+    // Crash just before CAS. An orphan index under the intended name must
+    // match before it can be used, even if its pack already exists.
+    fs::write(&manifest, &original).unwrap();
+    fs::write(&index, b"wrong").unwrap();
+    assert!(apply().is_err());
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    fs::write(&index, good).unwrap();
+    assert_eq!(apply().unwrap().compact.checkpoint_seq, 5);
+    assert_eq!(apply().unwrap().live_packs, 1);
+
+    // Keep every old source until the replacement checkpoint ages.
+    for file in fs::read_dir(&dir).unwrap() {
+        fs::File::options()
+            .write(true)
+            .open(file.unwrap().path())
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+    }
+    let sweep = apply().unwrap();
+    assert_eq!(sweep.compact.packs_deleted, 3);
+    assert!(sweep.after_bytes < sweep.bytes);
+    assert_eq!(apply().unwrap().files, 4);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exhausted_log_sequence_does_not_wrap_during_compaction() {
+    let source = Arc::new(MemBucket::default());
+    hand_built(&source, 2, 2);
+    let mut m = manifest(&source);
+    let b = source.bucket();
+    let Fetched::New { bytes, .. } = b.get(&checkpoint_key(2), None).unwrap() else {
+        panic!("missing checkpoint");
+    };
+    let mut ck = Checkpoint::decode(&bytes).unwrap();
+    ck.seq = u64::MAX;
+    b.put_new(&checkpoint_key(ck.seq), &ck.encode()).unwrap();
+    m.head_seq = ck.seq;
+    m.checkpoint_seq = ck.seq;
+    source
+        .map
+        .lock()
+        .unwrap()
+        .insert("manifest".into(), (m.encode(), SystemTime::now()));
+    assert!(
+        matches!(open(&source).compact(&eager()), Err(Error::Wal(s)) if s.contains("sequence exhausted"))
+    );
+    assert_eq!(manifest(&source), m);
+    assert!(!b.exists(&log_key(0)).unwrap());
+}
+
+#[test]
+fn offline_sweep_fences_abandoned_claims_even_without_a_merge() {
+    use crate::bucket_transport::forge_storage;
+    use std::fs;
+
+    let root = scratch("abandoned");
+    let dir = root.join("repos/1.git/.sc-native");
+    fs::create_dir_all(&dir).unwrap();
+    fs::File::create(root.join(".lock")).unwrap();
+    let path = |key: &str| dir.join(hex::encode(key));
+    let source = Arc::new(MemBucket::default());
+    hand_built(&source, 1, 0);
+    let hash = "ab".repeat(32);
+    let claim = LogEntry {
+        seq: 2,
+        parent_seq: 1,
+        packs: vec![hash.clone()],
+        updates: vec![],
+    };
+    source
+        .bucket()
+        .put_new(&log_key(2), &claim.encode())
+        .unwrap();
+    source
+        .bucket()
+        .put_new(&pack_key(&hash), b"orphan")
+        .unwrap();
+    for (key, (bytes, _)) in source.map.lock().unwrap().iter() {
+        fs::write(path(key), bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path(key))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+    }
+    let recent = LogEntry {
+        seq: 3,
+        packs: vec![],
+        ..claim
+    };
+    fs::write(path(&log_key(3)), recent.encode()).unwrap();
+    let skipped = path(&checkpoint_key(3));
+    fs::write(
+        &skipped,
+        Checkpoint {
+            seq: 3,
+            refs: vec![],
+            packs: vec![],
+        }
+        .encode(),
+    )
+    .unwrap();
+    let run = |apply| forge_storage(&root, 1u64.try_into().unwrap(), apply).unwrap();
+    let plan = run(false).compact;
+    assert_eq!((plan.logs_deleted, plan.packs_deleted), (1, 1));
+    assert!(path(&log_key(2)).exists());
+    let report = run(true).compact;
+    assert_eq!((report.packs_merged, report.checkpoint_seq), (0, 4));
+    assert_eq!((report.logs_deleted, report.packs_deleted), (1, 1));
+    assert!(path(&log_key(1)).exists() && path(&log_key(3)).exists());
+    assert!(!path(&log_key(2)).exists() && !path(&pack_key(&hash)).exists());
+    // The unpublished checkpoint ages before the replacement at slot 4.
+    fs::File::options()
+        .write(true)
+        .open(&skipped)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let second = run(true);
+    assert_eq!(second.live_packs, 1);
+    assert_eq!(second.compact.cutoff, 0);
+    assert!(path(&log_key(1)).exists());
+    fs::File::options()
+        .write(true)
+        .open(path(&checkpoint_key(4)))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(run(true).compact.cutoff, 4);
+    assert!(!path(&log_key(1)).exists() && !skipped.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn excluding_one_merge_source_keeps_other_candidates() {
+    let source = Arc::new(MemBucket::default());
+    let refs = hand_built(&source, 3, 0);
+    let t = open(&source);
+    let excluded = t.view.borrow().as_ref().unwrap().packs[0].clone();
+    let report = t
+        .compact_with(&eager(), &BTreeSet::from([excluded.clone()]), None)
+        .unwrap();
+    assert_eq!(report.packs_merged, 2);
+    assert!(source.bucket().exists(&pack_key(&excluded)).unwrap());
+    assert_readable(&source, &refs);
+}

@@ -736,6 +736,13 @@ identity. Writers can corrupt or rewind history, bypass Git-only policy and
 consume storage. Trust publishers, check provenance locally and keep
 independent backups. See [ADR-0068](adr/0068-native-forge.md).
 
+Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
+local filesystem, clock and exclusive access. It checks consistency against
+the current manifest. A valid older manifest can still omit newer work.
+Compare expected tips from a trusted client before cleanup and keep an
+independent stopped backup. Run as the service user with resource limits
+and no client identities. A large history can exhaust memory or disk.
+
 ## Git-carried bucket remotes (`sc+git::`) — ADR-0060
 
 The bucket model above applies unchanged, with the Git repository as the bucket and
