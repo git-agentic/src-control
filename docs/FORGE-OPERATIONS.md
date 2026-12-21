@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.9.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.9.0
+docker load -i "$DIR/sc-forge-0.10.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.10.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,7 +93,7 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host and run
-`bash "$forge" rehearse sc-forge:0.9.0 PREVIOUS_IMAGE`. Omit the previous
+`bash "$forge" rehearse sc-forge:0.10.0 PREVIOUS_IMAGE`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -219,6 +219,47 @@ and rotate affected secrets before allowing further work. Never reset a pin
 merely because a fetch failed. Compare pins regularly to detect split views.
 See [ADR-0070](adr/0070-trusted-forge-history.md) for the 4096-record limit
 and trust assumptions.
+
+### Rotate native publishers
+
+Upgrade every client to v0.10.0 or newer. Pause writers and fetch on each
+client. Compare the output of `sc forge-trust --status` independently.
+It lists local publisher keys and verifies the remote without advancing the
+pin. Stop if the local and verified remote pins differ. Save the old pin,
+client policies and a stopped backup before proceeding.
+
+Use the same exact `SC_FORGE_REPO` everywhere. Set `OLD` to the confirmed
+nonempty pin. Supply the **complete replacement list** by repeating
+`--signer` for every key to keep or add. Omitted publishers lose authority
+on clients that adopt the change. To replace the only key, a writer with
+a forge write token and the new identity runs
+
+```sh
+SC_FORGE_SIGNING_IDENTITY="$NEW_IDENTITY" sc forge-trust \
+  --rotate-from "$OLD" --signer "$NEW_PUBLIC_KEY"
+```
+
+Share the printed pin as `NEW`, the previous pin and all public keys over
+an independent authenticated channel. Never copy a private identity to
+peers. Each other client can confirm with a read token.
+
+```sh
+sc forge-trust --rotate-from "$OLD" --pin "$NEW" --signer "$NEW_PUBLIC_KEY"
+sc forge-trust --status
+```
+
+If the outcome is unknown, keep the candidate pin printed by the writer.
+Compare it independently with the remote pin using `sc forge-trust --status`.
+If the rotation landed, use the peer command on the writer too. A reported
+unverified remote ID alone is insufficient.
+Confirm every client before resuming pushes or rotating again. Update
+signing identity paths and revoke old forge access separately. A publisher
+change does not revoke decryption rights.
+
+Take a new stopped backup and record the pin. Recovery across different
+publisher policies is refused. Inspect older backups in an isolated profile
+with their original policy and writes disabled. For details see
+[ADR-0071](adr/0071-publisher-rotation.md).
 
 ### Offline native storage
 

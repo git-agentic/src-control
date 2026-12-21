@@ -208,6 +208,16 @@ pub fn verify_forge(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -> bo
     verify_id(b"sc-forge-refs-v1", &key.to_bytes(), digest, sig)
 }
 
+/// Sign a publisher-set-bound native forge update (ADR-0071).
+pub fn sign_forge_policy(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
+    sign_id(b"sc-forge-refs-v2", key, digest)
+}
+
+/// Verify a publisher-set-bound native forge update.
+pub fn verify_forge_policy(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify_id(b"sc-forge-refs-v2", &key.to_bytes(), digest, sig)
+}
+
 /// Sign the digest of a sandbox execution record, separately from repository objects.
 pub fn sign_execution(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     sign_id(b"sc-execution-v1", key, digest)
@@ -303,6 +313,10 @@ mod tests {
         assert!(verify_execution(&sk.public(), &idb, &execution));
         let update = sign_forge(sk, &idb);
         assert!(verify_forge(&sk.public(), &idb, &update));
+        let bound = sign_forge_policy(sk, &idb);
+        assert!(verify_forge_policy(&sk.public(), &idb, &bound));
+        assert!(!verify_forge_policy(&sk.public(), &idb, &update));
+        assert!(!verify_forge(&sk.public(), &idb, &bound));
         assert!(!verify_forge(&sk.public(), &idb, &execution));
         assert!(!verify_execution(&sk.public(), &idb, &update));
         assert!(!verify_snapshot_sig(

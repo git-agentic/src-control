@@ -6,6 +6,14 @@ pre-release rehearsal is a direct upgrade from the exact source snapshots
 below for the cases listed, with all writers stopped. No other source range
 or in-place downgrade is supported.
 
+## Native forge publisher updates
+
+Upgrade all clients before [rotating publishers](FORGE-OPERATIONS.md#rotate-native-publishers).
+v0.9.0 clients cannot read the new policy or signed updates after rotation.
+Keep stopped backups of the store and corresponding client policies before
+and after rotation. Restoring old trust can authorize a removed key again.
+Inspect older backups in isolation with writes disabled.
+
 ## Before changing binaries
 
 1. Record each binary's build revision and checksum, branch tips, `sc status`,

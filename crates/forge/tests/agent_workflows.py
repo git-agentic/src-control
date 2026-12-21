@@ -122,14 +122,72 @@ def check_trust(root, port, env, reader, signer, recipient):
     refuse(root, peer, b"independently supplied pin", "clone", url, clone)
     run("sc", "forge-trust", "--pin", first, "--signer", signer, cwd=root, env=peer)
     run("sc", "clone", url, clone, cwd=root, env=peer)
+    def manifest_at(pin):
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+            conn.request("GET", "/api/v1/repos/siteadmin/trusted/sc/native/" + b"manifest".hex(),
+                         headers={"Authorization": "token " + reader})
+            raw = conn.getresponse().read()
+            assert raw.startswith(b"SCWT") and raw[-32:].hex() == pin
+            return raw
+
+    def inspect(*args):
+        return run("sc", "forge-trust", *args, cwd=clone, env=peer)
+
+    original = manifest_at(first)
+    identity = str(root / "replacement")
+    new = next(w for w in publish("keygen", "--out", identity).split() if w.startswith("scl-sig-"))
+    rotate = ("forge-trust", "--rotate-from", first, "--signer", new)
+    refuse(source, author, b"duplicate publisher", *rotate, "--signer", new)
+    refuse(source, author, b"unauthorized publisher", *rotate)
+    assert manifest_at(first) == original
+    both = publish(*rotate, "--signer", signer)
+    assert manifest_at(both)[:-32] == original[:-32]
+    refuse(clone, peer, b"publisher policy changed", "fetch", "origin")
+    refuse(clone, peer, b"publisher policy changed", *rotate, "--pin", both)
+    refuse(clone, peer, f"unverified remote {both}".encode(), "forge-trust", "--status")
+    assert inspect() == first
+    assert inspect("--rotate-from", first, "--pin", both, "--signer", signer, "--signer", new) == both
+    status = inspect("--status")
+    assert signer in status and new in status
+    retired = dict(author)
+    author["SC_FORGE_SIGNING_IDENTITY"] = identity
+    refuse(source, author, b"current nonempty local pin", *rotate)
+    # Forward the manifest swap, then discard its acknowledgement.
+    shim = root / "curl"
+    shim.write_text('''#!/bin/sh
+for arg do
+    case "$arg" in
+        *"?expected="*) "$REAL_CURL" "$@" >/dev/null; exit 1 ;;
+    esac
+done
+exec "$REAL_CURL" "$@"
+''')
+    shim.chmod(0o700)
+    interrupted = dict(author, PATH=f"{root}:{author['PATH']}", REAL_CURL=shutil.which("curl"))
+    replace = ("forge-trust", "--rotate-from", both, "--signer", new)
+    result = subprocess.run(["sc", *replace], cwd=source, env=interrupted, capture_output=True, timeout=30)
+    assert result.returncode and b"rotation outcome unknown" in result.stderr, result.stderr
+    single = result.stderr.split(b"candidate pin ")[1][:64].decode()
+    assert publish("forge-trust") == both
+    assert manifest_at(single)[:-32] == original[:-32]
+    assert publish(*replace, "--pin", single) == single
     publish("switch", "sealed")
+    refuse(source, retired, b"unauthorized publisher", "push", "trusted")
     publish("push", "trusted")
     old = publish("forge-trust")
-    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
-        conn.request("GET", "/api/v1/repos/siteadmin/trusted/sc/native/" + b"manifest".hex(),
-                     headers={"Authorization": "token " + reader})
-        backup = conn.getresponse().read()
-        assert backup.startswith(b"SCWT") and backup[-32:].hex() == old
+    backup = manifest_at(old)
+    fresh = dict(peer, XDG_CONFIG_HOME=str(root / "fresh-profile"))
+    refuse(root, fresh, b"publisher policy changed", "forge-trust", "--pin", old,
+           "--signer", signer, "--signer", new)
+    assert run("sc", "forge-trust", "--pin", old, "--signer", new, cwd=root, env=fresh) == old
+    # A peer can confirm the transition after more updates, but cannot skip it.
+    refuse(clone, peer, b"rotation must preserve", "forge-trust", "--rotate-from", both,
+           "--signer", new, "--pin", old)
+    assert inspect("--rotate-from", both, "--signer", new, "--pin", single) == single
+    status = inspect("--status")
+    assert new in status and signer not in status and f"remote verified {old}" in status
+    assert inspect() == single
+    print("PASS publisher addition, rotation, stale policy refusal and non-mutating status")
     publish("branch", "revoke", "sealed", "--recipient-id", recipient)
     publish("push", "trusted")
     current = publish("forge-trust")
@@ -146,7 +204,12 @@ def check_trust(root, port, env, reader, signer, recipient):
             # Same endpoint, distinct configured URL.
             wrong = dict(peer, SC_FORGE_REPO=f"http://127.0.0.1:0{port}/siteadmin/trusted")
             refuse(clone, wrong, b"invalid publisher signature", "forge-trust",
-                   "--pin", current, "--signer", signer)
+                   "--pin", current, "--signer", new)
+        manifest.write_bytes(original)
+        with fixture.serve("sc-forge", data, port):
+            refuse(clone, peer, b"publisher policy changed", "forge-trust",
+                   "--recover-from", current, "--pin", first)
+            assert inspect() == current
         for replacement, message in [
             (latest[:-32] + bytes.fromhex(old), b"branch tips differ"),
             (b"SCWM" + latest[4:-32], b"unsigned manifest"),
