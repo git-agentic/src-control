@@ -92,10 +92,7 @@ impl Write for ReceiptSizeWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.remaining {
             self.exceeded = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "receipt size limit exceeded",
-            ));
+            return Err(std::io::Error::other("receipt size limit exceeded"));
         }
         self.remaining -= bytes.len();
         Ok(bytes.len())
@@ -194,7 +191,7 @@ impl Execution {
         }
         ensure!(
             self.output_hex.len() <= MAX_OUTPUT_HEX_BYTES
-                && self.output_hex.len() % 2 == 0
+                && self.output_hex.len().is_multiple_of(2)
                 && self.output_hex.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid or oversized receipt output"
         );
