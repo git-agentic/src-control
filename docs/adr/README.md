@@ -85,6 +85,9 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0072](0072-trust-bundles.md) | Native trust bundles | Accepted | 54 |
 | [0073](0073-private-pulls.md) | Native private pull requests | Accepted | 55 |
 | [0074](0074-private-checks.md) | Encrypted checks for private pulls | Accepted | 56 |
+| [0075](0075-review-thresholds.md) | Approval thresholds for private pulls | Accepted | 57 |
+| [0076](0076-desktop-private-pulls.md) | Desktop view for private pulls | Accepted | 58 |
+| [0077](0077-check-workers.md) | Trusted check workers | Accepted | 59 |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,

@@ -141,6 +141,14 @@ button:focus-visible, [tabindex]:focus-visible {
 .proposal-summary h1, .proposal-summary code { color: var(--ink); }
 .proposal-summary code { margin-left: 6px; font-size: 12px; }
 .proposal-summary p { margin: 10px 0 0; }
+.pull-diff { margin: 0; padding: 14px 0; font-size: 12px; line-height: 1.55; overflow-x: auto; overflow-wrap: normal; }
+.pull-diff span { display: block; padding: 0 22px; min-width: max-content; }
+.pull-diff [data-change="added"] { background: color-mix(in srgb, #2da44e 16%, transparent); }
+.pull-diff [data-change="removed"] { background: color-mix(in srgb, #cf222e 14%, transparent); }
+.pull-activity { margin: 0; padding: 18px 22px; list-style: none; font-size: 13px; line-height: 1.5; }
+.pull-activity li { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.pull-activity p { margin: 6px 0 0; white-space: pre-wrap; }
+.pull-activity pre { margin: 8px 0 0; padding: 10px 12px; max-height: 280px; overflow: auto; background: var(--panel); font-size: 12px; white-space: pre-wrap; }
 .titlebar .privacy-note { margin: 0; }
 .agent-watch { overflow: auto; padding: 6vh 24px; }
 .agent-watch > div { max-width: 720px; margin: auto; }

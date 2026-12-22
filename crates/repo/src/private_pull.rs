@@ -16,6 +16,17 @@ enum Purpose<'a> {
     Check(&'a std::path::Path),
 }
 
+/// Keep every name on its own diff header line and distinct from any other.
+fn shown(path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            '\\' => "\\\\".to_owned(),
+            c if c.is_control() => c.escape_unicode().to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 struct PullTree {
     target: PrivateCtx,
     snapshot: Snapshot,
@@ -241,23 +252,23 @@ impl Repo {
             let before = old.remove(&path);
             if before != Some((id, mode, 0)) {
                 let prev = if let Some((oid, m, _)) = before {
-                    diff.push_str(&format!("old {:o} {oid} {path}\n", m.0));
+                    diff.push_str(&format!("old {:o} {oid} {}\n", m.0, shown(&path)));
                     self.inner_blob(&mut store, &target, &oid)?
                 } else {
                     Vec::new()
                 };
-                diff.push_str(&format!("new {:o} {id} {path}\n", mode.0));
+                diff.push_str(&format!("new {:o} {id} {}\n", mode.0, shown(&path)));
                 if prev != bytes {
-                    push_file_diff(&mut diff, &path, &prev, &bytes);
+                    push_file_diff(&mut diff, &shown(&path), &prev, &bytes);
                 }
                 blobs.insert(id, bytes);
             }
             entries.insert(path, (id, mode, 0));
         }
         for (path, (id, mode, _)) in old {
-            diff.push_str(&format!("old {:o} {id} {path}\n", mode.0));
+            diff.push_str(&format!("old {:o} {id} {}\n", mode.0, shown(&path)));
             let prev = self.inner_blob(&mut store, &target, &id)?;
-            push_file_diff(&mut diff, &path, &prev, &[]);
+            push_file_diff(&mut diff, &shown(&path), &prev, &[]);
         }
         if diff.is_empty() {
             return Err(Error::UpToDate);
@@ -383,6 +394,12 @@ mod tests {
                 Err(Error::BadConfig(_))
             ));
         });
+    }
+
+    #[test]
+    fn private_pull_names_cannot_forge_a_diff_header() {
+        assert_eq!(shown("dir/a b.txt"), "dir/a b.txt");
+        assert_eq!(shown("a\nnew 1 \\n\t"), "a\\u{a}new 1 \\\\n\\u{9}");
     }
 
     #[test]

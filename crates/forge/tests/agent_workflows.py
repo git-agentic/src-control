@@ -505,6 +505,163 @@ def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
     return tuple(value.encode() for value in (title, comment, incoming, existing, marker, marker.encode().hex()))
 
 
+def check_team(root, port, env):
+    """Two of three reviewers approve while two workers share one check queue."""
+    fixture.api(port, "/api/v1/user/repos", "POST", {"name": "team", "private": True})
+    project = f"http://127.0.0.1:{port}/siteadmin/team"
+    url = "sc+forge::" + project
+    config = root / "team.json"
+    names = ["author", "rita", "saul", "tess", "worker1", "worker2", "outsider"]
+    keys = {}
+    for name in names:
+        words = run("sc", "keygen", "--out", root / (name + ".key")).split()
+        keys[name] = {kind: next(w for w in words if w.startswith(prefix))
+                      for kind, prefix in (("encryption", "scl-pk-"), ("signing", "scl-sig-"))}
+    members = names[:-1]
+    marker, note = secrets.token_hex(12), secrets.token_hex(12)
+    policy = dict(repository=project, author=keys["author"], approvals=2,
+                  reviewers=[keys[n] for n in names[1:4]], workers=[keys[n] for n in names[4:6]],
+                  check=dict(image=image, seconds=30,
+                             command=["sh", "-ec", "cat topic.txt; sleep 4; test ! -e broken.txt"]))
+    config.write_text(json.dumps(policy))
+    signers = [arg for n in members for arg in ("--signer", keys[n]["signing"])]
+    profiles = {}
+
+    def sc(name, *args, **kwargs):
+        return run("sc", *args, cwd=root / ("team-" + name), env=profiles[name], **kwargs)
+
+    def call(name, tool, **args):
+        return json.loads(sc(name, "forge", "private_" + tool, json.dumps(args)))
+
+    def denied(name, tool, **args):
+        done = subprocess.run(["sc", "forge", "private_" + tool, json.dumps(args)], timeout=60,
+                              cwd=root / ("team-" + name), env=profiles[name], capture_output=True)
+        assert done.returncode, (name, tool)
+        return done.stderr
+
+    def at(summary):
+        return {"id": summary["id"], "revision": summary["revision"]}
+
+    def work(name, *args):
+        return subprocess.Popen(["sc", "forge-worker", *args], cwd=root / ("team-" + name),
+                                env=profiles[name], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+    def until(state):
+        deadline = time.monotonic() + 40
+        while True:
+            pull, = call("author", "pulls")
+            if pull["check"] == state:
+                return pull
+            assert time.monotonic() < deadline, pull
+            time.sleep(0.2)
+
+    for name in names:
+        identity = str(root / (name + ".key"))
+        profiles[name] = dict(env, SC_FORGE_REPO=project, SC_FORGE_REVIEW=str(config),
+                              XDG_CONFIG_HOME=str(root / ("team-" + name + "-config")),
+                              SC_IDENTITY=identity, SC_FORGE_SIGNING_IDENTITY=identity)
+    writer = root / "team-author"
+    writer.mkdir()
+    sc("author", "init")
+    (writer / ".sc/recipients.toml").write_text("[recipients]\n" + "".join(
+        f'{n} = "{keys[n]["encryption"]}"\n' for n in members))
+    (writer / "shared").write_text("base\n")
+    sc("author", "commit", "-m", "base")
+    sc("author", "remote", "add", "origin", url, "--allow-private-branches")
+    sc("author", "forge-trust", "--pin", "empty", *signers)
+
+    def edit(branch, path, text):
+        sc("author", "switch", branch)
+        (writer / path).write_text(text)
+        sc("author", "commit", "-m", "edit")
+        sc("author", "push", "origin")
+        sc("author", "switch", "main")
+
+    sc("author", "push", "origin")
+    for branch in ("topic", "release", "unrelated"):
+        sc("author", "branch", branch, "--private", "--to", ",".join(members[1:]))
+        edit(branch, branch + ".txt", marker)
+    pin = json.loads(sc("author", "forge-trust", "--status", "--json"))["remote"]
+    for name in names[1:]:
+        run("sc", "forge-trust", "--pin", pin, *signers, cwd=root, env=profiles[name])
+        run("sc", "clone", url, root / ("team-" + name), "--allow-private-branches",
+            cwd=root, env=profiles[name])
+
+    pull = call("author", "open", source="topic", target="release", title=note)
+    assert (pull["check"], pull["approvals_required"], pull["verdicts"]) == ("required", 2, [None] * 3)
+    denied("outsider", "pulls")
+    denied("rita", "check", **at(pull))
+    denied("worker1", "verdict", **at(pull), verdict="approve")
+    denied("worker1", "comment", **at(pull), text=note)
+    denied("worker1", "close", **at(pull))
+
+    # Both workers see one job. The signed start lets exactly one of them run it.
+    racing = [work(name, "--once") for name in ("worker1", "worker2")]
+    until("pending")
+    # Work elsewhere and an approval during the run must not discard the result.
+    edit("unrelated", "other", "x")
+    call("rita", "verdict", **at(until("pending")), verdict="approve")
+    out = [proc.communicate(timeout=60)[0] for proc in racing]
+    assert "".join(out).count('"check":"passed"') == 1, out
+    assert [proc.returncode for proc in racing] == [0, 0]
+    view = call("tess", "pull", id=pull["id"])
+    kinds = [e["action"] if isinstance(e["action"], str) else next(iter(e["action"])) for e in view["events"]]
+    assert kinds == ["open", "check_started", "verdict", "check"], kinds
+    assert bytes.fromhex(view["events"][-1]["action"]["check"]["output_hex"]) == marker.encode()
+    assert view["check"] == "passed" and view["verdicts"] == ["approve", None, None] and view["verdict"] is None
+
+    assert b"enough current approvals" in denied("author", "merge", **at(view))
+    again = call("rita", "verdict", **at(view), verdict="approve")
+    denied("author", "merge", **at(again))
+    objected = call("saul", "verdict", **at(again), verdict="request_changes")
+    enough = call("tess", "verdict", **at(objected), verdict="approve")
+    assert enough["verdict"] == "request_changes"
+    denied("author", "merge", **at(enough))
+
+    # A changed pair starts over. An abandoned claim passes to another worker.
+    edit("topic", "topic.txt", marker + "2")
+    updated = call("author", "update", **at(enough))
+    assert updated["verdicts"] == [None] * 3 and updated["check"] == "required"
+    scratch = set(Path("/dev/shm").glob("sc-agent-*"))
+    crashed = work("worker1", "--once")
+    until("pending")
+    crashed.kill()
+    crashed.communicate(timeout=15)
+    for left in set(Path("/dev/shm").glob("sc-agent-*")) - scratch:
+        if (left / "tree/topic.txt").is_file() and (left / "tree/topic.txt").read_text() == marker + "2":
+            shutil.rmtree(left)
+    assert until("pending")["revision"] != updated["revision"]
+    assert work("worker2", "--once").wait(timeout=30) == 0
+    until("pending")
+    # Discussion must not keep renewing the abandoned claim.
+    service = work("worker2", "--interval", "1", "--takeover-after", "6")
+    for _ in range(4):
+        pull, = call("author", "pulls")
+        if pull["check"] == "pending":
+            subprocess.run(["sc", "forge", "private_comment", json.dumps(dict(at(pull), text=note))],
+                           cwd=writer, env=profiles["author"], capture_output=True, timeout=30)
+        time.sleep(1)
+    try:
+        done = until("passed")
+    finally:
+        service.terminate()
+        service.communicate(timeout=15)
+    report, = call("saul", "report")
+    assert report["id"] == pull["id"] and "+" + marker + "2" in report["diff"] and "diff_error" not in report
+    for name in ("saul", "tess"):
+        done = call(name, "verdict", **at(done), verdict="approve")
+    # Raising or lowering the threshold in one local file changes no signed history.
+    config.write_text(json.dumps(dict(policy, approvals=1)))
+    assert call("author", "pulls") == []
+    denied("author", "merge", **at(done))
+    config.write_text(json.dumps(policy))
+    assert call("author", "merge", **at(done))["state"] == "merged"
+    assert call("saul", "report") == []
+    print("PASS review quorum, objections, worker claims, takeover and approval during a run")
+    return marker.encode(), note.encode()
+
+
 def check_native(root, port, env, reader, alice, bob, signer, recipient):
     unsigned_config = root / "unsigned-config"
     env = dict(env, XDG_CONFIG_HOME=str(unsigned_config))
@@ -658,6 +815,7 @@ with tempfile.TemporaryDirectory() as tmp:
         restore, public, sentinels = check_native(Path(tmp), port, env, reader_token, alice, bob, signer, recipient)
         bob_signer = next(w for w in reviewer.split() if w.startswith("scl-sig-"))
         sentinels += check_private_pulls(Path(tmp), port, env, alice, bob, signer, bob_signer)
+        sentinels += check_team(Path(tmp), port, env)
         if not container:
             busy = subprocess.run([*maintenance, "--apply"], capture_output=True, timeout=15)
             assert busy.returncode and b"stop sc-forge" in busy.stderr

@@ -1,6 +1,6 @@
 {
   "name": "@src-control/desktop",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Native read-only browser for src-control repositories",
   "private": true,
   "scripts": {

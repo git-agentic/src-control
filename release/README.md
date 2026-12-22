@@ -91,7 +91,7 @@ After verification, use a disposable Linux amd64 Docker host with the
 [Compose prerequisites](../docs/FORGE-OPERATIONS.md#local-compose-quickstart),
 Git, OpenSSL and curl 8.3+ for the native forge client. The commands pull the [pinned BusyBox image](../docs/adr/0062-isolated-agent-execution.md).
 Loading a Docker archive can replace an existing tag. Use a clean daemon
-and load the previous verified forge archive (v0.12.0 for the v0.13.0 preview)
+and load the previous verified forge archive (v0.13.0 for the v0.14.0 preview)
 under its original versioned tag. From the matching release checkout,
 set `PREVIOUS_IMAGE` to that previous tag and run
 
@@ -120,6 +120,8 @@ Require the private pull lifecycle to pass, including the plaintext scan,
 both stale-tip refusals and a fresh clone after the signed squash.
 Require encrypted checks to exercise both CLI and MCP, policy mismatch,
 failed and passing runs, sealed logs and the exact merged tree.
+Require the team workflow to pass, including an objection, two workers
+competing for one check and takeover after a killed worker.
 Run the same workflow without `--forge-image`
 with the matching forge binary to check refusal of pre-revocation history,
 explicit recovery and signed catch-up after compaction. Preserve pre-rotation

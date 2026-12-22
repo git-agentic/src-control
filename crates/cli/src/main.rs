@@ -112,6 +112,18 @@ enum Cmd {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+    /// Run pinned checks for open private pulls as a trusted worker.
+    ForgeWorker {
+        /// Check what is waiting now, then exit. Never takes over a claim.
+        #[arg(long)]
+        once: bool,
+        /// Seconds between looks at the forge.
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        interval: u64,
+        /// Seconds before another worker's unchanged claim counts as abandoned.
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        takeover_after: u64,
+    },
     /// Serve repository tools over MCP stdio (read-only by default).
     Mcp {
         #[arg(long)]
@@ -1366,6 +1378,15 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::Forge { tool, arguments } => forge::run(&tool, &arguments),
+        Cmd::ForgeWorker {
+            once,
+            interval,
+            takeover_after,
+        } => forge::worker(
+            once,
+            std::time::Duration::from_secs(interval),
+            std::time::Duration::from_secs(takeover_after),
+        ),
         Cmd::Mcp {
             allow_write,
             private_pulls,

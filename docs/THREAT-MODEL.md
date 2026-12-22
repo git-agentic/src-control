@@ -779,6 +779,14 @@ readers can recover log bytes. Keep credentials out of the image and
 command. The forge can observe the extra publications and their sizes.
 Grant `--allow-checks` only to agents trusted to run untrusted code locally.
 
+[Check workers](adr/0077-check-workers.md) are recipients. A compromised
+worker discloses every pull sealed to it and can sign a false pass. It cannot
+supply an approval, but its publisher key can push directly. Use a dedicated
+host and identity. A killed worker can leave plaintext in shared memory.
+[Thresholds](adr/0075-review-thresholds.md) assume each key belongs to a
+different person. The [desktop view](adr/0076-desktop-private-pulls.md)
+displays whatever is piped to it and does not verify signatures.
+
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
 the current manifest. A valid older manifest can still omit newer work.

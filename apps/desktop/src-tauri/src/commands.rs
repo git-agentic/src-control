@@ -141,6 +141,7 @@ fn read_report(source: impl Read) -> Result<String, ()> {
 enum Input {
     Browser,
     Review(String),
+    Pulls(String),
     Watch,
     Progress(String),
     End,
@@ -187,8 +188,10 @@ async fn agent_input(state: State<'_, AgentInput>) -> Result<Input, ()> {
 pub fn run() {
     let mut context = tauri::generate_context!();
     let app = tauri::Builder::default();
-    let watch = std::env::args_os().skip(1).eq(["--agent-watch"]);
-    let app = if watch || std::env::args_os().skip(1).eq(["--agent-review"]) {
+    let mode = |flag: &str| std::env::args_os().skip(1).eq([flag]);
+    let watch = mode("--agent-watch");
+    let pulls = mode("--private-pulls");
+    let app = if watch || pulls || mode("--agent-review") {
         context.config_mut().app.windows[0].incognito = true;
         let (sender, receiver) = tauri::async_runtime::channel(12);
         std::thread::spawn(move || {
@@ -203,7 +206,12 @@ pub fn run() {
             if watch {
                 read_progress(std::io::stdin().lock(), send)
             } else {
-                send(Input::Review(read_report(std::io::stdin().lock())?))
+                let report = read_report(std::io::stdin().lock())?;
+                send(if pulls {
+                    Input::Pulls(report)
+                } else {
+                    Input::Review(report)
+                })
             }
         });
         app.manage(AgentInput(Some(tauri::async_runtime::Mutex::new(receiver))))
