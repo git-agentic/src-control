@@ -13,17 +13,125 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  rust:
-    name: cargo test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  # Classifies changed files on pull_request so docs-only and narrowly-scoped
+  # PRs skip unaffected builds/tests. Fails closed: non-PR events, diff errors,
+  # or unknown paths enable the affected/full suites, and downstream jobs use
+  # `!= 'false'` with `success() || failure()` so a broken classifier never
+  # causes required checks to skip.
+  changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+      forge: ${{ steps.detect.outputs.forge }}
+      forge_image: ${{ steps.detect.outputs.forge_image }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+      windows: ${{ steps.detect.outputs.windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: classify changed paths
+        id: detect
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          emit() {
+            {
+              echo "rust=$1"
+              echo "forge=$2"
+              echo "forge_image=$3"
+              echo "desktop=$4"
+              echo "windows=$5"
+            } >> "$GITHUB_OUTPUT"
+            echo "Detected targets: rust=$1 forge=$2 forge_image=$3 desktop=$4 windows=$5"
+          }
+
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] || [ -z "${BASE_SHA}" ]; then
+            emit true true true true true
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "${BASE_SHA}"; then
+              emit true true true true true
+              exit 0
+            fi
+          fi
+
+          if ! files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}" HEAD)"; then
+            emit true true true true true
+            exit 0
+          fi
+
+          if [ -z "${files}" ]; then
+            emit true true true true true
+            exit 0
+          fi
+
+          rust=false
+          forge=false
+          forge_image=false
+          desktop=false
+          windows=false
+
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              *.md|LICENSE|docs/security/security.txt|apps/desktop/screenshots/*|.github/CODEOWNERS)
+                ;;
+              .github/workflows/ci.yml)
+                rust=true; forge=true; forge_image=true; desktop=true; windows=true
+                ;;
+              .github/*)
+                ;;
+              apps/desktop/src-tauri/*)
+                rust=true; windows=true; desktop=true
+                ;;
+              apps/desktop/*)
+                desktop=true
+                ;;
+              release/*)
+                desktop=true
+                ;;
+              crates/forge/*|crates/core/*|crates/crypto/*)
+                rust=true; forge=true; forge_image=true; windows=true
+                ;;
+              Cargo.toml|Cargo.lock|rust-toolchain.toml)
+                rust=true; forge=true; forge_image=true; desktop=true; windows=true
+                ;;
+              .dockerignore)
+                forge_image=true
+                ;;
+              crates/*)
+                rust=true; windows=true
+                ;;
+              demo/*)
+                rust=true
+                ;;
+              fuzz/*)
+                ;;
+              *)
+                # Unknown path: fail closed and run every suite.
+                rust=true; forge=true; forge_image=true; desktop=true; windows=true
+                ;;
+            esac
+          done <<< "${files}"
+
+          emit "$rust" "$forge" "$forge_image" "$desktop" "$windows"
+
+  # Static job names (rather than a matrix with job-level `if`) ensure GitHub
+  # emits the exact required status check names when skipped on docs-only PRs.
+  rust-ubuntu:
+    name: cargo test (ubuntu-latest)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.rust != 'false'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Tauri Linux prerequisites
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -50,12 +158,31 @@ jobs:
       - name: test
         run: cargo test --workspace --all-targets
       - name: Exercise agent workflows against a disposable forge
-        if: runner.os == 'Linux'
         run: |
           cargo build --locked -p scl-cli -p scl-forge
           docker pull busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
           PATH="$PWD/target/debug:$PATH" python3 -B crates/forge/tests/agent_workflows.py
           PATH="$PWD/target/debug:$PATH" python3 -B crates/cli/tests/sandbox.py
+      - name: doc
+        run: cargo doc --workspace --no-deps
+
+  rust-macos:
+    name: cargo test (macos-latest)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.rust != 'false'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@2fe4ca74464c5902a4f6e302d0a619b4ea911ccc # 1.96.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace --all-targets
       - name: doc
         run: cargo doc --workspace --no-deps
 
@@ -65,6 +192,8 @@ jobs:
   # lists the rest and shrinks as slices land.
   forge-conformance:
     name: sc-forge conformance
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.forge != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,25 +207,14 @@ jobs:
   # or the lockfile changed.
   forge-image:
     name: sc-forge image
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.forge_image != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: changed?
-        id: changed
-        run: |
-          base="${{ github.event.pull_request.base.sha || github.event.before }}"
-          if [ -z "$base" ] || ! git diff --quiet "$base" HEAD -- crates/forge crates/core crates/crypto Cargo.toml Cargo.lock .dockerignore rust-toolchain.toml 2>/dev/null; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: build
-        if: steps.changed.outputs.run == 'true'
         run: docker build -f crates/forge/Dockerfile -t sc-forge:ci .
       - name: smoke
-        if: steps.changed.outputs.run == 'true'
         run: |
           bash crates/forge/docker/smoke.sh sc-forge:ci
           bash crates/forge/docker/quickstart.sh rehearse sc-forge:ci
@@ -107,6 +225,8 @@ jobs:
   # unix-only assumptions.
   windows:
     name: windows (check + secret-file ACL tests)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.windows != 'false'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +251,8 @@ jobs:
 
   desktop:
     name: desktop (typecheck + test + audit)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.desktop != 'false'
     runs-on: ubuntu-latest
     defaults:
       run:
