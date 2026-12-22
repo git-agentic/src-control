@@ -14,10 +14,11 @@ report() {
         "{\"sha\":\"$sha\",\"context\":\"sc/isolated\",\"state\":\"$1\"}" >/dev/null
 }
 [[ $(git --no-replace-objects cat-file -t "$sha") == commit ]]
+timeout_cmd=$(command -v gtimeout || command -v timeout)
 tmp=$(mktemp -d)
 stop_container() {
     if [[ -s $tmp/cid ]]; then
-        docker rm -f "$(cat "$tmp/cid")" >/dev/null 2>&1 || true
+        "$timeout_cmd" -k 2s 5s docker rm -f "$(cat "$tmp/cid")" >/dev/null 2>&1 || true
     fi
 }
 cleanup() {
@@ -28,15 +29,16 @@ trap cleanup EXIT
 head_cmd=
 for candidate in ghead head; do
     if command -v "$candidate" >/dev/null 2>&1; then
-        version=$("$candidate" --version 2>/dev/null || true)
-        if [[ $version == *"GNU coreutils"* ]]; then
+        # Some head implementations read past their allowance and lose the sentinel.
+        probe=$(printf ab | { "$candidate" -c 1; "$candidate" -c 1; } 2>/dev/null) || continue
+        if [[ $probe == ab ]]; then
             head_cmd=$candidate
             break
         fi
     fi
 done
 if [[ -z $head_cmd ]]; then
-    echo "check.sh requires GNU head (install coreutils; macOS provides ghead)" >&2
+    echo "check.sh requires head with byte-exact pipe reads (install GNU coreutils)" >&2
     exit 2
 fi
 output_limit=$((1024 * 1024))
@@ -59,16 +61,18 @@ limit_output() {
         return 125
     fi
 }
+export -f stop_container limit_output
+export tmp output_limit head_cmd timeout_cmd
 report pending
 state=error
 if git --no-replace-objects archive --format=tar "$sha" |
-    timeout -k 10s 600s docker run --pull=never --rm -i --cidfile "$tmp/cid" \
+    "$timeout_cmd" -k 10s 600s docker run --pull=never --rm -i --cidfile "$tmp/cid" \
         --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --log-driver=none \
         --user 65534:65534 --memory 1g --cpus 1 --pids-limit 128 \
         --tmpfs /work:rw,nosuid,nodev,size=512m,mode=1777 --workdir /work \
         --entrypoint /bin/sh "$image" -ec 'tar xf - && exec "$@"' sh "$@" 2>&1 |
-    limit_output; then
+    "$timeout_cmd" -k 10s 610s bash -c limit_output; then
     state=success
 else
     codes=("${PIPESTATUS[@]}")

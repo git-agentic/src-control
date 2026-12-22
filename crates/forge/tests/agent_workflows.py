@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,7 @@ from recovery import run
 
 image = "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 check = Path(__file__).resolve().parents[1] / "ci/check.sh"
+subprocess.run([sys.executable, "-B", check.with_name("check_test.py")], check=True)
 
 
 @contextlib.contextmanager
@@ -1078,6 +1080,7 @@ with tempfile.TemporaryDirectory() as tmp:
 import os
 from pathlib import Path
 import subprocess
+import sys
 import sys
 import time
 
