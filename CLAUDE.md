@@ -486,6 +486,8 @@ transport-adjacent. The rest, imperatively:
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
 - **Native forge (P50)** uses `sc+forge::`, scoped REST and the existing WAL. Keep all decryption and recipient decisions on clients. See [ADR-0068](docs/adr/0068-native-forge.md).
+- **Review teams (P57, P59)** extend the signed policy. Omit absent fields and members so single reviewer journals keep their encoding. Workers only run checks. See [ADR-0075](docs/adr/0075-review-thresholds.md) and [ADR-0077](docs/adr/0077-check-workers.md).
+- **Desktop pulls (P58)** render a report piped from the CLI. Keep the renderer keyless and without write commands. See [ADR-0076](docs/adr/0076-desktop-private-pulls.md).
 - **Private checks (P56)** bind reviewer execution to the exact squash. Publish pending before running and verify the checked root before merge. See [ADR-0074](docs/adr/0074-private-checks.md).
 - **Private pulls (P55)** keep signed discussion inside sealed journals. Recheck both reviewed tips and publish target and journal together. See [ADR-0073](docs/adr/0073-private-pulls.md).
 - **Trust bundles (P54)** require independently confirmed fingerprints and one atomic policy update after verifying all supplied checkpoints. Keep MCP status read-only. See [ADR-0072](docs/adr/0072-trust-bundles.md).
