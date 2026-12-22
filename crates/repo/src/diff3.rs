@@ -6,7 +6,23 @@
 //! is reconciled: a region changed on one side only is taken; identical changes
 //! on both sides are taken once; genuinely divergent clusters emit
 //! `<<<<<<< / ======= / >>>>>>>` markers and flag a conflict. Operates on
-//! `\n`-separated lines and preserves a trailing newline.
+//! `\n`-separated lines and preserves a trailing newline. Inputs whose LCS
+//! tables would exceed the fixed cell budget degrade to a whole-file conflict.
+
+/// Maximum number of `u32` cells in either base-to-side LCS table. This matches
+/// `textdiff`'s quadratic-work budget while also bounding the actual allocation.
+const LCS_CELL_BUDGET: usize = 4_000_000;
+
+#[cfg(test)]
+std::thread_local! {
+    static LCS_BUDGET_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Report and reset whether this test thread refused an over-budget LCS table.
+#[cfg(test)]
+pub(crate) fn take_lcs_budget_refusal() -> bool {
+    LCS_BUDGET_REFUSED.with(|refused| refused.replace(false))
+}
 
 /// Result of a three-way line merge.
 #[derive(Debug)]
@@ -30,13 +46,56 @@ enum Side {
 /// is reconciled independently. Non-interacting edits both apply cleanly;
 /// overlapping or coincident edits that differ produce conflict markers.
 pub fn merge_lines(base: &str, ours: &str, theirs: &str) -> Merged {
-    let (b, b_nl) = split_lines(base);
-    let (o, o_nl) = split_lines(ours);
-    let (t, t_nl) = split_lines(theirs);
+    // Preserve trivial merges without building line vectors or LCS tables,
+    // regardless of file size.
+    if ours == theirs {
+        return Merged {
+            text: ours.to_owned(),
+            conflicted: false,
+        };
+    }
+    if ours == base {
+        return Merged {
+            text: theirs.to_owned(),
+            conflicted: false,
+        };
+    }
+    if theirs == base {
+        return Merged {
+            text: ours.to_owned(),
+            conflicted: false,
+        };
+    }
+
+    // Merge the final newline independently of line content. An empty
+    // side has no last line and contributes no ending preference.
+    let trailing = if ours.is_empty()
+        || (ours.ends_with('\n') == base.ends_with('\n') && !theirs.is_empty())
+    {
+        theirs.ends_with('\n')
+    } else {
+        ours.ends_with('\n')
+    };
+
+    // Decide before constructing line-pointer vectors: a newline-dense object
+    // can otherwise amplify a linear-size input even when no DP table is built.
+    let b_len = line_count(base);
+    if !lcs_within_budget(b_len, line_count(ours)) || !lcs_within_budget(b_len, line_count(theirs))
+    {
+        return whole_file_conflict(ours, theirs, trailing);
+    }
+
+    let (b, _) = split_lines(base);
+    let (o, _) = split_lines(ours);
+    let (t, _) = split_lines(theirs);
 
     // Build hunks from two independent diffs (base→ours, base→theirs).
-    let o_hunks = diff_hunks(&b, &o);
-    let t_hunks = diff_hunks(&b, &t);
+    let Some(o_hunks) = diff_hunks(&b, &o) else {
+        return whole_file_conflict(ours, theirs, trailing);
+    };
+    let Some(t_hunks) = diff_hunks(&b, &t) else {
+        return whole_file_conflict(ours, theirs, trailing);
+    };
 
     // Combine all hunks into one list tagged by side, then form clusters from
     // hunks whose base ranges interact (across sides).
@@ -93,17 +152,52 @@ pub fn merge_lines(base: &str, ours: &str, theirs: &str) -> Merged {
     }
 
     let mut text = out.join("\n");
-    // Merge the final newline independently of line content. An empty
-    // side has no last line and contributes no ending preference.
-    let trailing = if o.is_empty() || (o_nl == b_nl && !t.is_empty()) {
-        t_nl
-    } else {
-        o_nl
-    };
     if !out.is_empty() && trailing {
         text.push('\n');
     }
     Merged { text, conflicted }
+}
+
+/// Preserve both complete sides when exact hunk discovery would exceed the
+/// LCS budget. The conservative conflict is linear in the input size.
+fn whole_file_conflict(ours: &str, theirs: &str, trailing: bool) -> Merged {
+    let mut text = String::from("<<<<<<< ours\n");
+    text.push_str(ours);
+    if !ours.is_empty() && !ours.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("=======\n");
+    text.push_str(theirs);
+    if !theirs.is_empty() && !theirs.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(">>>>>>> theirs");
+    if trailing {
+        text.push('\n');
+    }
+    Merged {
+        text,
+        conflicted: true,
+    }
+}
+
+/// Number of lines produced by [`split_lines`] without allocating its vector.
+fn line_count(s: &str) -> usize {
+    s.as_bytes().iter().filter(|&&b| b == b'\n').count()
+        + usize::from(!s.is_empty() && !s.ends_with('\n'))
+}
+
+/// Whether an LCS table with these dimensions fits the fixed cell budget.
+fn lcs_within_budget(left: usize, right: usize) -> bool {
+    let within = left
+        .checked_add(1)
+        .and_then(|rows| right.checked_add(1).and_then(|cols| rows.checked_mul(cols)))
+        .is_some_and(|cells| cells <= LCS_CELL_BUDGET);
+    #[cfg(test)]
+    if !within {
+        LCS_BUDGET_REFUSED.with(|refused| refused.set(true));
+    }
+    within
 }
 
 /// Reconstruct `base[lo..hi]` with one side's hunks (from `cluster`) applied.
@@ -218,9 +312,9 @@ struct Hunk<'a> {
 }
 
 /// Compute hunks from an LCS-based diff of `base` vs `other`.
-/// Returns a list of Hunks (sorted by base_start).
-fn diff_hunks<'a>(base: &[&'a str], other: &[&'a str]) -> Vec<Hunk<'a>> {
-    let map = match_map(base, other);
+/// Returns `None` when the required LCS table exceeds the fixed cell budget.
+fn diff_hunks<'a>(base: &[&'a str], other: &[&'a str]) -> Option<Vec<Hunk<'a>>> {
+    let map = match_map(base, other)?;
     // map[i] = Some(j) means base[i] maps to other[j] in the LCS.
     // Build a mapping: which base indices are "kept" and at which other index.
     // Between kept base indices, there are insertions/deletions.
@@ -251,7 +345,7 @@ fn diff_hunks<'a>(base: &[&'a str], other: &[&'a str]) -> Vec<Hunk<'a>> {
         }
     }
 
-    hunks
+    Some(hunks)
 }
 
 /// Split into lines, returning the lines and whether the input ended with `\n`.
@@ -265,18 +359,26 @@ fn split_lines(s: &str) -> (Vec<&str>, bool) {
 }
 
 /// For each `base` line, the index of the `other` line it maps to in an LCS
-/// (or `None` if that base line is not in the common subsequence).
-fn match_map(base: &[&str], other: &[&str]) -> Vec<Option<usize>> {
+/// (or `None` if that base line is not in the common subsequence). The outer
+/// `None` refuses a table whose allocation or work would exceed the budget.
+fn match_map(base: &[&str], other: &[&str]) -> Option<Vec<Option<usize>>> {
     let n = base.len();
     let m = other.len();
+    if !lcs_within_budget(n, m) {
+        return None;
+    }
+    let rows = n.checked_add(1)?;
+    let cols = m.checked_add(1)?;
+    let cells = rows.checked_mul(cols)?;
     // dp[i][j] = LCS length of base[i..] and other[j..].
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    let mut dp = vec![0u32; cells];
+    let idx = |i: usize, j: usize| i * cols + j;
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if base[i] == other[j] {
-                dp[i + 1][j + 1] + 1
+            dp[idx(i, j)] = if base[i] == other[j] {
+                dp[idx(i + 1, j + 1)] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[idx(i + 1, j)].max(dp[idx(i, j + 1)])
             };
         }
     }
@@ -287,13 +389,13 @@ fn match_map(base: &[&str], other: &[&str]) -> Vec<Option<usize>> {
             res[i] = Some(j);
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[idx(i + 1, j)] >= dp[idx(i, j + 1)] {
             i += 1;
         } else {
             j += 1;
         }
     }
-    res
+    Some(res)
 }
 
 #[cfg(test)]
@@ -447,5 +549,39 @@ mod tests {
         // Must not panic; just assert it returns a value.
         let _ = m.conflicted;
         let _ = m.text;
+    }
+
+    #[test]
+    fn lcs_table_over_budget_is_refused() {
+        let lines = vec!["x"; 2_000];
+        assert!(match_map(&lines, &lines).is_none());
+    }
+
+    #[test]
+    fn over_budget_divergence_is_a_whole_file_conflict() {
+        let base = "base\n".repeat(2_000);
+        let ours = "ours\n".repeat(2_000);
+        let theirs = "theirs\n".repeat(2_000);
+        let merged = merge_lines(&base, &ours, &theirs);
+        assert!(merged.conflicted);
+        assert!(merged.text.starts_with("<<<<<<< ours\n"));
+        assert!(merged.text.contains(ours.as_str()));
+        assert!(merged.text.contains(theirs.as_str()));
+        assert!(merged.text.ends_with(">>>>>>> theirs\n"));
+    }
+
+    #[test]
+    fn over_budget_trivial_merges_remain_clean() {
+        let base = "base\n".repeat(2_000);
+        let changed = "changed\n".repeat(2_000);
+        for (ours, theirs) in [
+            (base.as_str(), changed.as_str()),
+            (changed.as_str(), base.as_str()),
+            (changed.as_str(), changed.as_str()),
+        ] {
+            let merged = merge_lines(&base, ours, theirs);
+            assert!(!merged.conflicted);
+            assert_eq!(merged.text, changed);
+        }
     }
 }

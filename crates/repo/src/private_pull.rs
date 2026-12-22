@@ -421,4 +421,62 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn private_pull_bounds_divergent_line_merge_for_review_and_merge() {
+        let root =
+            std::env::temp_dir().join(format!("scl-pull-lcs-{}", scl_crypto::random_hex(12)));
+        fs::create_dir(&root).unwrap();
+        let repo = Repo::init(&root).unwrap();
+        let path = root.join("shared");
+        let base = "base\n".repeat(2_000);
+        let source_text = "source\n".repeat(2_000);
+        let target_text = "target\n".repeat(2_000);
+        fs::write(&path, &base).unwrap();
+        repo.commit("tester", "base").unwrap();
+
+        let (sk, pk) = scl_crypto::generate_keypair();
+        for branch in ["source", "target"] {
+            repo.branch_private(branch, &sk, &[], &[]).unwrap();
+        }
+        let edit = |branch: &str, text: &str| {
+            repo.switch_with_identity(branch, Some(&sk)).unwrap();
+            // Rewriting the existing file preserves its regular-file mode.
+            fs::write(&path, text).unwrap();
+            repo.commit_private("tester", branch, Some(&sk)).unwrap();
+            repo.branch_manifest(branch).unwrap().unwrap().0
+        };
+        let source = edit("source", &source_text);
+        let target = edit("target", &target_text);
+        let readers = [pk];
+        let head = fs::read(repo.layout().head_path()).unwrap();
+
+        let assert_unchanged = || {
+            assert_eq!(fs::read(repo.layout().head_path()).unwrap(), head);
+            assert_eq!(repo.head_tip().unwrap(), Some(target));
+            assert_eq!(fs::read(&path).unwrap(), target_text.as_bytes());
+        };
+
+        crate::diff3::take_lcs_budget_refusal();
+        let review = repo.private_pull_diff(source, target, None, &sk, &readers);
+        assert!(matches!(
+            review,
+            Err(Error::InvalidArgument(msg)) if msg.contains("conflicting changes")
+        ));
+        assert!(crate::diff3::take_lcs_budget_refusal());
+        assert_unchanged();
+
+        crate::diff3::take_lcs_budget_refusal();
+        let merge = repo.private_pull_merge(source, target, None, &sk, &readers);
+        assert!(matches!(
+            merge,
+            Err(Error::InvalidArgument(msg)) if msg.contains("conflicting changes")
+        ));
+        assert!(crate::diff3::take_lcs_budget_refusal());
+        assert_unchanged();
+
+        drop(repo);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
 }
