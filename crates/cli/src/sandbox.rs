@@ -7,6 +7,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+const MAX_RECEIPT_BYTES: usize = 4 << 20;
+const MAX_RECEIPT_LIST_ITEMS: usize = 4096;
+const MAX_RECEIPT_ITEM_BYTES: usize = 128 << 10;
+const MAX_IMAGE_BYTES: usize = 1024;
+const MAX_SANDBOX_OUTPUT_BYTES: usize = 1 << 20;
+const MAX_OUTPUT_HEX_BYTES: usize = MAX_SANDBOX_OUTPUT_BYTES * 2;
+const MAX_KEY_STRING_BYTES: usize = 128;
+const SIGNATURE_HEX_BYTES: usize = 128;
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     index: u32,
@@ -54,8 +63,62 @@ fn digest(execution: &Execution) -> Result<ObjectId> {
     Ok(ObjectId::of(&serde_json::to_vec(execution)?))
 }
 
+/// Parse and validate a receipt only after enforcing its encoded byte limit.
+pub(crate) fn parse_receipt(bytes: &[u8]) -> Result<Receipt> {
+    ensure!(
+        bytes.len() <= MAX_RECEIPT_BYTES,
+        "receipt exceeds the {MAX_RECEIPT_BYTES}-byte limit"
+    );
+    let receipt: Receipt = serde_json::from_slice(bytes)?;
+    receipt.validate_fields()?;
+    Ok(receipt)
+}
+
+/// Read a receipt without allowing a file to exceed the shared parser limit.
+pub(crate) fn read_receipt(path: &Path) -> Result<Receipt> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_RECEIPT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    parse_receipt(&bytes)
+}
+
+struct ReceiptSizeWriter {
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl Write for ReceiptSizeWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.remaining {
+            self.exceeded = true;
+            return Err(std::io::Error::other("receipt size limit exceeded"));
+        }
+        self.remaining -= bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_serialized_size(receipt: &Receipt) -> Result<()> {
+    let mut writer = ReceiptSizeWriter {
+        remaining: MAX_RECEIPT_BYTES,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer(&mut writer, receipt);
+    ensure!(
+        !writer.exceeded,
+        "serialized receipt exceeds the {MAX_RECEIPT_BYTES}-byte limit"
+    );
+    result?;
+    Ok(())
+}
+
 pub(crate) fn verify(path: &Path, trusted: &str) -> Result<()> {
-    let receipt: Receipt = serde_json::from_reader(std::fs::File::open(path)?)?;
+    let receipt = read_receipt(path)?;
     receipt.check(trusted)?;
     println!("verified execution, exit {}", receipt.execution.exit);
     Ok(())
@@ -63,10 +126,10 @@ pub(crate) fn verify(path: &Path, trusted: &str) -> Result<()> {
 
 impl Receipt {
     pub fn check(&self, trusted: &str) -> Result<()> {
+        self.validate_fields()?;
         let key = scl_crypto::SigPublicKey::from_key_string(trusted)?;
-        let signature: [u8; 64] = hex::decode(&self.signature)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid signature size"))?;
+        let mut signature = [0; 64];
+        hex::decode_to_slice(&self.signature, &mut signature)?;
         ensure!(
             self.signer == trusted
                 && verify_execution(&key, digest(&self.execution)?.as_bytes(), &signature),
@@ -74,6 +137,85 @@ impl Receipt {
         );
         Ok(())
     }
+
+    fn validate_fields(&self) -> Result<()> {
+        self.execution.validate_fields()?;
+        ensure!(
+            self.signer.len() <= MAX_KEY_STRING_BYTES,
+            "receipt signer exceeds the {MAX_KEY_STRING_BYTES}-byte limit"
+        );
+        ensure!(
+            self.signature.len() == SIGNATURE_HEX_BYTES
+                && self.signature.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid receipt signature"
+        );
+        Ok(())
+    }
+}
+
+impl Execution {
+    fn validate_fields(&self) -> Result<()> {
+        ensure!(
+            self.image.len() <= MAX_IMAGE_BYTES,
+            "receipt image exceeds the {MAX_IMAGE_BYTES}-byte limit"
+        );
+        ensure!(
+            self.archive.len() == 64 && self.archive.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid receipt archive digest"
+        );
+        ensure!(
+            self.command.len() <= MAX_RECEIPT_LIST_ITEMS,
+            "receipt command exceeds the {MAX_RECEIPT_LIST_ITEMS}-item limit"
+        );
+        ensure!(
+            self.command
+                .iter()
+                .all(|part| part.len() <= MAX_RECEIPT_ITEM_BYTES),
+            "receipt command item exceeds the {MAX_RECEIPT_ITEM_BYTES}-byte limit"
+        );
+        ensure!(
+            self.grants.len() <= MAX_RECEIPT_LIST_ITEMS,
+            "receipt grants exceed the {MAX_RECEIPT_LIST_ITEMS}-item limit"
+        );
+        ensure!(
+            self.grants
+                .iter()
+                .all(|grant| grant.len() <= MAX_RECEIPT_ITEM_BYTES),
+            "receipt grant exceeds the {MAX_RECEIPT_ITEM_BYTES}-byte limit"
+        );
+        if let Some((batch, _)) = &self.batch {
+            ensure!(
+                batch.len() <= MAX_RECEIPT_ITEM_BYTES,
+                "receipt batch exceeds the {MAX_RECEIPT_ITEM_BYTES}-byte limit"
+            );
+        }
+        ensure!(
+            self.output_hex.len() <= MAX_OUTPUT_HEX_BYTES
+                && self.output_hex.len().is_multiple_of(2)
+                && self.output_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid or oversized receipt output"
+        );
+        Ok(())
+    }
+}
+
+fn signed_receipt(
+    execution: Execution,
+    signing: &scl_crypto::signing::SigningKey,
+) -> Result<Receipt> {
+    let signer = signing.public().to_key_string();
+    let mut receipt = Receipt {
+        execution,
+        signer,
+        signature: "0".repeat(SIGNATURE_HEX_BYTES),
+    };
+    receipt.validate_fields()?;
+    validate_serialized_size(&receipt)?;
+    receipt.signature = hex::encode(sign_execution(
+        signing,
+        digest(&receipt.execution)?.as_bytes(),
+    ));
+    Ok(receipt)
 }
 
 fn docker() -> Command {
@@ -235,6 +377,23 @@ pub(crate) fn execute(
     secret: &[String],
     batch: Option<(String, usize)>,
 ) -> Result<Receipt> {
+    let preflight = Receipt {
+        execution: Execution {
+            image: image.to_owned(),
+            archive: ObjectId::of(archive).to_hex(),
+            command: cmd.to_vec(),
+            grants: secret.to_vec(),
+            seconds,
+            batch,
+            exit: 0,
+            output_hex: String::new(),
+        },
+        signer: signing.public().to_key_string(),
+        signature: "0".repeat(SIGNATURE_HEX_BYTES),
+    };
+    preflight.validate_fields()?;
+    validate_serialized_size(&preflight)?;
+    let mut execution = preflight.execution;
     let config = docker()
         .args([
             "image",
@@ -318,7 +477,7 @@ pub(crate) fn execute(
             ])
             .args(cmd),
         grants,
-        1 << 20,
+        MAX_SANDBOX_OUTPUT_BYTES as u64,
     )?;
     drop(container);
     // POSIX shells cannot distinguish these launch errors from explicit exits.
@@ -330,20 +489,132 @@ pub(crate) fn execute(
         control == format!("completed:{exit}").as_bytes(),
         "sandbox interrupted or Docker did not confirm completion"
     );
-    let execution = Execution {
-        image: image.to_owned(),
-        archive: ObjectId::of(archive).to_hex(),
-        command: cmd.to_vec(),
-        grants: secret.to_vec(),
-        seconds,
-        batch,
-        exit,
-        output_hex: hex::encode(output),
-    };
-    let signature = hex::encode(sign_execution(signing, digest(&execution)?.as_bytes()));
-    Ok(Receipt {
-        execution,
-        signer: signing.public().to_key_string(),
-        signature,
-    })
+    execution.exit = exit;
+    execution.output_hex = hex::encode(output);
+    signed_receipt(execution, signing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestFile(PathBuf);
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn receipt() -> Receipt {
+        Receipt {
+            execution: Execution {
+                batch: Some(("a".repeat(64), 1)),
+                image: format!("example.invalid/runner@sha256:{}", "a".repeat(64)),
+                archive: "b".repeat(64),
+                command: vec!["sh".into(), "-c".into(), "printf ok".into()],
+                grants: vec!["TOKEN".into()],
+                seconds: 60,
+                exit: 0,
+                output_hex: hex::encode("ok"),
+            },
+            signer: format!("scl-sig-{}", "c".repeat(64)),
+            signature: "d".repeat(SIGNATURE_HEX_BYTES),
+        }
+    }
+
+    #[test]
+    fn ordinary_receipt_fields_are_accepted() {
+        let bytes = serde_json::to_vec(&receipt()).unwrap();
+        parse_receipt(&bytes).unwrap();
+    }
+
+    #[test]
+    fn receipt_bytes_are_bounded_before_parsing() {
+        let bytes = vec![b' '; MAX_RECEIPT_BYTES + 1];
+        let error = parse_receipt(&bytes).err().unwrap();
+        assert!(error.to_string().contains("receipt exceeds"));
+    }
+
+    #[test]
+    fn receipt_array_counts_are_bounded() {
+        let mut receipt = receipt();
+        receipt.execution.command = vec![String::new(); MAX_RECEIPT_LIST_ITEMS + 1];
+        let error = receipt.validate_fields().err().unwrap();
+        assert!(error.to_string().contains("command exceeds"));
+    }
+
+    #[test]
+    fn receipt_string_lengths_are_bounded() {
+        let mut receipt = receipt();
+        receipt.execution.output_hex = "00".repeat((MAX_OUTPUT_HEX_BYTES / 2) + 1);
+        let error = receipt.validate_fields().err().unwrap();
+        assert!(error.to_string().contains("oversized receipt output"));
+    }
+
+    #[test]
+    fn signed_receipt_round_trip_and_tamper() {
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let signing = identity.signing.as_ref().unwrap();
+        let trusted = signing.public().to_key_string();
+        let receipt = signed_receipt(receipt().execution, signing).unwrap();
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        let mut parsed = parse_receipt(&bytes).unwrap();
+        parsed.check(&trusted).unwrap();
+        parsed.execution.exit = 1;
+        assert!(parsed.check(&trusted).is_err());
+    }
+
+    #[test]
+    fn bounded_reader_accepts_exact_limit_only() {
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let signing = identity.signing.as_ref().unwrap();
+        let trusted = signing.public().to_key_string();
+        let receipt = signed_receipt(receipt().execution, signing).unwrap();
+        let mut bytes = serde_json::to_vec(&receipt).unwrap();
+        bytes.resize(MAX_RECEIPT_BYTES, b' ');
+        let path = std::env::temp_dir().join(format!("scl-receipt-limit-{}", std::process::id()));
+        let file = TestFile(path);
+        std::fs::write(&file.0, &bytes).unwrap();
+        read_receipt(&file.0).unwrap().check(&trusted).unwrap();
+        bytes.push(b' ');
+        std::fs::write(&file.0, bytes).unwrap();
+        let error = read_receipt(&file.0).err().unwrap();
+        assert!(error.to_string().contains("receipt exceeds"));
+    }
+
+    #[test]
+    fn private_entry_is_bounded_before_parsing() {
+        let private_entry = " ".repeat(MAX_RECEIPT_BYTES + 1);
+        let error = parse_receipt(private_entry.as_bytes()).err().unwrap();
+        assert!(error.to_string().contains("receipt exceeds"));
+    }
+
+    #[test]
+    fn producer_rejects_oversized_fields_and_serialization() {
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let signing = identity.signing.as_ref().unwrap();
+        let mut oversized_field = receipt().execution;
+        oversized_field.command = vec!["x".repeat(MAX_RECEIPT_ITEM_BYTES + 1)];
+        assert!(oversized_field.validate_fields().is_err());
+
+        let mut escaped_total = receipt().execution;
+        let escaped_items = MAX_RECEIPT_BYTES / (MAX_RECEIPT_ITEM_BYTES * 2) + 1;
+        escaped_total.command = vec!["\"".repeat(MAX_RECEIPT_ITEM_BYTES); escaped_items];
+        let error = signed_receipt(escaped_total, signing).err().unwrap();
+        assert!(error.to_string().contains("serialized receipt exceeds"));
+    }
+
+    #[test]
+    fn maximum_output_round_trips() {
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let signing = identity.signing.as_ref().unwrap();
+        let trusted = signing.public().to_key_string();
+        let mut execution = receipt().execution;
+        execution.output_hex = hex::encode(vec![b'x'; MAX_SANDBOX_OUTPUT_BYTES]);
+        let receipt = signed_receipt(execution, signing).unwrap();
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        assert!(bytes.len() <= MAX_RECEIPT_BYTES);
+        parse_receipt(&bytes).unwrap().check(&trusted).unwrap();
+    }
 }
