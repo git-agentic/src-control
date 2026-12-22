@@ -391,8 +391,10 @@ the current sealed tip. Verdicts expire with the event history.
 For CI, run [check.sh](../crates/forge/ci/check.sh) from a trusted local Git
 mirror containing the requested commit. The controller supplies a full Git
 SHA from the PR, a locally available image pinned by digest and the command.
-The worker needs Bash, GNU timeout, Docker and the client tools. The image
-needs /bin/sh and tar. Example for a project with an executable check script:
+The worker needs Bash, GNU timeout, GNU head, Docker and the client tools.
+On macOS, install GNU coreutils; the script automatically selects `ghead`.
+The image needs /bin/sh and tar. Example for a project with an executable
+check script:
 
 ```sh
 /path/to/crates/forge/ci/check.sh "$HEAD_SHA" "$IMAGE" ./ci/check
@@ -400,6 +402,9 @@ needs /bin/sh and tar. Example for a project with an executable check script:
 
 The job reads a Git archive in a temporary filesystem with no network or
 host mounts. It gets one CPU, 1 GiB memory, 128 processes and ten minutes.
+Combined standard output and error are limited to 1 MiB; crossing the limit
+terminates the container and leaves an error status. The Docker logging driver
+is disabled, so the daemon does not retain a second copy of job output.
 The controller posts pending and a final `sc/isolated` status. Reconcile
 pending statuses after worker loss. Run the disposable integration test
 with both binaries on PATH and the BusyBox digest pinned in the Linux CI job using
