@@ -30,7 +30,7 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0016](0016-git-export.md) | Git export for round-trip interop | Accepted | 9 |
 | [0018](0018-git-as-a-remote.md) | Git as a remote (bidirectional sync) | Accepted | 10 |
 | [0019](0019-secret-lifecycle.md) | Secret/permission lifecycle (rotation + escrow) | Accepted; per-path rotation added by 0051 | 11 |
-| [0020](0020-six-crate-workspace.md) | Six-crate workspace with a strict dependency direction | Accepted; crate set extended by 0042, 0045, 0046; `objio` may spawn the system `git` (0060) | foundation |
+| [0020](0020-six-crate-workspace.md) | Six-crate workspace with a strict dependency direction | Accepted; crate set extended by 0042, 0045, 0046, 0058; `objio` spawns system `git` (0060) and `curl` (0068) | foundation |
 | [0021](0021-durability-and-concurrency-hardening.md) | Durability and concurrency hardening for `.sc/` | Accepted | hardening |
 | [0022](0022-ssh-native-transport.md) | sc-native network transport over SSH (trait-mirror wire protocol) | Accepted | 12 |
 | [0023](0023-agent-workspaces.md) | Agent workspaces — vfs-backed sessions over the persistent store | Accepted | 13 |
@@ -54,21 +54,21 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0041](0041-listener-resource-limits.md) | Listener resource limits (connection cap, session timeout, spool cap, accept backoff) | Accepted | 31 |
 | [0042](0042-in-binary-tls-sc-https.md) | In-binary TLS — `sc+https://` via rustls | Accepted; CA validation 0054, pin management 0053 | 32 |
 | [0043](0043-randomized-protected-encryption.md) | Randomized protected-path encryption (dual-read, randomized-write) | Accepted; rotate-for-paths built as 0051 | 33 |
-| [0044](0044-per-branch-access-control.md) | Per-branch access control with opaque private branches | Accepted; sparse merge-in section (#240); reason 4 against opaque refs through Git reversed under an opt-in by 0060 | 34 |
-| [0045](0045-native-desktop-read-model.md) | Native desktop adapter and keyless read model | Accepted | 35 |
-| [0046](0046-wal-bucket-remotes.md) | Bucket remotes via an immutable-pack WAL + one CAS'd manifest | Accepted; compaction built as 0057; Git-carried store as 0060 | 36 |
+| [0044](0044-per-branch-access-control.md) | Per-branch access control with opaque private branches | Accepted; sparse merge-in section (#240); private workspaces addendum (P41); reason 4 against opaque refs through Git reversed under an opt-in by 0060 and 0068 | 34 |
+| [0045](0045-native-desktop-read-model.md) | Native desktop adapter and keyless read model | Accepted; piped incognito viewers added by 0065, 0066, 0076 | 35 |
+| [0046](0046-wal-bucket-remotes.md) | Bucket remotes via an immutable-pack WAL + one CAS'd manifest | Accepted; compaction built as 0057; Git-carried store as 0060; native forge store as 0068; signed manifests as 0070 | 36 |
 | [0047](0047-want-by-id-fetch-and-gap-fill.md) | Want-by-id fetch and explicit gap fill for partial clones | Accepted (built) | 37 |
 | [0048](0048-presence-based-partial-clones.md) | Presence-based walks for partial clones | Accepted (built); 0055 adds a second kind of gap | 37b |
 | [0049](0049-merge-on-partial-clones.md) | Merge on partial clones | Accepted (built) | 37c |
 | [0050](0050-sessions-on-partial-clones.md) | Agent sessions on partial clones | Accepted (built) | 37d |
 | [0051](0051-rotate-protected-paths.md) | Rotating protected paths (`sc rewrap --rotate`) | Accepted (built) | — |
-| [0052](0052-secret-injection-by-fd.md) | Secret injection by file descriptor (`sc run --secrets-fd`) | Accepted (built) | — |
+| [0052](0052-secret-injection-by-fd.md) | Secret injection by file descriptor (`sc run --secrets-fd`) | Accepted (built); extended to `sc ws run` and `sc work` in P41 | — |
 | [0053](0053-tls-pin-management.md) | TLS pin management (`sc tls`) | Accepted (built) | — |
 | [0054](0054-tls-ca-validation.md) | CA-path validation for `sc+https://` | Accepted (built) | — |
 | [0055](0055-blob-size-clone-filter.md) | Blob-size clone filter (`--filter blob:limit=<size>`) | Accepted (built) | 27 |
 | [0056](0056-named-concurrent-ws-sessions.md) | Named and concurrent `sc ws` sessions and `sc ws refresh` | Accepted (built, including `sc ws refresh`) | 20 |
 | [0057](0057-bucket-compaction.md) | Bucket remote compaction and gc (`sc remote compact`) | Accepted | 36 |
-| [0058](0058-sc-forge-gitea-compatible-git-forge.md) | sc-forge: a Gitea-compatible Git forge (bare Git, recorded API subset) | Accepted | 38 |
+| [0058](0058-sc-forge-gitea-compatible-git-forge.md) | sc-forge: a Gitea-compatible Git forge (bare Git, recorded API subset) | Accepted; extended by 0060 (`refs/sc/*`), 0061, 0067, 0068 | 38 |
 | [0059](0059-locally-accepted-recipients.md) | Locally accepted recipients: a seal wraps only to keys this clone accepted (`sc policy`) | Accepted | hardening |
 | [0060](0060-git-carried-bucket-remotes.md) | Git-carried bucket remotes (`sc+git::<git-url>`): the bucket WAL stored as `refs/sc/*` in any Git repository | Accepted | 39 |
 | [0061](0061-forge-agent-workflows.md) | Repository events, MCP, private verdicts and external checks | Accepted | Forge |
@@ -78,13 +78,13 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0065](0065-agent-review-workflow.md) | Share a plan and review local comparisons | Accepted | 45 |
 | [0066](0066-guided-agent-workflow.md) | Guide local agent work and retry one failed job | Accepted | 46 |
 | [0067](0067-forge-browser.md) | Bundle a scoped browser dashboard with the forge | Accepted | 49 |
-| [0068](0068-native-forge.md) | Native collaboration on sc-forge | Accepted, offline compaction added by 0069 | 50 |
-| [0069](0069-native-storage.md) | Offline native forge maintenance | Accepted | 51 |
-| [0070](0070-trusted-forge-history.md) | Client-pinned native forge history | Accepted | 52 |
-| [0071](0071-publisher-rotation.md) | Native forge publisher rotation | Accepted | 53 |
+| [0068](0068-native-forge.md) | Native collaboration on sc-forge | Accepted; offline compaction added by 0069; signed history by 0070 | 50 |
+| [0069](0069-native-storage.md) | Offline native forge maintenance | Accepted; preserves signed attestations per 0070 | 51 |
+| [0070](0070-trusted-forge-history.md) | Client-pinned native forge history | Accepted; extended by 0071, 0072, 0073 | 52 |
+| [0071](0071-publisher-rotation.md) | Native forge publisher rotation | Accepted; extended by 0072 | 53 |
 | [0072](0072-trust-bundles.md) | Native trust bundles | Accepted | 54 |
-| [0073](0073-private-pulls.md) | Native private pull requests | Accepted | 55 |
-| [0074](0074-private-checks.md) | Encrypted checks for private pulls | Accepted | 56 |
+| [0073](0073-private-pulls.md) | Native private pull requests | Accepted; extended by 0074, 0075, 0076, 0077 | 55 |
+| [0074](0074-private-checks.md) | Encrypted checks for private pulls | Accepted; check workers added by 0077 | 56 |
 | [0075](0075-review-thresholds.md) | Approval thresholds for private pulls | Accepted | 57 |
 | [0076](0076-desktop-private-pulls.md) | Desktop view for private pulls | Accepted | 58 |
 | [0077](0077-check-workers.md) | Trusted check workers | Accepted | 59 |

@@ -3,14 +3,11 @@
 A next-generation version control system built around a snapshot-and-tag model
 (Jujutsu-inspired) with per-file permissions, native committed secrets, and
 in-memory clones. This document covers the architecture as built — the two
-founding wedges and the full collaborative VCS grown around them across 36
-vertical-slice phases plus the P37 partial-clone series (37a-37d). The rationale behind each major decision is recorded as an
-ADR in [`docs/adr/`](docs/adr/), and a compact per-phase appendix closes this doc.
-
-For isolated agent batches, [ADR-0063](docs/adr/0063-agent-orchestration.md)
-describes the boundary between signed guest output and repository writes.
-The CLI shares one snapshot archive across jobs. Only explicit acceptance
-invokes repository harvest on a fresh copy.
+founding wedges, the full collaborative VCS, the self-hosted `sc-forge` server,
+isolated agent execution, and encrypted private pull requests built through
+Phase 59 (`v0.14.0`). The rationale behind each major decision is recorded as an
+ADR in [`docs/adr/`](docs/adr/) (0001–0077), and a compact per-phase appendix
+closes this doc.
 
 ## Thesis and MVP scope
 
@@ -40,12 +37,19 @@ composability held across every phase since. **All three long-term-thesis pillar
 now ship** — in-RAM worktrees (P1), committed secrets (P2), and per-file
 permissions (P7, encrypted paths; per-branch in P34) — atop a full collaborative
 VCS: three-way merge and history editing, packfiles + GC, ssh:// / sc+http(s):// /
-bucket (sc+wal://, sc+s3://, sc+git::) / Git network transports, sparse and partial clone
-(with lazy fetch, merge and agent sessions on a partial clone), signed commits,
-intent-deep provenance via sealed agent-session transcripts, and a read-only
-native desktop browser. The phase-by-phase build log is in
-[`ROADMAP.md`](ROADMAP.md) and [`CLAUDE.md`](CLAUDE.md); the sections below cover
-the architecture, with a compact per-phase appendix at the end.
+bucket (sc+wal://, sc+s3://, sc+git::, sc+forge::) / Git network transports,
+sparse and partial clone (with lazy fetch, blob-size filters, merge and agent
+sessions on a partial clone), signed commits, intent-deep provenance via sealed
+agent-session transcripts, disposable Linux agent sandboxes and encrypted
+proposal/plan workflows, a keyless Tauri desktop app (repository browser plus
+incognito `--agent-review`, `--agent-watch`, and `--private-pulls` viewers), and
+`sc-forge` — a Gitea-compatible Git and native-WAL forge with an embedded browser
+dashboard, client-pinned signed history, publisher rotation, trust bundles,
+offline native storage compaction, and encrypted private pull requests with
+checks, approval thresholds, and dedicated check workers. The phase-by-phase
+build log is in [`ROADMAP.md`](ROADMAP.md) and [`CLAUDE.md`](CLAUDE.md); the
+sections below cover the architecture, with a compact per-phase appendix at the
+end.
 
 ## Why Rust
 
@@ -56,11 +60,14 @@ the heap we actually use, with no hidden retention or GC pauses skewing the
 numbers. Second, the **content-addressed store** benefits from zero-copy hashing
 and slicing over `Bytes`/`Arc<[u8]>` without defensive copies. Third, the
 **crypto** wants mature, audited primitives — the RustCrypto ecosystem provides
-AEAD (XChaCha20-Poly1305), X25519 ECDH, HKDF-SHA256, and Ed25519 with good
-ergonomics, all pure-Rust. Git interop is in-process via **`gix`** (pure-Rust
-Git), so there is no subprocess boundary or dependency on a system `git` binary
-(the P18 hosted-Git bridge is the one exception, spawning system `git` only
-because `gix` cannot push).
+AEAD (XChaCha20-Poly1305), X25519 ECDH, HKDF-SHA256, Ed25519, and Argon2 with
+good ergonomics, all pure-Rust. Git import/export interop is in-process via
+**`gix`** (pure-Rust Git). System subprocesses are quarantined to explicit
+boundaries: the system `git` binary is spawned only by `gitio::bridge` (P18
+hosted-Git mirror bridge), `objio::GitBucket` (P39 `sc+git::` carrier), and
+`crates/forge` (`sc-forge` CGI/Git operations); `objio::ForgeBucket` (P50
+`sc+forge::`) and CLI forge tools spawn `curl` (≥8.3); and isolated agent/CI
+checks spawn `docker` and GNU `tar` on Linux.
 
 Go was the main alternative and would scaffold faster with excellent concurrency,
 but its GC makes a *precise* heap budget and eviction strategy materially harder
@@ -68,38 +75,54 @@ to reason about — which is exactly the property Phase 1 is meant to demonstrat
 
 ## System overview
 
-The codebase is a Cargo workspace of eight library/binary crates plus the
-desktop app, with a strict dependency direction: the top-level adapters
-`{cli, desktop}` sit on `repo`; `repo → {vfs, crypto} → core`, plus the separate
-leaf edges `repo → tlsio` and `repo → objio` (`tlsio` and `objio` depend on no
-other workspace crate, not even `core`). `gitio → core` is linked by `cli`, never
-by `repo`:
+The codebase is a Cargo workspace of nine library/binary crates plus the desktop
+app (10 workspace members, plus the standalone `fuzz/` workspace), with a strict
+dependency direction: the top-level adapters `{cli, desktop}` sit on `repo`;
+`repo → {vfs, crypto} → core`, plus the separate leaf edges `repo → tlsio` and
+`repo → objio` (`tlsio` and `objio` depend on no other workspace crate, not even
+`core`). `gitio → core` is linked by `cli`, never by `repo`. `forge` (`sc-forge`,
+Unix-only) is a third top-level adapter linking only `{crypto, core}` (never
+`repo`, `vfs`, or `gitio`):
 
 ```
 src-control/
 ├── crates/
 │   ├── core/     content-addressed store (loose + packfiles), object model, memory
-│   │             budget + eviction, streaming pack build/parse
+│   │             budget + eviction, streaming pack build/parse, native WAL helpers
 │   ├── vfs/      in-memory copy-on-write worktree engine (fork / edit / checkout / teardown)
 │   ├── gitio/    Git interop: import a repo's HEAD + export history back to Git via gix,
 │   │             plus a system-git mirror bridge for hosted Git (the only crate linking gix)
-│   ├── crypto/   envelope encryption (secrets + protected paths) AND Ed25519 signing +
-│   │             v2 dual-key identities (scl-crypto; the only crate linking RustCrypto)
+│   ├── crypto/   envelope encryption (secrets, protected paths, private branches),
+│   │             Ed25519 signing (snapshots, transcripts, receipts, forge attestations,
+│   │             private pulls), v2 dual-key identities, and Argon2/token credentials
+│   │             (scl-crypto; the only crate linking RustCrypto)
 │   ├── tlsio/    rustls/rcgen wrappers for sc+https:// (P32); a leaf, the only crate
 │   │             linking rustls
-│   ├── objio/    `Bucket` trait + directory, S3 and Git backends for sc+wal:// / sc+s3:// /
-│   │             sc+git:: (P36, P39); a leaf, the only crate linking the S3 SDK; its Git
-│   │             backend spawns the system `git` (never gix)
-│   ├── repo/     durable .sc/ repo: refs/branches/working tree, three-way merge, history
-│   │             editing (cherry-pick/rebase/amend/undo), remotes + wire transport (ssh://,
-│   │             sc+http(s)://, bucket WAL), protection + secret lifecycle, GC, sparse &
-│   │             partial clone, signatures & session transcripts, agent workspaces
-│   └── cli/      `sc` binary — the full ~43-command surface (`sc --help`; the annotated
-│                 reference is the sc-cli-reference skill)
+│   ├── objio/    `Bucket` trait + four backends: DirBucket (`sc+wal://`), S3Bucket
+│   │             (`sc+s3://`), GitBucket (`sc+git::`, spawns system `git`), and
+│   │             ForgeBucket (`sc+forge::`, spawns `curl`); a leaf, the only crate
+│   │             linking the S3 SDK
+│   ├── repo/     durable .sc/ repo: refs/branches/working tree, private branches,
+│   │             three-way merge, history editing (cherry-pick/rebase/amend/undo),
+│   │             remotes + wire transport (ssh://, sc+http(s)://, bucket WAL),
+│   │             protection + secret lifecycle + accepted recipients, GC, sparse &
+│   │             partial clone, signatures & session transcripts, agent workspaces,
+│   │             trusted native forge history / trust bundles, offline native storage,
+│   │             and encrypted native private pull requests
+│   ├── cli/      `sc` binary — VCS, agent orchestration/sandbox, forge/trust/worker,
+│   │             and MCP stdio server (`sc --help`; annotated reference in the
+│   │             `sc-cli-reference` skill)
+│   └── forge/    `sc-forge` binary (Unix only) — Gitea-compatible bare Git forge over
+│                 smart HTTP, bundled SQLite (schema 7), embedded browser dashboard,
+│                 resumable `/sc/events` + `/sc/reviews`, and `/sc/native/` WAL storage
 ├── apps/desktop/ Tauri v2 top-level adapter (`scl-desktop`) + bundled React/TypeScript
-│                 renderer; native read model only, with no UI dependency in domain crates
-├── demo/         28 end-to-end proof scripts (`run_*.sh`)
-├── fuzz/         cargo-fuzz target for the wire decoder (`wire_decode`)
+│                 renderer; keyless read-only repository browser (`Inspection::query`)
+│                 plus three incognito stdin-piped viewers (`--agent-review`,
+│                 `--agent-watch`, `--private-pulls`)
+├── demo/         30 end-to-end proof scripts (`run_*.sh`)
+├── fuzz/         standalone cargo-fuzz workspace with 6 targets (`wire_decode`,
+│                 `pack_decode`, `pack_stream`, `walfmt_decode`, `http_opening`,
+│                 `text_files`)
 └── ARCHITECTURE.md
 ```
 
@@ -125,9 +148,10 @@ its serialized bytes — the `ObjectId`. BLAKE3 (not SHA-1/SHA-256) because it i
 fast, parallel, and tree-structured, which lines up with verified streaming and
 future incremental hashing. Identical content anywhere in history is stored once.
 
-There are six object kinds (the leading byte of the canonical encoding tags the
-kind: blob 0, tree 1, secret 3, snapshot 4, signature 5, transcript 6; tag 2 is
-a retired pre-P16 snapshot encoding, refused with a clear error):
+There are eight active object kinds (the leading byte of the canonical encoding
+tags the kind: blob 0, tree 1, secret 3, snapshot 4, signature 5, transcript 6,
+sealed 7, manifest 8; tag 2 is a retired pre-P16 snapshot encoding, refused with
+a clear error):
 
 - **Blob** — raw file contents.
 - **Tree** — a sorted directory listing mapping a name to `(kind, ObjectId,
@@ -155,6 +179,12 @@ a retired pre-P16 snapshot encoding, refused with a clear error):
   recipient) plus `{snapshot, agent, session}` metadata, so the plaintext session
   never enters the store. Indexed on the side (`.sc/transcripts`), optionally
   signed under its own domain.
+- **Sealed** (P34, tag 7) — an individually encrypted snapshot, tree, or blob
+  introduced on a private branch (fresh random DEK per object, distinct AAD from
+  protected path blobs).
+- **Manifest** (P34, tag 8) — the public structural root of a private branch:
+  a flat sorted list of the sealed-object ids in the branch closure, the public
+  fork point, the per-branch KEK wraps, and the KEK-encrypted `BranchIndex`.
 
 Objects are serialized canonically (length-prefixed, sorted tree entries) so the
 hash is stable across machines. Every decode length prefix is bounded by a
@@ -226,16 +256,23 @@ lazily-built bare `mirror.git` beside the marks map is the transport). All of it
 keeps `gix` quarantined in `gitio`. This is distinct from sc's **own** network
 transport: `repo` speaks a framed wire protocol over ssh:// (P12), sc+http://
 (P26) and sc+https:// (P32) that mirrors its `Transport` trait, and treats a
-bucket as a remote (P36), which P39 can store inside a Git repository (`sc+git::`,
-through the system `git` binary, not `gix`) — no `gix` involved (see the appendix).
+bucket as a remote (P36), which P39 stores inside a Git repository (`sc+git::`,
+through the system `git` binary, not `gix`) and P50 hosts directly on `sc-forge`
+(`sc+forge::`, through `curl` to `/sc/native/{hex-key}`, separate from Git) — no
+`gix` involved (see the appendix).
 
 ## Cryptography and key management
 
 All cryptography is quarantined in `crates/crypto`; `core` and `repo` see only
-opaque bytes. The crate owns three surfaces, all built on the RustCrypto stack:
+opaque bytes. The crate owns five surfaces, all built on the RustCrypto stack:
 **envelope encryption** (secrets, below), **encryption for protected paths**
 (randomized DEK/nonce for new content since P33, convergent dual-read for
-pre-P33 history — see below), and **Ed25519 signing** for provenance.
+pre-P33 history — see below), **private-branch sealing** (per-branch KEK,
+`BranchIndex`, and individually sealed objects, P34), **Ed25519 signing**
+(snapshots, transcripts, execution receipts, native forge attestations/policy
+rotations, and private pull journals), and **forge credentials** (Argon2id
+password hashing, random access tokens, BLAKE3 token hashes, and constant-time
+comparison, P38).
 
 Committed secrets use **envelope encryption**. Each secret object carries
 ciphertext encrypted under a fresh per-secret data-encryption key (DEK) using
@@ -288,21 +325,30 @@ longer tree-identical (a convergent→randomized reseal changes the blob id),
 though a second rewrap over an all-randomized tip converges back to policy-only.
 See ADR-0014/0026/0043.
 
-**Lifecycle (P11/P17):** `sc secret rotate` re-seals a secret under a fresh DEK
-(the real cryptographic cutover, distinct from metadata-only revoke); `sc escrow`
-maintains break-glass recovery keys auto-included at seal time; `sc rewrap` is a
-one-commit bulk cutover of every secret and protected blob to the current
-recipient/escrow set. See ADR-0019/0027.
+**Lifecycle (P11/P17/ADR-0051/ADR-0059):** `sc secret rotate` re-seals a secret
+under a fresh DEK (the real cryptographic cutover, distinct from metadata-only
+revoke); `sc escrow` maintains break-glass recovery keys auto-included at seal
+time; `sc rewrap` is a one-commit bulk cutover of every secret and protected
+blob to the current recipient/escrow set, and `sc rewrap --rotate` (ADR-0051)
+additionally re-seals every protected blob under a fresh DEK. Every seal site
+(`encrypt_protected`, `protect`, `secret_rotate`, `rewrap`, `branch_revoke`) is
+gated by local **accepted recipients** (`.sc/accepted-recipients`, `sc policy`,
+ADR-0059): a clone refuses to wrap to any recipient key it has not explicitly
+accepted for that scope. See ADR-0019/0027/0051/0059.
 
-**Provenance (P22):** `sc keygen` emits a **v2 identity** — one random seed,
+**Provenance (P22+):** `sc keygen` emits a **v2 identity** — one random seed,
 HKDF-derived into *both* an X25519 encryption key and an Ed25519 signing key,
 written as a single `scl-id-<hex>` file (a pre-P22 v1 `scl-sk-` identity still
 parses and encrypts but cannot sign). Signatures are bytes-only CAS objects over
-a domain-separated snapshot id, indexed in `.sc/signatures.v2`; `sc verify` walks
-history and reports a four-state status (trusted ✓ / untrusted ? / invalid ✗ /
-unsigned). Session transcripts (P30) reuse the same signing machinery under a
-distinct domain. Signing binds identity to a *snapshot id*, detecting history
-rewrites in clones and remotes. See ADR-0032.
+a domain-separated snapshot id (`sc-snapshot-sig-v1`), indexed in
+`.sc/signatures.v2`; `sc verify` walks history and reports a four-state status
+(trusted ✓ / untrusted ? / invalid ✗ / unsigned). The same signing primitive
+under distinct domains covers session transcripts (`sc-transcript-sig-v1`, P30),
+isolated execution receipts (`sign_execution`, P42–P46), native forge ref
+attestations (`sc-forge-refs-v1`, P52) and publisher rotations
+(`sc-forge-refs-v2`, P53), and private pull journal events (`sc-private-pull-v1`,
+P55–P59). Signing binds identity to a *snapshot id*, detecting history rewrites
+in clones and remotes. See ADR-0032.
 
 ## Persistence
 
@@ -339,6 +385,9 @@ phases but the shape is stable:
 - `config` — remote definitions (`sc remote add`), TOML.
 - `recipients.toml` — `[recipients]` (name → `scl-pk-<hex>` encryption key),
   `[escrow]` break-glass keys (P11/P17), and `[signing]`/`[signers]` (P22).
+- `accepted-recipients` — local per-scope list of recipient keys this clone has
+  explicitly accepted for sealing (`path:<prefix>`, `secret:<NAME>`,
+  `branch:<name>`; never committed or transferred; ADR-0059).
 - `scanner-allowlist.toml` — hash-scoped allowlist for the commit-time secret
   scanner (P5).
 - `oplog` — append-only operation log; every ref-moving op records before/after
@@ -367,19 +416,26 @@ phases but the shape is stable:
   for protected paths; never committed, never transferred.
 - `tmp/` — guard-cleaned scratch for streaming pack transfer (P25).
 - `ws/` — durable agent-session workspaces: `session.toml` manifest + per-agent
-  checkouts (P20); `ws-<name>/` — the same for a named session (ADR-0056); the
-  manifest also carries the `pending_refresh` marker of an unfinished `sc ws
-  refresh`. `git-remotes/<name>/` — the `git_oid ↔ sc_id` marks map and a
+  checkouts (P20); `ws-<name>/` — the same for a named session (ADR-0056; also
+  used for public failed-harvest recovery sessions in P40 and private-branch
+  sessions in P41); the manifest also carries the `pending_refresh` marker of an
+  unfinished `sc ws refresh`. `agent-<plan-hash>/` — owner-only local signed
+  execution receipts and completion markers for orchestrated agent batches
+  (P43–P46). `git-remotes/<name>/` — the `git_oid ↔ sc_id` marks map and a
   lazily-built bare `mirror.git` for network Git (P10/P18).
 - Transient in-progress state (removed on completion/abort): `MERGE_HEAD`,
   `PICK_HEAD`, `REBASE_STATE`, and their `*_DECIDED_ROOT` records, plus
-  `CONFLICT_PLAINTEXT` / `CONFLICT_SIDECARS` listing what a stopped operation
+  `CONFLICT_PLAINTEXT` / `CONFLICT_SIDECARS` (two-section `\0\0` pending-removal
+  record since #399 for crash-safe cleanup) listing what a stopped operation
   wrote into the working tree — an interrupted merge/pick/rebase resumes or
   aborts cleanly from these. `sparse-widen` records the files a widening
   `sparse set` is laying out while an operation is stopped (P24, #224).
-- The `sc+https://` client's pin file is user-level, not part of `.sc/`
+- User-level config state outside `.sc/`: the `sc+https://` client's pin file
   (`$SC_HTTPS_KNOWN_HOSTS`, else `$XDG_CONFIG_HOME/sc/known_hosts`, else
-  `~/.config/sc/known_hosts`; managed with `sc tls`).
+  `~/.config/sc/known_hosts`; managed with `sc tls`) and the native forge trust
+  profile directory beside it (`$XDG_CONFIG_HOME/sc/forge-trust`, else
+  `~/.config/sc/forge-trust`; per-URL pins, publisher keys, and profile locks,
+  P52–P54).
 
 ### Git-like working tree
 
@@ -422,11 +478,14 @@ and the optional spill backend, both of which are removed after the session.
 
 **Persistent mode** (`sc init` repos) writes to `.sc/` by design. `.sc/` is
 user-owned durable state — the same relationship Git has with `.git/`. The two
-modes compose in exactly one way: a `sc work`/`sc ws` agent session (P13/P20) is
-a bounded ephemeral session *hosted by* a persistent repo — temp checkouts are
-removed on teardown and the only durable writes go through the same commit path
-persistent mode already owns. Otherwise a session is either ephemeral or
-persistent, never a mix.
+modes compose in bounded ways: a `sc work`/`sc ws` agent session (P13/P20/P41)
+is hosted by a persistent repo (failed public harvests keep a named recovery
+session under `.sc/ws-<name>/` until recovered or abandoned, P40; sessions with
+injected secrets or an identity + protected prefixes stay ephemeral); and
+disposable Linux sandboxes (`sc ws sandbox` / `sc agent`, P42–P46) stream a
+USTAR snapshot archive into memory-backed Docker storage with no host mounts,
+writing only local receipts/markers under `.sc/agent-<plan-hash>/`. Otherwise a
+session is either ephemeral or persistent, never a mix.
 
 ### Durability & concurrency (hardened)
 
@@ -750,8 +809,11 @@ sweep that recovers every secret and unwraps every protected blob's DEK by
 wrap presence, then re-seals to exactly the governing rule's current
 `granted_keys() + escrow` — the practical answer to the P16 corollary that a
 merged-in pre-revoke branch can re-attach a revoked recipient's old wraps to
-the live tip. Convergent DEKs keep ciphertext ids unchanged, so the commit is
-policy-only (root tree byte-identical to the parent). Entries the identity
+the live tip. Under P17's original convergent DEKs ciphertext ids stayed
+unchanged (policy-only commit); since P33 `sc rewrap` eagerly upgrades
+still-convergent blobs to randomized (changing those blob ids, while a rewrap
+over an all-randomized tip stays policy-only), and `sc rewrap --rotate`
+(ADR-0051) re-seals every protected blob under a fresh DEK. Entries the identity
 can't open are **skipped and named**, not silently dropped; the sweep commits
 what it could and exits non-zero when anything was skipped.
 
@@ -1205,16 +1267,19 @@ path-filtered). Two additive object tags cross the wire, so
 `PROTOCOL_VERSION` bumps 3 → 4; no existing object's format changes. See
 ADR-0044.
 
-## Phase 35 — native desktop read-only browser (built)
+## Phase 35 — native desktop read-only browser & piped viewers (built)
 
 `apps/desktop/` proves the native object model can directly power a product
 surface. A Tauri v2 Rust adapter retains the user-selected canonical repository
-root and exposes five typed queries: choose repository, select reference,
-snapshot details, public file read, and first-parent comparison. Each requested
-snapshot must be reachable from a current public ref and each path must be a
-canonical repository-relative path. The adapter walks every parent for the DAG,
-uses native tree/diff objects, verifies signatures against public trust config,
-and reads transcript presence without opening transcript bodies.
+root and reads through `scl_repo::Inspection::query` (shared read-only advisory
+locks since #400, so read-only repositories open cleanly). In default browser
+mode it registers six typed commands: `agent_input` (mode dispatch) plus five
+repository queries (choose repository, select reference, snapshot details,
+public file read, and first-parent comparison). Each requested snapshot must be
+reachable from a current public ref and each path must be a canonical
+repository-relative path. The adapter walks every parent for the DAG, uses
+native tree/diff objects, verifies signatures against public trust config, and
+reads transcript presence without opening transcript bodies.
 
 The renderer is a bundled React/TypeScript three-panel browser. Local and
 remote-tracking branches sit beside the all-parent snapshot graph; provenance is
@@ -1223,12 +1288,17 @@ tree, and first-parent changes. `@pierre/trees` and `@pierre/diffs` passed a
 Tauri/Vite integration spike and are isolated in renderer components so they
 remain replaceable presentation dependencies.
 
-This slice is deliberately keyless and read-only. A protected entry becomes a
-fieldless `protected_locked` DTO before its blob is loaded. A private ref stops
-at accepted `BranchManifest` metadata and becomes `private_opaque`; authors,
-messages, paths, timestamps, and inner topology never cross IPC. The WebView has
-no generic dialog, filesystem, URL, process, or object-store command. See
-ADR-0045.
+Later phases added three stdin-piped read-only viewer modes: `--agent-review`
+(P45, proposal comparison), `--agent-watch` (P46, bounded progress stream, up
+to 10 lines × 512 B), and `--private-pulls` (P58, verified private pull report).
+Each piped mode launches an incognito WebView (`incognito = true`), refuses dev
+mode and TTY stdin, caps stdin reports at 16 MiB, and registers **only**
+`agent_input` (no repository queries, folder picker, or write commands). Across
+all modes the desktop stays keyless and read-only: a protected entry becomes a
+fieldless `protected_locked` DTO before its blob is loaded, a private ref stops
+at accepted `BranchManifest` metadata (`private_opaque`), and the WebView has no
+generic filesystem, shell, URL, or mutation authority. See ADR-0045, ADR-0065,
+ADR-0066, and ADR-0076.
 
 ## Phase 36 — bucket WAL remotes: sc+wal:// and sc+s3:// (built)
 
@@ -1244,10 +1314,12 @@ starts at 4 ms and doubles to a 250 ms cap), so pushes to different branches bot
 branch no longer matches its expected old tip fails with `NonFastForward`,
 exactly as on any other transport, and a loser's orphaned log entry is invisible
 to readers because they walk `parent_seq` back from the manifest. There is no
-leader, lock file or lease. The new leaf crate `objio` holds the `Bucket` trait
-and its two backends (`DirBucket` for `sc+wal://<dir>`, whose CAS takes an OS advisory file lock (single host, local filesystem; see THREAT-MODEL), `S3Bucket` for
-`sc+s3://<bucket>/<prefix>`), quarantining the S3 SDK the way `gix` and
-RustCrypto are quarantined.
+leader, lock file or lease. The leaf crate `objio` holds the `Bucket` trait
+and its backends (`DirBucket` for `sc+wal://<dir>`, whose CAS takes an OS advisory file lock — single host, local filesystem; see THREAT-MODEL — `S3Bucket` for
+`sc+s3://<bucket>/<prefix>`, plus `GitBucket` for `sc+git::` in P39 and
+`ForgeBucket` for `sc+forge::` in P50), quarantining the S3 SDK the way `gix`
+and RustCrypto are quarantined. Signed manifests (`SCWT` magic + `attest/<hash>`
+objects) were later layered on for `sc+forge::` in P52/P53.
 
 Reads treat the bucket as untrusted input: WAL metadata (manifest, log
 entries, checkpoints, idx) is capped at a fixed 256 MiB, pack records follow the
@@ -1413,8 +1485,167 @@ sealed-branch kinds in `PutPack` and `PutObject` before anything is uploaded or 
 an `UpdateRef` to a manifest, so no private-branch ciphertext reaches the Git host through
 the server (the daemon needs non-interactive git auth, and keeps its git cache under the
 serve home's `.sc/tmp/`).
-sc-forge accepts exactly the `refs/sc/` prefix (ADR-0058 addendum). The dependency rule
-is amended: `objio` may spawn the system `git`, and only `gitio::bridge` and objio's
-git backend spawn it; `gix` stays in `gitio`. Proven by `crates/cli/tests/git_bucket.rs`,
-the forge end-to-end tests and `demo/run_git_carrier_demo.sh`. Not tested against real
-GitHub. See ADR-0060.
+sc-forge accepts exactly the `refs/sc/` prefix (ADR-0058 addendum). The
+dependency rule is amended: `objio` may spawn the system `git` (and later `curl`
+for `sc+forge::`), and only `gitio::bridge`, `objio::GitBucket`, and `crates/forge`
+spawn system `git`; `gix` stays in `gitio`. Proven by `crates/cli/tests/git_bucket.rs`,
+the forge end-to-end tests, `demo/run_git_carrier_demo.sh`, and live validation
+against a private GitHub repository (2026-11-21: custom refs, lease CAS, filtered
+fetch, compaction). See ADR-0060.
+
+## Phase 38 & Forge agent workflows (#440) — `sc-forge` (built)
+
+`crates/forge` (`sc-forge`, Unix-only) is a third top-level workspace adapter
+linking only `{crypto, core}` (never `repo`, `vfs`, or `gitio`). It serves bare
+Git repositories over smart HTTP (`git http-backend` CGI with strict path
+allowlists and process supervision), a recorded Gitea-compatible REST API subset
+under `/api/v1` (users, orgs, tokens, repos, collaborators, contents, branches,
+branch protections, commit statuses, pulls, reviews, comments, protected merges,
+maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 7).
+Ordinary Git branches carry no native `.sc/` encryption; `sc-forge` accepts
+`refs/sc/*` for P39 carriers and keeps native WAL storage separate in P50.
+
+Post-P38 forge agent workflows (#440) added schema-7 repository event logging
+(`GET /api/v1/repos/{o}/{r}/sc/events?after=<N>&wait=0|1`, 100 rows, 20 s long
+poll), private manifest review events (`POST .../sc/reviews`), a shared CLI/MCP
+tool surface (`sc forge`, `sc mcp`, `sc watch`), and an external Docker CI check
+script (`crates/forge/ci/check.sh`). See ADR-0058 and ADR-0061.
+
+## Locally accepted recipients (ADR-0059, built)
+
+Repository rules, secret wrap labels, and private-branch KEK wrap labels are
+repository data that a peer or merge can introduce. `.sc/accepted-recipients`
+(local-only, atomic write under the repo lock) records which keys this clone has
+accepted per scope (`path:<prefix>`, `secret:<NAME>`, `branch:<name>`; local
+`[escrow]` counts everywhere). Every seal site (`encrypt_protected`, `protect`,
+`secret_rotate`, `rewrap`, `branch_revoke`) refuses before writing if any target
+key is unaccepted. Only keys named directly on the command line auto-accept;
+`sc policy status|accept|forget` manage the local record. See ADR-0059.
+
+## Phases 40–46 — recovery, private workspaces, isolated sandboxes & agent proposals (built)
+
+- **P40 (Recovery & release readiness):** Failed public `sc work` harvests retain
+  a named recovery session under `.sc/ws-<name>/` until recovered or abandoned;
+  `sc doctor` and `sc ws relocate` inspect and rebind moved checkouts; schema-7
+  forge restore and Linux amd64 candidate qualification were established.
+- **P41 (Private agent workspaces):** `sc ws` and `sc work` run on private
+  branches with one explicit `--private-recipient <id>` per agent matching the
+  active identity, Unix fd-only secret grants (`--secrets-fd` + `--secret`),
+  optional signed sealed transcripts, and harvest to separate recipient-only
+  private branches. See ADR-0044 and ADR-0052 addenda.
+- **P42 (Isolated agent execution):** `sc ws sandbox` streams a bounded (≤64 MiB)
+  USTAR archive of a workspace into a disposable Linux Docker container
+  (`--network=none`, read-only rootfs, tmpfs `/work`, cgroup v2 limits, fd 3
+  `--secret` delivery) and emits a signed JSON execution receipt verified by
+  `sc verify-execution`. No container edits return automatically. See ADR-0062.
+- **P43–P46 (Orchestration, private proposals, plan sharing & guided workflow):**
+  `sc agent --plan <plan.json>` executes 1–8 parallel isolated jobs off one
+  shared snapshot archive using an operator-owned plan outside the repo, stores
+  signed receipts and markers in `.sc/agent-<plan-hash>/`, and harvests only an
+  explicitly accepted full receipt digest (`accept`). Private plans (P44) pin a
+  private manifest, seal receipts to runner + reviewer, push bundles to an
+  opted-in `sc+git::`/`sc+forge::` origin, and accept onto a reviewer-only
+  private branch. P45 adds encrypted plan sharing (`setup`/`share`/`receive` on
+  `plan-<proposal>`), batch-digest approval (`--approve-plan`), `sc watch --plan`,
+  MCP progress notifications, and terminal/desktop (`--agent-review`) comparison.
+  P46 adds interactive `sc agent start`, plan discovery (`sc agent status`),
+  single-failure `retry <agent> --out`, desktop `--agent-watch`, and
+  `demo/run_agent_demo.sh`. See ADR-0063, ADR-0064, ADR-0065, and ADR-0066.
+
+## Phases 47–51 — forge limits, packaging, browser, native forge & offline storage (built)
+
+- **P47 (Forge resource limits):** Preserves live password-failure counters at
+  capacity and adds opt-in `--max-transports-per-user` and `--owner-storage-bytes`
+  admission quotas (accounting for Git pushes, repo creation, merges, contents
+  writes, and native WAL uploads).
+- **P48 (Self-hosted forge distribution):** Adds the Linux amd64 `sc-forge`
+  Docker image archive and runtime inventory to the signed candidate workflow
+  (`release/README.md`) plus a loopback-bound Compose quickstart and
+  upgrade/restore rehearsal (`docs/FORGE-OPERATIONS.md`).
+- **P49 (Forge browser):** Embeds three static assets (`/`, `/ui.css`, `/ui.js`)
+  in `sc-forge` under a strict `default-src 'none'` CSP with no server-side
+  session cookies (bearer token stays in-tab). Ordinary Git browsing, PR reviews,
+  merges, and live `/sc/events` updates use authenticated `/api/v1` routes with
+  `X-SC-Actions`, `X-SC-Head`, and `X-SC-Base` metadata headers. See ADR-0067.
+- **P50 (Native forge, `sc+forge::`):** `objio::ForgeBucket` (spawning `curl`
+  ≥8.3) talks to `GET/PUT /api/v1/repos/{o}/{r}/sc/native/{hex-key}`, storing
+  WAL objects under `repos/<id>.git/.sc-native/` completely separate from Git.
+  Server enforces a 64 MiB per-object ceiling (`scl_core::native::MAX_BYTES`),
+  CAS `?expected=<64-hex>` on `manifest`, and scoped tokens; clients split large
+  packs on HTTP 413. All decryption and recipient choices stay client-side. See
+  ADR-0068.
+- **P51 (Offline native storage maintenance):** `sc forge-storage --data-dir
+  <dir> --repo-id <id> [--apply]` takes the stopped forge's exclusive data lock,
+  verifies the WAL chain, merges small packs, and reclaims aged unreferenced
+  files (dry-run by default; `sc+forge::` refuses online `sc remote compact`).
+  See ADR-0069.
+
+## Phases 52–54 — trusted native history, publisher rotation & trust bundles (built)
+
+- **P52 (Client-pinned native forge history):** Native forge manifests can carry
+  signed magic `SCWT` pointing at a chain of 160-byte `attest/<id>` objects
+  signed under `sc-forge-refs-v1` (`SC_FORGE_SIGNING_IDENTITY`). Clients enroll
+  a URL's initial pin and publisher keys in `$XDG_CONFIG_HOME/sc/forge-trust`
+  via `sc forge-trust`; subsequent reads verify ancestry from the local pin to
+  detect rollback or replay, and `sc forge-storage` preserves attestations.
+  Backup restores require explicit `--recover-from`. See ADR-0070.
+- **P53 (Publisher rotation):** `sc forge-trust --rotate-from <pin> --signer
+  <keys>...` publishes a 192-byte policy-bound attestation (`sc-forge-refs-v2`,
+  binding a 32-byte publisher-set digest) that replaces the complete publisher
+  set without moving branch tips (`v2 ` local pin prefix). Peers confirm the new
+  pin independently. See ADR-0071.
+- **P54 (Multi-client trust bundles):** `sc forge-trust --export`/`--compare`/
+  `--import --confirm` exchange JSON `{repository, pin, publishers}` checkpoints
+  authenticated by BLAKE3 fingerprint so clients can enroll or catch up across
+  up to 32 missed rotations in one atomic policy update. `sc forge-trust --status
+  --json` and the read-only `trust_status` MCP tool inspect state without
+  mutating pins. See ADR-0072.
+
+## Phases 55–59 — native private pull requests, checks, thresholds & workers (built)
+
+- **P55 (Private pull requests):** Encrypted review journals live on dedicated
+  private branches (`sc-pr-<32-hex>`) in `sc+forge::`. Each pull is a chain of
+  up to 256 signed events (`sc-private-pull-v1`) governed by a local policy file
+  (`SC_FORGE_REVIEW`). Diffs and squashes are computed client-side relative to
+  the current target tip; `private_merge` verifies both reviewed tips and
+  publishes target branch and closed journal in one atomic manifest CAS. See
+  ADR-0073.
+- **P56 (Encrypted checks):** Opening a private pull can pin a Docker check
+  (`image`/`command`/`seconds`) in the signed opening event. `sc forge
+  private_check` (or `sc mcp --allow-write --private-pulls --allow-checks`)
+  publishes a signed pending start, runs the proposed squash in an isolated
+  tmpfs container, seals up to 8,192 B of output, and binds the passing result to
+  the exact checked root before merge. See ADR-0074.
+- **P57 (Approval thresholds):** Private pull policies extend optionally to
+  `reviewers` (up to 16 distinct keys, ordered) and an `approvals` threshold
+  (omitted in single-reviewer policies for wire compatibility). Every signature
+  binds the policy; merge requires threshold approvals from latest verdicts and
+  zero open objections. See ADR-0075.
+- **P58 (Desktop private pulls):** `sc forge private_report | scl-desktop
+  --private-pulls` renders verified open pulls, approvals, checks, logs, and
+  diffs in keyless incognito desktop mode (16 MiB stdin cap, 5,000-line per-file
+  display cap, control/bidi escaping). See ADR-0076.
+- **P59 (Trusted check workers):** Policies may declare a separate `workers` key
+  set authorized only to execute checks (cannot approve or merge; excludes
+  reviewer check execution when present). `sc forge-worker` polls open pulls,
+  claims work via lockless signed start events (up to 10 starts per reviewed
+  pair), and takes over abandoned claims after a local `--takeover-after` delay
+  while reviews continue concurrently. See ADR-0077.
+
+## Post-v0.14.0 security hardening (#500, #501, #502)
+
+- **External CI output & cleanup bounds (#500):** `crates/forge/ci/check.sh`
+  caps combined stdout/stderr at 1 MiB (killing overflowing containers and
+  posting `error`), disables Docker log storage (`--log-driver=none`), enforces
+  a 610 s forwarding deadline, and bounds container removal (5 s + 2 s grace)
+  with unconfirmed IDs reported to stderr.
+- **Bounded three-way line merge (#501):** `diff3::merge_lines` enforces
+  `LCS_CELL_BUDGET` (4,000,000 `u32` cells) before allocating line vectors or DP
+  tables (after trivial equality fast-paths), degrading over-budget divergent
+  merges cleanly to whole-file conflicts across both normal merge/replay and
+  private-pull diff/merge.
+- **Bounded sandbox receipt parsing (#502):** `crates/cli/src/sandbox.rs` and
+  `agent.rs` enforce `MAX_RECEIPT_BYTES` (4 MiB) before JSON deserialization
+  and before signing, along with strict per-field caps (1 MiB raw / 2 MiB hex
+  output, 4,096 items in `command`/`grants`, 128 KiB per item, 1,024 B image,
+  128 B signer, and exact hex digest/signature lengths).

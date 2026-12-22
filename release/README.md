@@ -15,7 +15,9 @@ qualified here. In particular the macOS dev bundle is outside this matrix.
    npm inventories describe build inputs and can include unused dependencies.
 2. Require a successful run. Inspect the CLI checkout, independent residue and
    switch checks, browser CSP check, installed application picker checks,
-   Compose recovery, embedded forge UI checks and the encrypted workflow against the reloaded image.
+   Compose recovery, embedded forge UI asset checks (`cmp` against checkout;
+   interactive UI smoke lives in `crates/forge/ui/smoke.py`) and the encrypted
+   workflow against the reloaded image.
    Download the **unsigned** artifact from that run to an empty directory.
    The separate provenance job issues and verifies GitHub build attestations
    for each staged file. The maintainer signature is still required for release.
@@ -125,7 +127,8 @@ competing for one check and takeover after a killed worker.
 Run the same workflow without `--forge-image`
 with the matching forge binary to check refusal of pre-revocation history,
 explicit recovery and signed catch-up after compaction. Preserve pre-rotation
-data and client policies for rollback since v0.9.0 cannot read rotated history. The
+data and client policies for rollback if rolling back across v0.9.0 (v0.9.0
+cannot read rotated history; v0.10.0+ can). The
 hosted job exercises restore with the same image. Require a separate upgrade
 and rollback rehearsal with the previous image before publication.
 
@@ -150,6 +153,11 @@ their location and launches the installed application. Close it to clean up.
 | Switch to partial | Included counter opens, outside.txt is unavailable. No stale full-repository content. |
 | Switch to readonly | History and public file must open without writable repository access. |
 | Switch to sealed | locked/note and its diff stay locked. The embargo branch exposes no private file, history or message. |
+
+Note: `release/desktop-tour.sh` and `release/smoke-desktop.sh` exercise the
+repository-browser mode only; the stdin-piped incognito modes (`--agent-watch`,
+`--agent-review`, `--private-pulls`) are covered by unit/frontend tests and
+can be spot-checked separately when changing those viewers.
 
 Record tester, date, OS/WebKit versions, package and CLI digests, SSH signer
 fingerprint, signature verification output, negative controls and per-row

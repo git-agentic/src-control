@@ -8,7 +8,7 @@ Written as OSTIF-audit follow-up T-19 (G-013/G-024).
 | Feed | Mechanism | Cadence |
 |---|---|---|
 | RustSec advisories (cargo tree) | `rustsec/audit-check` in `audit.yml`, live DB fetch | Daily cron + every Cargo change |
-| npm advisories (desktop tree) | `npm audit` in the `desktop` CI job + Dependabot alerts/security updates | Every PR + continuous |
+| npm advisories (desktop tree) | `npm audit --audit-level=high` in the `desktop` CI job + Dependabot alerts/security updates | Every PR + continuous |
 | GitHub Advisory Database (all ecosystems) | Dependabot alerts + security updates (enabled 2026-07-18) | Continuous |
 | CodeQL (rust, actions, javascript-typescript) | `codeql.yml` | Push/PR + weekly |
 | OpenSSF Scorecard | `scorecard_analysis.yml` | Push + weekly |
@@ -26,6 +26,15 @@ only catch after a version is flagged:
   direct-dependency repos of the crypto stack (RustCrypto orgs, rustls).
 - **GitHub Changelog / Actions security announcements** — the CI supply chain
   (this is how repointed-tag incidents get announced).
+- **SQLite / Debian / container base-image advisories** — `sc-forge` bundles C
+  SQLite (`rusqlite` `bundled`, where C CVEs can appear before RustSec) and
+  ships a Debian container image (`rust:1.96.1-bookworm`, `debian:trixie-slim`
+  with `git`, `ca-certificates`, `tini`, `sqlite3`, plus pinned `busybox` for
+  sandbox/CI checks).
+- **Runtime host tools & release tooling** — security advisories for system
+  `git` (≥2.40 for `sc-forge`/`sc+git::`), `curl` (≥8.3 for `sc+forge::` and
+  CLI forge tools), `docker` (isolated agent/CI sandboxes), `hyper`/`tokio`,
+  `aws-sdk-s3`, and `cargo-cyclonedx` / GitHub attestations.
 
 Status: the maintainer should confirm these subscriptions are actually in place
 — a repository cannot verify an inbox (audit G-024). Tick and date on

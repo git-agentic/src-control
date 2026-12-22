@@ -1,9 +1,11 @@
 # src-control desktop development
 
-The desktop app is a Tauri v2 browser for native `.sc` repositories. The
-Rust backend calls the workspace crates directly. Repository browsing uses
-the five typed commands documented in
-[`docs/design/phase-35-desktop-app.md`](../../docs/design/phase-35-desktop-app.md).
+The desktop app is a Tauri v2 browser for native `.sc` repositories and a
+keyless piped viewer for verified agent and private-pull reports. The Rust
+backend calls the workspace crates directly (`scl_repo::Inspection::query` for
+read-only repository browsing, using the five repository queries plus
+`agent_input` mode dispatch documented in
+[`docs/design/phase-35-desktop-app.md`](../../docs/design/phase-35-desktop-app.md)).
 
 ## Prerequisites
 
@@ -89,6 +91,27 @@ Repository commands and the folder picker are unavailable. The app does not
 save the report or load an identity. Treat the plaintext as sensitive and
 avoid redirecting it to files. The development server cannot receive reports or progress.
 
+## View native private pull requests
+
+Pipe a verified private-pull report from the CLI on a member's machine (see
+[ADR-0076](../../docs/adr/0076-desktop-private-pulls.md) and
+[Forge operations](../../docs/FORGE-OPERATIONS.md#desktop-view)):
+
+```sh
+sc forge private_report | scl-desktop --private-pulls
+# Or inspect one pull (open, closed, or merged):
+sc forge private_pull '{"id":"<journal>"}' | scl-desktop --private-pulls
+```
+
+The window displays verified open pulls, approval status, encrypted check
+results and logs, signed discussion, and per-file diffs (capped at 5,000 lines
+per file in the renderer, with control and bidirectional characters escaped).
+Like `--agent-review`, `--private-pulls` reads one non-empty UTF-8 JSON report
+up to 16 MiB from stdin (refusing a TTY or dev-server mode), runs in an
+incognito WebView with only `agent_input` registered (no repository queries,
+folder picker, or write commands), and never loads identities or saves the
+report. Sign verdicts and merge with the CLI.
+
 ## Checks and production build
 
 ```sh
@@ -111,15 +134,19 @@ corresponding bundle directory.
 
 ## Security boundary
 
-The desktop app is keyless. It loads public signer keys for verification, but
-never loads identity files or sends private-key bytes over IPC. Protected blobs
-return a fieldless `protected_locked` state, private refs stop at public manifest
-metadata, and transcript bodies are not part of the read model. The WebView has
-no filesystem or shell capability and all scripts are bundled.
+The desktop app is keyless and read-only. In repository-browser mode it loads
+public signer keys for verification, never loads identity files or sends
+private-key bytes over IPC, returns a fieldless `protected_locked` state for
+protected blobs, stops private refs at public manifest metadata, and excludes
+transcript bodies from the read model. In stdin-piped viewer modes
+(`--agent-watch`, `--agent-review`, `--private-pulls`) it renders already-
+decrypted data piped by the local CLI inside an incognito WebView with only
+`agent_input` registered, without writing to disk or loading identities. The
+WebView has no filesystem or shell capability and all scripts are bundled.
 
 `@pierre/trees` and `@pierre/diffs` are public npm packages installed from the
 default npm registry and are presentation adapters only. `@pierre/trees` is
-pinned to stable 1.2.0. Their input is mapped from local DTOs in
+pinned to stable 1.4.0. Their input is mapped from local DTOs in
 `src/components/`, keeping both packages replaceable without changing the
 native read model.
 
