@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,7 @@ from recovery import run
 
 image = "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 check = Path(__file__).resolve().parents[1] / "ci/check.sh"
+subprocess.run([sys.executable, "-B", check.with_name("check_test.py")], check=True)
 
 
 @contextlib.contextmanager
@@ -1049,10 +1051,97 @@ with tempfile.TemporaryDirectory() as tmp:
                                     cwd=mirror, env=env, timeout=35)
             assert result.returncode == (0 if expected == "success" else 1)
             assert json.loads(sc("forge", "status", json.dumps({"sha": sha})))["state"] == expected
+        noisy = subprocess.run(
+            [check, sha, image, "sh", "-ec",
+             "head -c 524288 /dev/zero; head -c 524289 /dev/zero >&2"],
+            cwd=mirror, env=env, timeout=35, capture_output=True)
+        assert noisy.returncode == 1
+        assert len(noisy.stdout) == 1 << 20
+        assert b"check output exceeded 1048576 bytes" in noisy.stderr
+        status = json.loads(sc("forge", "status", json.dumps({"sha": sha})))
+        assert status["state"] == "failure"
+        assert status["statuses"][0]["status"] == "error"
+        with open(os.devnull, "rb") as unreadable:
+            unwritable = subprocess.run(
+                [check, sha, image, "sh", "-ec", "printf output"],
+                cwd=mirror, env=env, timeout=35, stdout=unreadable, stderr=subprocess.PIPE)
+        assert unwritable.returncode == 1
+        assert b"failed to forward check output" in unwritable.stderr
+        status = json.loads(sc("forge", "status", json.dumps({"sha": sha})))
+        assert status["state"] == "failure"
+        assert status["statuses"][0]["status"] == "error"
+        real_docker = shutil.which("docker")
+        assert real_docker
+        docker_wrapper = Path(tmp) / "docker-wrapper"
+        docker_wrapper.mkdir()
+        captured_cid = docker_wrapper / "cid"
+        wrapper = docker_wrapper / "docker"
+        wrapper.write_text(f'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+import sys
+import time
+
+real_docker = {json.dumps(real_docker)}
+capture = Path({json.dumps(str(captured_cid))})
+args = sys.argv[1:]
+if args and args[0] == "run" and "--cidfile" in args:
+    cidfile = Path(args[args.index("--cidfile") + 1])
+    process = subprocess.Popen([real_docker, *args])
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if cidfile.exists():
+            cid = cidfile.read_text().strip()
+            if len(cid) == 64:
+                capture.write_text(cid)
+                break
+        if process.poll() is not None:
+            break
+        time.sleep(0.01)
+    status = process.wait()
+    if not capture.exists() and cidfile.exists():
+        cid = cidfile.read_text().strip()
+        if len(cid) == 64:
+            capture.write_text(cid)
+    sys.exit(status)
+os.execv(real_docker, [real_docker, *args])
+''')
+        wrapper.chmod(0o755)
+        capped_env = dict(env, PATH=str(docker_wrapper) + os.pathsep + env["PATH"])
+        started = time.monotonic()
+        try:
+            capped = subprocess.run(
+                [check, sha, image, "sh", "-ec",
+                 "head -c 1048577 /dev/zero; sleep 300"],
+                cwd=mirror, env=capped_env, timeout=35, capture_output=True)
+            elapsed = time.monotonic() - started
+            assert capped.returncode == 1
+            assert elapsed < 15
+            assert len(capped.stdout) == 1 << 20
+            assert b"check output exceeded 1048576 bytes" in capped.stderr
+            status = json.loads(sc("forge", "status", json.dumps({"sha": sha})))
+            assert status["state"] == "failure"
+            assert status["statuses"][0]["status"] == "error"
+            cid = captured_cid.read_text().strip()
+            assert len(cid) == 64 and all(c in "0123456789abcdef" for c in cid)
+            remaining = subprocess.run(
+                [real_docker, "container", "ls", "--all", "--quiet", "--filter", f"id={cid}"],
+                timeout=10, capture_output=True)
+            assert remaining.returncode == 0, remaining.stderr
+            assert not remaining.stdout.strip(), remaining.stdout
+        finally:
+            if captured_cid.exists():
+                subprocess.run(
+                    [real_docker, "rm", "-f", captured_cid.read_text().strip()],
+                    timeout=10, capture_output=True)
         events = [json.loads(line) for line in sc("watch", "--after", "1", "--once").splitlines()]
         assert all(e["context"] == "sc/isolated" and e["tip"] == sha for e in events)
-        assert [e["state"] for e in events] == ["pending", "success", "pending", "failure"]
-        print("PASS sealed agent proposals, sealed verdict, stale tip refusal, MCP, isolated success/failure, replay")
+        assert [e["state"] for e in events] == [
+            "pending", "success", "pending", "failure", "pending", "error",
+            "pending", "error", "pending", "error"]
+        print("PASS sealed agent proposals, sealed verdict, stale tip refusal, MCP, isolated success/failure/output limit, replay")
 
         if container:
             run("docker", "stop", "-t", "20", container)
