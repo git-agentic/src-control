@@ -1126,13 +1126,11 @@ os.execv(real_docker, [real_docker, *args])
             assert status["statuses"][0]["status"] == "error"
             cid = captured_cid.read_text().strip()
             assert len(cid) == 64 and all(c in "0123456789abcdef" for c in cid)
-            daemon = subprocess.run(
-                [real_docker, "info", "--format", "{{.ServerVersion}}"],
+            remaining = subprocess.run(
+                [real_docker, "container", "ls", "--all", "--quiet", "--filter", f"id={cid}"],
                 timeout=10, capture_output=True)
-            assert daemon.returncode == 0, daemon.stderr
-            gone = subprocess.run(
-                [real_docker, "container", "inspect", cid], timeout=10, capture_output=True)
-            assert gone.returncode != 0, gone.stdout
+            assert remaining.returncode == 0, remaining.stderr
+            assert not remaining.stdout.strip(), remaining.stdout
         finally:
             if captured_cid.exists():
                 subprocess.run(

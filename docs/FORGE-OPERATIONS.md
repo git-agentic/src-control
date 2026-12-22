@@ -404,7 +404,9 @@ check script:
 The job reads a Git archive in a temporary filesystem with no network or
 host mounts. It gets one CPU, 1 GiB memory, 128 processes and ten minutes.
 Combined standard output and error are limited to 1 MiB; crossing the limit
-terminates the container and leaves an error status. The Docker logging driver
+terminates the container and leaves an error status. Collect the capped stdout
+stream for job diagnostics; worker policy errors remain on stderr.
+The Docker logging driver
 is disabled, so the daemon does not retain a second copy of job output.
 Output forwarding has a 610-second deadline, including blocked output consumers.
 Each container removal is limited to five seconds plus a two-second kill grace.
