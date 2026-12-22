@@ -12,34 +12,159 @@ permissions:
   contents: read
 
 jobs:
-  analyze:
-    name: analyze (${{ matrix.language }})
+  # Classifies changed files on pull_request so docs-only and single-language
+  # PRs skip unaffected CodeQL analyzers. Fails closed on non-PR events, diff
+  # errors, or unknown paths; downstream jobs use `!= 'false'` so a classifier
+  # failure never causes required checks to skip.
+  changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+      actions: ${{ steps.detect.outputs.actions }}
+      js: ${{ steps.detect.outputs.js }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: classify changed paths
+        id: detect
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          emit() {
+            {
+              echo "rust=$1"
+              echo "actions=$2"
+              echo "js=$3"
+            } >> "$GITHUB_OUTPUT"
+            echo "Detected CodeQL languages: rust=$1 actions=$2 js=$3"
+          }
+
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] || [ -z "${BASE_SHA}" ]; then
+            emit true true true
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "${BASE_SHA}"; then
+              emit true true true
+              exit 0
+            fi
+          fi
+
+          if ! files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}" HEAD)"; then
+            emit true true true
+            exit 0
+          fi
+
+          if [ -z "${files}" ]; then
+            emit true true true
+            exit 0
+          fi
+
+          rust=false
+          actions=false
+          js=false
+
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              *.md|LICENSE|docs/security/security.txt|apps/desktop/screenshots/*|.github/CODEOWNERS)
+                ;;
+              .github/workflows/codeql.yml|.github/codeql/*)
+                rust=true; actions=true; js=true
+                ;;
+              .github/*)
+                actions=true
+                ;;
+              apps/desktop/src-tauri/*)
+                rust=true
+                ;;
+              apps/desktop/*)
+                js=true
+                ;;
+              crates/forge/ui/*)
+                js=true; rust=true
+                ;;
+              crates/*|fuzz/*|Cargo.toml|Cargo.lock|rust-toolchain.toml)
+                rust=true
+                ;;
+              release/*|demo/*|.dockerignore)
+                ;;
+              *)
+                # Unknown path: fail closed and analyze all languages.
+                rust=true; actions=true; js=true
+                ;;
+            esac
+          done <<< "${files}"
+
+          emit "$rust" "$actions" "$js"
+
+  # Static job names (rather than a matrix with job-level `if`) ensure GitHub
+  # emits the exact required status check names when skipped on docs-only PRs.
+  analyze-rust:
+    name: analyze (rust)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
       actions: read
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: rust
-            build-mode: none
-          - language: actions
-            build-mode: none
-          # The desktop renderer (apps/desktop/src) is where untrusted repo
-          # content crosses the Tauri IPC boundary into a WebView; analyze it.
-          - language: javascript-typescript
-            build-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
+          languages: rust
+          build-mode: none
           # Path and rule exclusions, each with its reason, live in the config
           # file so they are reviewable in one place.
           config-file: ./.github/codeql/codeql-config.yml
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
-          category: "/language:${{ matrix.language }}"
+          category: "/language:rust"
+
+  analyze-actions:
+    name: analyze (actions)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.actions != 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: actions
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:actions"
+
+  # The desktop renderer (apps/desktop/src) and embedded forge UI
+  # (crates/forge/ui) are where untrusted repo content runs in a browser/WebView.
+  analyze-js:
+    name: analyze (javascript-typescript)
+    needs: changes
+    if: (success() || failure()) && needs.changes.outputs.js != 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:javascript-typescript"
