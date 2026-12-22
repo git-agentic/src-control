@@ -88,7 +88,7 @@ pub fn insert_creating(
     match r {
         Ok(_) => find_by_id(conn, conn.last_insert_rowid())?.ok_or(StoreError::NotFound),
         Err(rusqlite::Error::SqliteFailure(f, _))
-            if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            if f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
             Err(StoreError::Exists)
         }
