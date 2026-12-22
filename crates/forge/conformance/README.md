@@ -44,12 +44,15 @@ python3 -I run.py check --base-url http://127.0.0.1:3000 --admin-token "$TOKEN" 
 python3 -I run.py check ... --only F,G -v          # report only F and G (all scenarios still run)
 python3 -I run.py diff fixtures/1.22.6 fixtures/1.26.2   # offline version diff
 python3 -I run.py show fixtures/1.26.2 --only G --body    # what was recorded
+python3 -I inventory.py fixtures/1.22.6                   # distinct HTTP route shapes in a fixture dir
 ```
 
 Against the in-tree server use `./forge-check.sh` (it replays all 25 scenarios and bootstraps an empty data directory with the `admin` CLI,
 starts `sc-forge serve` on a free loopback port, runs `check` with the departures and `slice-pending.json`, and
-stops the server; CI runs it). `slice-pending.json` is empty. K#55-56 compare their complete access-filtered
-bodies; departures exclude Gitea's `X-Total-Count`, which leaks invisible repositories. sc-forge's visible
+stops the server; CI runs it). `slice-pending.json` is empty. `K#56` compares its complete access-filtered
+200 body while excluding Gitea's `X-Total-Count` (which leaks invisible repositories); `K#55` (an outsider
+querying a private org's repos) departs to 404 `GetOrgByName` with `ignore_body: true`, pinned error body,
+and `absent_headers: ["x-total-count"]`. sc-forge's visible
 counts are pinned by `e2e_repos::listings_are_filtered_by_access_with_visible_counts`.
 `check --pending FILE` takes a JSON map `{scenario: [N, "METHOD /path"]}` (a bare `N` is also accepted): the
 server is expected to answer the first N exchanges of that scenario, the scenario must then stop at the named setup
@@ -135,9 +138,10 @@ exchange.
 
 Scenarios O and S record the stdout of `git ls-remote` (a strict note `<step>_stdout`) and the ref names
 advertised by `info/refs?service=git-upload-pack` and `git-receive-pack` (notes `*_advertised_refs_*`).
-Gitea advertises `refs/pull/N/head`, and other namespaces a collaborator may push; sc-forge advertises only
-HEAD, `refs/heads/*` and `refs/tags/*` and hides `refs/forge/*` on both services (`transfer.hideRefs`), so
-these notes carry departures with the filtered list.
+Gitea advertises `refs/pull/N/head`, and other namespaces a collaborator may push; sc-forge hides
+`refs/forge/*` on both services (`transfer.hideRefs`) and permits `HEAD`, `refs/heads/*`, `refs/tags/*`,
+and `refs/sc/*` (Phase 39). Scenarios O and S create no `refs/sc/*` refs, so their notes carry departures
+with the filtered `HEAD`/`refs/heads/*`/`refs/tags/*` list.
 
 ### Departures and the gate
 
@@ -147,7 +151,8 @@ case follow 1.26.2. So `departures.json` has no version field and must cover eve
 1.22.6 recorded one of those and sc-forge follows 1.26.2 (unknown sha on `commits?sha=`, merge retry after
 success, ...), as well as every deliberate sc-forge difference.
 
-`departures.json` is a list of `{scenario, exchange, label, expect, reason}`. Pass it with
+`departures.json` is a list of `{scenario, exchange, kind, match, expect, reason}` (or `matches` instead of
+`match` when `exchange` is a list or `"a-b"` range). Pass it with
 `check --departures departures.json` (never when checking real Gitea).
 
 - `kind` (`http`, `git`, `note`) and `match` identify the exchange: `METHOD /path/template` as recorded
@@ -158,8 +163,8 @@ success, ...), as well as every deliberate sc-forge difference.
   override is refused (`applied to a different exchange`) when the exchange actually produced differs,
   including for `skip`.
 - `expect` keys depend on `kind`: http `status`, `message_contains`, `fields`, `ignore_fields`,
-  `ignore_headers`, `ignore_body`, `body`, `absent_headers`, `skip`; git `ok`, `message_contains`, `skip`; note `value`, `skip`.
-  A key that does not apply to the entry's kind is a load error. The keys: `status` (number or list), `message_contains`, `ok` (git), `value` (note; works for
+  `ignore_headers`, `ignore_body`, `body`, `absent_headers`, `skip`; git `ok`, `message_contains`, `skip`; note `value`, `value_prefix`, `skip`.
+  A key that does not apply to the entry's kind is a load error. The keys: `status` (number or list), `message_contains`, `ok` (git), `value` / `value_prefix` (note; works for
   `strict=False` notes too), `fields` (pin body values by dotted path, `$len` pins an array length),
   `ignore_fields` (dotted paths left out of the body comparison), `ignore_headers` (recorded headers left out),
   `ignore_body` (no body comparison at all), `body` (the exact JSON object the departed answer must have: the same
@@ -170,14 +175,14 @@ success, ...), as well as every deliberate sc-forge difference.
   compared, and a top-level error `message` is checked by `message_contains` instead of the recorded text.
   Only an explicit `ignore_body` drops the body comparison. If a departure moves the status across the
   2xx/4xx boundary (for example 201 to 422) the recorded body cannot match, so the run fails with
-  "needs ignore_body with a reason" until the entry says so; the generator adds `ignore_body` and the reason
-  in that case, plus `ignore_headers` for the headers that cannot exist on the other side (`location`,
-  `x-total-count`, `link`, and `content-type` of a redirect).
+  "needs ignore_body with a reason" until the entry includes `ignore_body` and a `reason`, plus
+  `ignore_headers` for the headers that cannot exist on the other side (`location`, `x-total-count`,
+  `link`, and `content-type` of a redirect).
 - Load errors (the run aborts): unknown scenario id, unknown `expect` key, missing `reason`, `kind` or `match`,
   a range or list without matching `matches`, two entries for one (scenario, index), and any entry that
   expects a refusal (`status` >= 400 or `ok:false`) without `message_contains`, so a departure cannot hide
   a wrong error message.
-- Run-time failures: `stale departure` (the index is out of range or the label no longer matches),
+- Run-time failures: `stale departure` (the index is out of range or `kind`/`match` no longer matches),
   `duplicate departure` (name-based entries that resolve to the same exchange) and `unexpected` (the actual
   answer does not meet `expect`). A met entry prints `expected difference honoured`.
 - `message_contains` is enforced on refusals (actual status >= 400); `fields` on successful bodies.
@@ -253,7 +258,7 @@ order does not matter. Nothing else is sorted: array order is part of the contra
 Add a function to `run.py` before the `__main__` guard:
 
 ```python
-@scenario("W", "my-topic")                 # id, file slug; base=False skips the shared setup
+@scenario("Z", "my-topic")                 # id, file slug; base=False skips the shared setup
 def sc_my_topic(c):
     c.mk_repo("thing")                     # unrecorded setup: users, org, repo, collaborators
     r = c.call("POST", "/repos/acme/thing/pulls", {...}, as_="bot-scoped",

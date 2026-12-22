@@ -38,17 +38,24 @@ integration tests — if you touch a subsystem, run the relevant `demo/run_*.sh`
 ## The bar for a change
 
 CI (`ci.yml`) runs `fmt --check`, `clippy -D warnings`, `cargo test --workspace
---all-targets` (Linux and macOS) and `cargo doc` for the Rust workspace, plus a
-`desktop` job (`npm ci`, `npm audit --audit-level=high`, typecheck, test).
-An advisory `windows` job (`cargo check` and `clippy` for the workspace, plus
-the `owner_only`, `cache::`, serve-key, `tlsio` identity and keygen tests, which
-verify the owner-only ACL on `.sc/local-key`, the `sc keygen` identity and the TLS
-serve key) is not a required check; keep it green when you touch
-Windows-specific code. Your PR must be green on all required jobs. Changes to
-`Cargo.toml` or `Cargo.lock` also run the RustSec `audit` workflow (it runs daily
-as well). CodeQL, Scorecard, SBOM generation and a nightly
-`wire_decode` fuzz run (also on PRs that touch
-`fuzz/`) live in their own workflows. In addition:
+--all-targets` (Linux and macOS, plus Linux Docker agent/forge tests
+`crates/forge/tests/agent_workflows.py` and `crates/cli/tests/sandbox.py`),
+`cargo doc --workspace --no-deps`, `forge-conformance`
+(`crates/forge/conformance/forge-check.sh`), and a `desktop` job (`npm ci`,
+`npm audit --audit-level=high`, typecheck, test, build, `release/frontend.py`,
+and `release` unit tests).
+Advisory jobs — `forge-image` (builds `crates/forge/Dockerfile` and runs
+`smoke.sh` + `quickstart.sh rehearse`) and `windows` (`cargo check` and
+`clippy` for the workspace, plus the `owner_only`, `cache::`, serve-key,
+`tlsio` identity and keygen tests, which verify the owner-only ACL on
+`.sc/local-key`, the `sc keygen` identity and the TLS serve key) — are not
+required checks; keep them green when you touch forge or Windows-specific code.
+Your PR must be green on all required jobs. Changes to `Cargo.toml` or
+`Cargo.lock` also run the RustSec `audit` workflow (it runs daily as well).
+CodeQL, Scorecard, SBOM generation, Linux candidate staging (`candidate.yml`,
+manual dispatch), and a nightly 6-target fuzz matrix (`wire_decode`,
+`pack_decode`, `pack_stream`, `walfmt_decode`, `http_opening`, `text_files`;
+also on PRs that touch `fuzz/`) live in their own workflows. In addition:
 
 1. **Every new behavior ships with a test.** Tests live in `#[cfg(test)] mod
    tests` next to the code. A test that materializes to disk must clean up after
@@ -58,9 +65,13 @@ as well). CodeQL, Scorecard, SBOM generation and a nightly
    `repo → {vfs, crypto} → core` plus the leaf edges `repo → tlsio` and
    `repo → objio` (`tlsio` and `objio` have no workspace deps). `gitio` depends
    only on `core`; `repo` never links it (`cli` links both and passes imported
-   snapshots down). `core` never depends on Git, worktrees, or crypto. **`gix`
-   stays in `gitio` only**; **RustCrypto stays in `crypto` only**;
-   **rustls/rcgen stay in `tlsio` only**; **the S3 SDK stays in `objio` only**.
+   snapshots down). `forge` (`crates/forge`, Unix-only) is a third top-level
+   adapter and links only `{crypto, core}` — never `repo`, `vfs`, or `gitio`.
+   `core` never depends on Git, worktrees, or crypto. **`gix` stays in `gitio`
+   only**; **RustCrypto stays in `crypto` only**; **rustls/rcgen stay in
+   `tlsio` only**; **the S3 SDK stays in `objio` only**; the system `git` binary
+   is spawned only by `gitio::bridge`, `objio`'s `sc+git::` backend, and `forge`
+   (and `objio`'s `sc+forge::` backend spawns `curl`).
    If you find yourself reaching for `gix`, a RustCrypto type, TLS, or an
    object-store SDK elsewhere, add a function to `gitio`/`crypto`/`tlsio`/`objio`
    instead.
@@ -95,9 +106,11 @@ and walk the checklist:
   [`docs/security/vulnerability-response.md`](docs/security/vulnerability-response.md):
   tracked in a draft advisory, human review distinct from the author, no
   public vulnerability detail before disclosure.
-- **First release / publish channel (future)** → reopens the deferred audit
-  items (reproducible builds, SLSA provenance, published SBOM) — see
-  `docs/audit/ostif-best-practices-audit.md` §5, T-22…T-24.
+- **Release / publish channel changes** → `candidate.yml` stages signed Linux
+  candidates with GitHub build attestations (`actions/attest`) and CycloneDX
+  SBOMs (see [`release/README.md`](release/README.md)); reproducibility and
+  broader publication remain tracked under T-22…T-24 in
+  `docs/audit/ostif-best-practices-audit.md` §5.
 
 ## Larger design changes
 

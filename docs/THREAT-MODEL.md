@@ -4,7 +4,7 @@ This document consolidates, in one place, the **deliberate security boundaries**
 of src-control's cryptographic features — the things it does *not* defend against
 by design. They are drawn from the per-phase ADRs (linked below); this page
 exists so a newcomer evaluating whether to trust real data to the system does not
-have to read 57 ADRs to find the caveats.
+have to read 77 ADRs to find the caveats.
 
 > **Status: pre-1.0, not independently audited.** These are MVP implementations
 > reviewed by the project's own process only. Do not commit production secrets to
@@ -279,24 +279,32 @@ too, not just the src-control-side metadata.
   refused everywhere except `sc branch publish` — the one loudly-named,
   atomic, scanner-gated crossing.
 
-## Desktop WebView (`apps/desktop`) — ADR-0045
+## Desktop WebView (`apps/desktop`) — ADR-0045, ADR-0065, ADR-0066, ADR-0076
 
-- **Defends:** the Rust backend constrains the renderer to five typed,
-  read-only repository queries. The selected root stays in backend state;
-  snapshot ids must be reachable from public refs and paths must be canonical
-  repository-relative paths. The bundled WebView has no general filesystem,
-  shell, URL, process, or object-store command and remote scripts are denied.
-- **Protected and private data fail closed:** protected entries become a
-  fieldless `protected_locked` DTO without loading their blobs; private refs
-  stop at accepted manifest metadata. Private paths, messages, authors,
+- **Defends:** in default repository-browser mode, the Rust backend constrains
+  the renderer to `agent_input` mode dispatch plus five typed, read-only
+  repository queries. The selected root stays in backend state; snapshot ids
+  must be reachable from public refs and paths must be canonical
+  repository-relative paths. In stdin-piped viewer modes (`--agent-review`,
+  `--agent-watch`, `--private-pulls`), the backend launches an incognito WebView
+  (`incognito = true`), refuses dev mode and TTY stdin, caps stdin reports at
+  16 MiB (10 lines × 512 B for `--agent-watch`), and registers **only**
+  `agent_input` (no repository queries or folder picker). The bundled WebView
+  has no general filesystem, shell, URL, process, or object-store command and
+  remote scripts are denied.
+- **Protected and private data fail closed in browser mode:** protected entries
+  become a fieldless `protected_locked` DTO without loading their blobs; private
+  refs stop at accepted manifest metadata. Private paths, messages, authors,
   timestamps, inner DAG shape, transcript bodies, ciphertext, and identity
-  material have no renderer DTO representation.
+  material have no browser-mode DTO representation.
 - **Does NOT defend:** public repository content against a compromised local
   WebView after the user opens that repository; metadata already accepted as
   public by ADR-0044 (private-branch name/existence, recipient/count/fork-point
-  structure); or plaintext copied elsewhere by another authorized local tool.
-  Phase 35 has no identity import or decryption path, so adding either requires
-  a new threat-model review rather than widening these commands in place.
+  structure); or plaintext piped into `--agent-review` / `--private-pulls` by
+  the local CLI (the viewer renders whatever is piped and does not verify
+  signatures — verify and accept/merge only through the CLI). The desktop has no
+  identity import, decryption, or mutation path; adding any requires a new
+  threat-model review rather than widening these commands in place.
 - **Inspection writes no repository files**, including lock files and
   derived indexes. Shared locks coordinate queries with current writers
   (ADR-0045). This assumes a local filesystem with advisory locking and
@@ -785,7 +793,14 @@ supply an approval, but its publisher key can push directly. Use a dedicated
 host and identity. A killed worker can leave plaintext in shared memory.
 [Thresholds](adr/0075-review-thresholds.md) assume each key belongs to a
 different person. The [desktop view](adr/0076-desktop-private-pulls.md)
-displays whatever is piped to it and does not verify signatures.
+displays whatever is piped to it and does not verify signatures. Divergent
+three-way line merges in `private_pull_diff`/`private_pull_merge` obey the same
+bounded LCS budget (`LCS_CELL_BUDGET = 4_000_000` in `diff3`, #501) and fail
+closed as conflicting changes without modifying `HEAD` or the working tree.
+Native `/sc/native/{key}` HTTP PUTs enforce the server's `--max-body-bytes`
+limit (default 1 MiB, hard ceiling 64 MiB), reserve `payload + 8 KiB` against
+`--owner-storage-bytes` and `--min-free-bytes`, and cap concurrent native reads
+at 4.
 
 Offline [maintenance](adr/0069-native-storage.md) trusts the operator,
 local filesystem, clock and exclusive access. It checks consistency against
@@ -1021,13 +1036,20 @@ The bucket model above applies unchanged, with the Git repository as the bucket 
   view, or a result that must be sealed outside it, is refused before any ref,
   merge-state or working-tree change, so no conflict marker or sealing-input
   plaintext is written outside the view (the sparse boundary of ADR-0034).
-- **[Disposable checks](adr/0062-isolated-agent-execution.md)** copy a workspace
+- **[Disposable checks](adr/0062-isolated-agent-execution.md) &
+  [agent orchestration](adr/0063-agent-orchestration.md)** copy a workspace
   into Linux Docker without host mounts or external networking. Trust the daemon,
   shared kernel and pinned image. All checkout content including untracked files
   and decrypted paths can reach the agent. Its signed output can disclose inputs.
   Keep identities outside the workspace and protect receipts. Signing proves
-  who reported the result, without independently attesting the runtime.
-- **[Shared plans](adr/0065-agent-review-workflow.md)** require an independent
+  who reported the result, without independently attesting the runtime. Both
+  `sc verify-execution` and `sc agent` enforce strict size and field bounds
+  before JSON deserialization and before signing (`MAX_RECEIPT_BYTES = 4 MiB`,
+  `#[serde(deny_unknown_fields)]`, 1 MiB raw / 2 MiB hex output, 4,096 max
+  `command`/`grants` items, 128 KiB per item, 1,024 B image, 128 B signer, and
+  exact hex digest/signature lengths; #502).
+- **[Shared plans](adr/0065-agent-review-workflow.md) &
+  [guided workflows](adr/0066-guided-agent-workflow.md)** require an independent
   digest and local execution approval. Protect local plan files and the
   plaintext comparison pipe. The desktop displays untrusted data and cannot
   authorize acceptance. Local completion markers and MCP progress disclose
@@ -1287,6 +1309,13 @@ protected paths, plaintext.
     constants, and the spools bound disk, not RAM.
   - The ceiling (1 GiB) is compile-time, so no configuration can make a length
     claim unbounded.
+- **Bounded three-way line merge (#501) and receipt parsing (#502).**
+  `diff3::merge_lines` checks `LCS_CELL_BUDGET` (4,000,000 `u32` cells) before
+  allocating line vectors or DP tables (after trivial equality fast-paths);
+  divergent inputs exceeding the budget degrade to a whole-file conflict rather
+  than exhausting memory or CPU. Sandbox receipt parsing and production
+  (`sc verify-execution`, `sc agent`) enforce `MAX_RECEIPT_BYTES` (4 MiB) and
+  per-field caps before JSON deserialization and signing.
 - **Git export refuses unsafe tree names.** `sc export` and a push to a git
   remote check every entry name at the one place export builds a Git tree from an
   sc tree: `.git`, `.gitmodules` and their HFS/NTFS aliases (git's own rules, via
@@ -1308,25 +1337,32 @@ protected paths, plaintext.
 
 ## Forge agent workflows
 
-Repository readers can see event metadata, including private manifest IDs,
+Repository readers can see event metadata (`GET /sc/events`, up to 100 rows per
+page, 20 s long poll, schema 7 `repo_events`), including private manifest IDs,
 reviewer IDs and verdicts. The underlying Git carrier also exposes branch
 names and other metadata (ADR-0060). Anyone with repository write access and
 scope can post a verdict for an arbitrary ID or set a commit status. Neither
 proves possession of keys or successful execution. Keep MCP read-only unless
-the agent is trusted with these rights. Treat returned PR text as untrusted.
+the agent is trusted with these rights (each stdio request line is capped at
+64 KiB). Treat returned PR text as untrusted.
 
-The external Docker worker runs a Git archive with a read-only root, no
-network, no capabilities and no mounted host credentials. It shares the host
-kernel. Use a disposable isolated host for untrusted submissions. Keep the
-worker script and image selection outside the submission. Job output can
-contain repository data. Limit access to logs accordingly.
+The external Docker worker (`crates/forge/ci/check.sh`) runs a Git archive with
+a read-only root, no network, no capabilities and no mounted host credentials.
+It shares the host kernel. Combined stdout/stderr is capped at 1 MiB (overflow
+kills the container and posts `error`, distinct from `failure`), Docker daemon
+log storage is disabled (`--log-driver=none`), output forwarding has a 610 s
+deadline, and container removal is bounded to 5 s plus a 2 s kill grace with
+unconfirmed removals logged to stderr (#500). Use a disposable isolated host for
+untrusted submissions. Keep the worker script and image selection outside the
+submission. Job output can contain repository data. Limit access to logs
+accordingly.
 
 ## sc-forge: authentication, tenancy, transport, resources — P38 F1/F2
 
 `sc-forge serve` is a separate trust domain from the `.sc/` features above: hosted repositories are plain
 Git, there is no per-file encryption, and the boundary is the server's authentication and its process
-isolation. This is threat-model pass #1 (auth, tenancy, transport, resources); passes on the content API
-and on merge/protection come with F3 and F4. Each line names the test that pins it (`crates/forge/tests/e2e_git.rs`
+isolation. This is threat-model pass #1 (auth, tenancy, transport, resources); passes on the content API,
+merge/protection, browser dashboard, and maintenance follow below under F3, F4, P49, and F5. Each line names the test that pins it (`crates/forge/tests/e2e_git.rs`
 unless said otherwise).
 
 - **Credentials.** Git transport accepts access tokens only, in every recorded form (`token`/`Bearer`, Basic with
@@ -1487,12 +1523,21 @@ Threat-model pass #2 for the read endpoints. Tests are in `crates/forge/tests/e2
 - **Revision resolution is by object id.** A hex id names any object in the repository's object store, including
   commits reachable only from a deleted branch, as in Gitea (the F2b note on fetch by id applies); only branch and
   tag *names* are limited to `refs/heads` and `refs/tags`.
-- **Not covered.** Content is served as stored: a file in a repository is returned base64-encoded in JSON, and raw/web
-  URLs are not served, so no response is rendered as HTML.
+- **Content API vs. embedded browser dashboard (P49, ADR-0067).** Repository
+  file content APIs return base64-encoded JSON and never serve repository files
+  as raw HTML. Separately, `sc-forge` serves an embedded three-asset browser
+  dashboard (`/`, `/ui.css`, `/ui.js`) without server-side session cookies:
+  static assets carry `Content-Security-Policy: default-src 'none'; script-src
+  'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action
+  'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. The bearer
+  token stays in tab memory and every repository read/write goes through the
+  authenticated `/api/v1` routes (`X-SC-Actions`, `X-SC-Head`, `X-SC-Base`).
+  Use a dedicated origin and HTTPS for remote browser access.
 
 ### Content API writes (F3b)
 
-Threat-model pass #2, first half (server-side writes; merge races and the protection bypass tests come with F4).
+Threat-model pass #2, first half (server-side writes; merge races and the protection bypass tests follow under F4c).
 Tests are in `crates/forge/tests/e2e_write.rs` and the `gitwrite` unit tests.
 
 - **Server-made commits bypass `receive.fsckObjects`.** The API therefore refuses what fsck would refuse on a push:
@@ -1512,11 +1557,11 @@ Tests are in `crates/forge/tests/e2e_write.rs` and the `gitwrite` unit tests.
   (`deleting_the_repository_while_writes_are_queued_does_not_hang`).
 - **Identity cannot be chosen.** `author`, `committer` and `dates` in a request are ignored; the commit is the
   authenticated user's. A write collaborator can still push any identity over git, as in Gitea.
-- **Unreferenced objects.** A refused or lost write leaves blobs/trees/commits no ref reaches; automatic gc is off (F5 adds gc).
+- **Unreferenced objects.** A refused or lost write leaves blobs/trees/commits no ref reaches; background maintenance collects them after `--gc-prune-expire` (see F5a below).
 
 ### Branch protection and commit statuses (F4a)
 
-Threat-model pass #2, second part (protection across write paths); the merge path and the bypass matrix come with F4c.
+Threat-model pass #2, second part (protection across write paths); the merge path and the bypass matrix follow under F4c.
 Tests: `crates/forge/tests/e2e_protection.rs`, the `policy`, `hook`, `protection` and `statuses` unit tests.
 
 - **One policy for every ref move.** Push (`pre-receive`), contents API and branch DELETE call the same
@@ -1547,7 +1592,7 @@ Tests: `crates/forge/tests/e2e_protection.rs`, the `policy`, `hook`, `protection
 
 ### Pull requests, reviews and retention refs (F4b)
 
-Threat-model pass #2, third part; merge races and the protection bypass matrix come with F4c. Tests: `crates/forge/tests/e2e_pulls.rs`
+Threat-model pass #2, third part; merge races and the protection bypass matrix follow under F4c. Tests: `crates/forge/tests/e2e_pulls.rs`
 and the `pulls` unit tests.
 
 - **Who can do what.** Opening a PR needs write access (Gitea allows readers); changing one needs write access or being its
@@ -1560,7 +1605,7 @@ and the `pulls` unit tests.
   before the PR row, so a crash leaves an orphan ref (removed at startup), never a PR whose head can be pruned. Deleting a PR head
   branch (API or push) closes the PR and keeps the commit reachable (`deleting_the_head_branch_closes_the_pull_and_keeps_its_head`,
   `a_push_that_deletes_or_rewrites_the_head_keeps_it_reachable`); the startup reconcile repairs any disagreement
-  (`startup_reconcile_restores_retention_refs_and_closes_vanished_heads`). Unreferenced objects are not collected until F5's gc.
+  (`startup_reconcile_restores_retention_refs_and_closes_vanished_heads`). Unreferenced objects are collected by F5a maintenance below.
 - **Fetch by id.** `uploadpack.allowAnySHA1InWant` stays on, so a commit kept only by a hidden PR ref is fetchable by anyone who
   can read the repository and knows its id (as for any object over protocol v2); a PR head is no more secret than a branch.
 - **Locks.** PR reads take the shared lifecycle lock once and never call `repo_json` (which takes it again); a read that finds a

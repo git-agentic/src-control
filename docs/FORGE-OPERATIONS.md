@@ -7,7 +7,7 @@ sections). Numbers marked *estimate* were derived from the code, not measured un
 ## Local Compose quickstart
 
 Use the Linux amd64 preview on a trusted host with Docker Engine 28 or later,
-Compose v2 or newer, Bash, curl 7.71+, diff, GNU tar and GNU coreutils. Verify the [signed release
+Compose v2 or newer, Bash, curl 7.71+, diff, cmp, GNU tar and GNU coreutils. Verify the [signed release
 inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
@@ -115,6 +115,7 @@ Bootstrap, as Engine does it:
 ```sh
 sc-forge admin user create --data-dir /data --username <admin> --password <pw> --email <mail> --admin --must-change-password=false
 sc-forge admin user generate-access-token --data-dir /data --username <admin> --token-name bootstrap --scopes all --raw
+sc-forge admin org create --data-dir /data --name <org> --owner <admin> --visibility private
 ```
 
 `--password <pw>` puts the password on the command line, where the process list and shell history show it. `admin user create` and
@@ -374,8 +375,9 @@ sc forge events '{"after":42,"wait":true}'
 sc mcp                           # MCP stdio, protocol 2025-06-18
 ```
 
-The MCP client launches `sc mcp` with that environment. It can read events,
-pulls, a single pull, combined status and the local private tip. Use
+The MCP client launches `sc mcp` with that environment (each JSON-RPC request
+line is capped at 64 KiB). It can read events, pulls, a single pull, combined
+status, trust status (`trust_status`) and the local private tip. Use
 `sc mcp --allow-write` only for agents trusted to post both statuses and
 private verdicts. For retention, replay and HTTP routes see
 [ADR-0061](adr/0061-forge-agent-workflows.md).
@@ -438,8 +440,10 @@ the same policy outside the checkout in an operator-controlled file.
 ```
 
 Set `SC_FORGE_REPO` to that exact URL and provide `SC_FORGE_TOKEN` as
-above. Each person uses their own v2 identity. Pass private text via
-stdin from a trusted source to keep it out of process arguments.
+above. Set `SC_FORGE_REVIEW` to the **absolute path** of the review policy file
+(relative paths are refused). Each person uses their own v2 identity. Pass
+private text via stdin from a trusted source to keep it out of process
+arguments.
 
 ```sh
 export SC_FORGE_REVIEW="$HOME/.config/sc/review.json"
@@ -448,9 +452,10 @@ export SC_FORGE_SIGNING_IDENTITY="$SC_IDENTITY"
 
 # Author supplies {"source":"topic","target":"release","title":"…"}
 sc forge private_open -
-# Reviewer reads the signed history and local diff
+# Reviewer reads the signed history and local diff (or full open-pull report)
 sc forge private_pulls
 sc forge private_pull '{"id":"<journal>"}'
+sc forge private_report
 # Either person supplies {"id":"…","revision":"…","text":"…"}
 sc forge private_comment -
 # Reviewer inspects again and uses the exact revision just reviewed
@@ -472,9 +477,10 @@ checks the squash before publication.
 Listing shows only journals verified under the configured policy. Inspect
 a specific ID to diagnose an unreadable journal. Keep the `sc-pr-` prefix
 free. The forge sees metadata and any enrolled publisher can push directly.
-For agents, `sc mcp --private-pulls` allows plaintext reads. Adding
-`--allow-write` also grants the identity's signing and publishing powers.
-See [ADR-0073](adr/0073-private-pulls.md) for limits.
+For agents, `sc mcp --private-pulls` allows plaintext reads (`private_pulls`,
+`private_report`, `private_pull`). Adding `--allow-write` also grants the
+identity's signing and publishing powers. See
+[ADR-0073](adr/0073-private-pulls.md) for limits.
 
 ### Approval thresholds
 
@@ -572,16 +578,19 @@ meets the check requirements above. Enroll it as a publisher and seal both
 branches to it. Set the same environment as a reviewer and run
 
 ```sh
-sc forge-worker            # keep checking open pulls
-sc forge-worker --once     # one pass, for a scheduler
+sc forge-worker [--interval 15] [--takeover-after 900]   # keep checking open pulls
+sc forge-worker --once                                   # one pass, for a scheduler (never takes over abandoned claims)
 ```
 
-A signed start claims the run, so several workers can watch one repository.
+A signed start claims the run, so several workers can watch one repository
+(polling every `--interval` seconds, default 15, range `1..=3600`).
 Approval and comments can continue during a run. If a worker stops midway,
-another takes over once the claim is unchanged for `--takeover-after`
-seconds (900 by default). Keep that well above the check timeout. Each
-reviewed pair allows ten starts. A failed check is not retried. Ask a worker
-to run `sc forge private_check` again or push a fix and update the pull.
+another long-running worker takes over once the claim is unchanged for
+`--takeover-after` seconds (900 by default, range `1..=86400`; abandonment
+tracking is in-memory per process, so `--once` never takes over a claim). Keep
+that well above the check timeout. Each reviewed pair allows ten starts. A
+failed check is not retried. Ask a worker to run `sc forge private_check` again
+or push a fix and update the pull.
 
 A killed worker can leave the decrypted tree in `/dev/shm/sc-agent-*`. Stop
 all `sc` processes on that host, then remove those directories.
@@ -596,8 +605,12 @@ sc forge private_report | scl-desktop --private-pulls
 ```
 
 The report covers every open pull. Pipe `sc forge private_pull '{"id":"…"}'`
-to inspect one, including a merged pull. The window shows the state at the
-time of the command. Sign verdicts and merge with the CLI.
+to inspect one, including a closed or merged pull. The viewer reads one UTF-8
+JSON report up to 16 MiB from stdin (refusing a TTY or dev-server mode), runs
+in an incognito WebView with no repository or write commands, escapes control
+and bidirectional characters, and caps rendered diffs at 5,000 lines per file.
+The window shows the state at the time of the command. Sign verdicts and merge
+with the CLI.
 See [ADR-0076](adr/0076-desktop-private-pulls.md).
 
 ## Serving
@@ -613,8 +626,11 @@ sc-forge serve --data-dir /data --listen 0.0.0.0:3000 --behind-proxy \
 - **One server per data directory** (a lock file); a second one exits at once.
 - **Probes.** `GET /api/healthz` (also `/healthz`) is 200 when the database and every table answer, 503 otherwise. Use it for
   liveness and readiness.
+- **Environment.** Set `SC_FORGE_GIT` to override the `git` executable path
+  used by `sc-forge` (defaults to `git` on `PATH`, requiring Git 2.40+).
 - **Flags** (defaults in `sc-forge serve --help`): connection and body limits (`--max-connections`, `--max-body-bytes`), git
-  concurrency (`--git-concurrency`, `--max-transports`, `--max-transports-per-repo`, `--admission-wait`), transfer bounds
+  concurrency (`--git-concurrency`, `--max-transports`, `--max-transports-per-repo`, `--admission-wait`, plus opt-in
+  `--max-transports-per-user` and `--owner-storage-bytes` below), transfer bounds
   (`--git-timeout`, `--git-idle-timeout`, `--max-pack-size`, `--max-request-bytes`, `--git-memory-limit`), disk (`--min-free-bytes`,
   `--push-reserve`), password hashing (`--argon2-concurrency`), maintenance (below) and `--shutdown-timeout`. Duration flags take
   seconds, 0 is refused where it would mean "no limit", and maintenance durations are capped at ten years.
@@ -627,10 +643,11 @@ Both limits default to zero (disabled). Size them from observed peak usage.
   of one account. Allow for a shared CI account's parallel clones. A limit below `--max-transports`
   leaves slots for other users. A request still waiting after `--admission-wait` gets 503 and `Retry-After: 5`.
 - `--owner-storage-bytes` charges a repository's owner (including organizations), even for a
-  collaborator's write. Each admission scans all live bare repositories of that owner, counting
-  logical file sizes plus outstanding reservations. Allow room for the declared push length or,
-  for chunked uploads, the full `--max-pack-size`. Creation reserves 64 KiB, a merge 8 MiB and
-  a contents write its payload plus a tree estimate and 8 MiB. Reads and repository deletion stay available.
+  collaborator's write. Each admission scans all live bare repositories of that owner (including
+  `.sc-native/` WAL directories), counting logical file sizes plus outstanding reservations. Allow
+  room for the declared push length or, for chunked uploads, the full `--max-pack-size`. Creation
+  reserves 64 KiB, a merge 8 MiB, a contents write its payload plus a tree estimate and 8 MiB, and
+  a native WAL object PUT its payload plus 8 KiB. Reads and repository deletion stay available.
   A 507 can mean a concurrent write was counted twice or the scan failed. Retry after writes finish,
   check directory access and free space, then reclaim storage or raise the budget if needed.
 

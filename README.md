@@ -40,7 +40,8 @@ in-memory clones. The workspace implements the following capabilities.
    in a Git repository (Phase 39). [Agent workflows](docs/FORGE-OPERATIONS.md#agent-workflows)
    add resumable events, MCP tools, sealed-tip reviews and an external CI check.
    [Private pulls](docs/FORGE-OPERATIONS.md#private-pull-requests) keep discussion
-   encrypted and let two people review, sign and merge locally. Optional
+   encrypted and let two people review, sign and merge locally, with an optional
+   read-only [desktop view](docs/FORGE-OPERATIONS.md#desktop-view). Optional
    [encrypted checks](docs/FORGE-OPERATIONS.md#encrypted-checks) run the proposed
    squash on the reviewer's machine and seal the result for both participants.
    Teams can require [several approvals](docs/FORGE-OPERATIONS.md#approval-thresholds)
@@ -50,9 +51,8 @@ in-memory clones. The workspace implements the following capabilities.
    secret grants and a signed receipt. Changes stay inside the container.
 7. **[Private agent proposals](docs/adr/0064-private-agent-proposals.md)**
    let a collaborator review parallel jobs locally and accept one result
-   on a private branch. The forge stores encrypted receipts. This feature
-   landed after the [first Linux developer preview](https://github.com/git-agentic/src-control/releases/tag/v0.1.0).
-   On main, [set up and share an encrypted plan](docs/adr/0065-agent-review-workflow.md),
+   on a private branch. The forge stores encrypted receipts. You can
+   [set up and share an encrypted plan](docs/adr/0065-agent-review-workflow.md),
    follow progress and compare proposed edits in the terminal or desktop.
    Try the [disposable demo](docs/adr/0066-guided-agent-workflow.md) with
    `bash demo/run_agent_demo.sh`, or use `sc agent start` for guided setup.
@@ -63,7 +63,7 @@ back to Git commits, and reaches hosted Git (e.g. GitHub) through a spawned
 system-git mirror bridge.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design,
-[docs/adr/](docs/adr/) for the architecture decision records (0001–0061) behind
+[docs/adr/](docs/adr/) for the architecture decision records (0001–0077) behind
 every phase, and [CLAUDE.md](CLAUDE.md) for project conventions and the
 per-phase capability map. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
 development workflow. Before changing binaries, check the
@@ -97,7 +97,7 @@ crates/
           rustls/rcgen; a leaf — no workspace deps)
   objio/  buckets for sc+wal://, sc+s3://, sc+forge:: and sc+git:: remotes (the
           ONLY crate that links the S3 SDK; its Git backend spawns the system
-          `git`; a leaf — no workspace deps)
+          `git` and its forge backend spawns `curl`; a leaf — no workspace deps)
   repo/   durable .sc repo — refs, branches, working tree, merge, history
           editing, remotes, protection, GC, sparse/partial clone, transcripts,
           transport (ssh, sc+http(s), bucket WAL)
@@ -108,6 +108,7 @@ apps/
           apps/desktop/README.md); calls `repo` directly, never the `sc` binary
 demo/
   End-to-end proof scripts, including:
+  run_agent_demo.sh        disposable Linux sandbox + private agent proposal proof
   run_git_carrier_demo.sh  Git-carried bucket remote
   run_demo.sh              independent before/after filesystem diff, zero residue
   run_repo_demo.sh         persistent repo end-to-end demo
@@ -120,8 +121,8 @@ Dependency direction is strict: the adapters `cli` and `desktop` sit on top of
 `repo`; `repo → {vfs, crypto} → core`, plus the leaf edges `repo → tlsio` and
 `repo → objio` (`tlsio` and `objio` depend on no other workspace crate). `gitio`
 depends only on `core`, and `repo` never links it: `cli` links both and passes
-imported snapshots down. The separate `forge` adapter uses `crypto` and the
-system Git executable without linking `repo` or `gitio`. Only `gitio` links
+imported snapshots down. The separate `forge` adapter uses `crypto`, `core` (on Unix) and the system Git
+executable without linking `repo`, `vfs` or `gitio`. Only `gitio` links
 `gix`, only `crypto` links RustCrypto, only `tlsio` links rustls, and only
 `objio` links the S3 SDK,
 keeping the rest of the system Git-, crypto-, TLS- and object-store-agnostic.
@@ -207,20 +208,27 @@ worktrees (Phase 1), native committed secrets (Phase 2), and per-file
 permissions via encrypted paths (Phase 7, randomized sealing since Phase 33)
 alongside a persistent, branchable, content-addressed VCS —
 merge and history editing, durable multi-invocation agent sessions with
-auto-merge, a commit-time secret scanner, secret/permission lifecycle
-(rotation, escrow, revocation tombstones, bulk rewrap, `sc rewrap --rotate`
-for protected paths), signed commits with sealed session-transcript
-provenance (droppable through signed tombstones), sparse and partial checkouts (lazy want-by-id fetch, merge,
+auto-merge (including private-branch sessions and failed-harvest recovery),
+disposable Linux sandbox execution and encrypted agent proposals/plan sharing,
+a commit-time secret scanner, secret/permission lifecycle
+(rotation, escrow, revocation tombstones, locally accepted recipients, bulk
+rewrap, `sc rewrap --rotate` for protected paths), signed commits with sealed
+session-transcript provenance (droppable through signed tombstones), sparse and
+partial checkouts (lazy want-by-id fetch, blob-size filters, merge,
 cherry-pick, rebase and agent sessions on a partial clone), and local,
 ssh-native, sc-native HTTP/TLS (bearer tokens with expiry and rotation,
 listener resource limits, TOFU pinning managed by `sc tls`, or CA validation
 via `SC_HTTPS_CA_FILE`/`SC_HTTPS_CA=system`), bucket (`sc+wal://`, `sc+s3://`,
-`sc+git::` inside a Git repository), and Git (including hosted GitHub) network
-transports, plus private branches
-sealed to a recipient set until publish and a Tauri desktop browser.
+`sc+git::` inside a Git repository, and `sc+forge::` on `sc-forge`), and Git
+(including hosted GitHub) network transports, plus private branches
+sealed to a recipient set until publish, a keyless Tauri desktop app (repository
+browser plus incognito `--agent-watch`, `--agent-review` and `--private-pulls`
+viewers), and `sc-forge` — a Gitea-compatible Git and native-WAL forge with an
+embedded browser dashboard, client-pinned signed history, publisher rotation,
+trust bundles, offline native storage compaction, and encrypted private pull
+requests with checks, approval thresholds and dedicated check workers.
 
-The [roadmap](ROADMAP.md) covers implementation through Phase 39, including
-local forge acceptance (ADR-0058), locally accepted recipients (ADR-0059)
-and Git-carried bucket remotes (ADR-0060). Forge deployment requires separate
-consumer acceptance. Track CLI artifacts, packaged desktop builds and hosted
-recovery independently in the [release audit](https://github.com/git-agentic/src-control/issues/417).
+The [roadmap](ROADMAP.md) tracks implementation through Phase 59 (`v0.14.0`,
+ADR-0077), including the Linux developer preview series (`v0.1.0`–`v0.14.0`).
+Track CLI artifacts, packaged desktop builds and hosted recovery independently
+in the [release audit](https://github.com/git-agentic/src-control/issues/417).

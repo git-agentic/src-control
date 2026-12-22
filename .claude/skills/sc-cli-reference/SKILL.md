@@ -13,17 +13,20 @@ the ADRs under `docs/adr/` and the design in `ARCHITECTURE.md`.
 ```sh
 cd apps/desktop && npm run tauri dev         # native desktop development app
 cd apps/desktop && npm run tauri build -- --bundles app  # validated macOS production bundle
-cargo run --bin sc -- demo --agents 4        # parallel-agent demo (defaults: --agents 4, --budget-mb 8)
-cargo run --bin sc -- demo --agents 6 --budget-mb 4 --spill   # exercise eviction
-cargo run --bin sc -- demo --agents 4 --checkout   # also materialize each worktree to a session
-                                             # temp dir (the one disk-writing path), then clean up
+sc agent --plan <plan.json> review --compare | scl-desktop --agent-review   # incognito agent proposal compare (P45, ≤16 MiB)
+sc watch --plan <plan.json> | scl-desktop --agent-watch                     # incognito agent progress stream (P46, ≤10×512 B)
+sc forge private_report | scl-desktop --private-pulls                       # incognito private-pull viewer (P58, ≤16 MiB)
+cargo run --bin sc -- demo [--agents 4] [--repo <path>] [--budget-mb 8] [--spill] [--checkout]
+                                             # parallel-agent demo (defaults: --agents 4, --budget-mb 8,
+                                             # --checkout is true by default: materializes each worktree
+                                             # to a session temp dir, then cleans up)
 cargo run --bin sc -- import --repo <path>   # import a Git repo's HEAD
 bash demo/run_demo.sh                         # independent zero-residue proof
 cargo run --bin sc -- keygen [--out <file>]  # (default ~/.sc/identity; 0600 on unix, owner-only DACL on Windows) v2 identity: one seed derives BOTH an X25519
                                              # encryption key and an Ed25519 signing key (P22);
                                              # a pre-P22 v1 (scl-sk-) identity still parses and
                                              # still encrypts, but cannot sign
-cargo run --bin sc -- secret-demo            # committed-secrets authorize/deny/grant proof
+cargo run --bin sc -- secret-demo [--budget-mb 8]  # committed-secrets authorize/deny/grant proof
 # Identity default everywhere a command takes --identity: the flag, then $SC_IDENTITY,
 # then ~/.sc/identity (a missing file just skips protected paths where decryption is optional).
 # Exception: `transcript drop` signs only with an explicit --identity (otherwise the tombstone
@@ -105,8 +108,8 @@ cargo run --bin sc -- secret add <name> --to <recipient> --value <val>
                                              # `secret rotate --value-stdin` likewise
 cargo run --bin sc -- secret grant <name> --to <recipient> --identity <key>
 cargo run --bin sc -- secret revoke <name> --recipient-id <id>
-cargo run --bin sc -- secret list
-cargo run --bin sc -- run [--secrets-fd N] -- <cmd> [args…]   # inject decrypted secrets + run command;
+cargo run --bin sc -- secret list [--json]
+cargo run --bin sc -- run [--identity <key>] [--secrets-fd N] -- <cmd> [args…]   # inject decrypted secrets + run command;
                                               # --secrets-fd N (unix, N in 3..=1023) passes them on fd N as
                                               # NUL-terminated NAME=VALUE records instead of env vars
                                               # (SC_SECRETS_FD names N); ADR-0052
@@ -128,8 +131,8 @@ cargo run --bin sc -- remote add <name> ssh://[user@]host[:port]/path   # ssh-na
 cargo run --bin sc -- clone ssh://host/path <dst>   # clone over ssh (spawns `ssh … sc serve --stdio`)
 cargo run --bin sc -- serve --stdio <path>          # wire-protocol server (invoked via ssh; not interactive)
 bash demo/run_ssh_remote_demo.sh                    # ssh transport round-trip proof (SC_SSH shim, no sshd)
-cargo run --bin sc -- secret rotate <name> --value <new>       # re-seal under a fresh DEK
-cargo run --bin sc -- secret rotate <name> --identity <key>    # same value, fresh DEK
+cargo run --bin sc -- secret rotate <name> [--value <new> | --value-stdin] [--to <recipient>...] [--identity <key>]
+                                                                # re-seal under a fresh DEK (omit value for same value, fresh DEK)
 cargo run --bin sc -- escrow set <pubkey-or-name>              # break-glass recovery key
                                                                 # (replace-with-one sugar, P17)
 bash demo/run_lifecycle_demo.sh                                # rotation + escrow proof
@@ -164,30 +167,37 @@ bash demo/run_randomized_demo.sh                      # randomized protected-enc
                                               # rewrap UPGRADE and pre-P33 dual-read are unit-
                                               # test-pinned, since the current binary can no
                                               # longer write a convergent blob)
-cargo run --bin sc -- work --agents 3 [--name <base>] [--budget-mb <n>] -- <cmd>   # fork agent
-                                                 # workspaces (default 2), run <cmd> in each,
+cargo run --bin sc -- work --agents 3 [--name <base>] [--budget-mb <n>] [--author <a>] [--private-recipient <id>...] -- <cmd>
+                                                 # fork agent workspaces (default 2), run <cmd> in each,
                                                  # harvest changed ones to <base>-<i> branches
-                                                 # (default base `work`); --budget-mb bounds the
-                                                 # session's shared object cache
+                                                 # (default base `work`; on a private branch repeat
+                                                 # --private-recipient <id> once per agent, P41);
+                                                 # --budget-mb bounds the session's shared object cache
                                                  # (--with-secrets --identity <key> injects
                                                  # decrypted secrets into each agent env)
 cargo run --bin sc -- work --agents 2 --with-secrets --secrets-fd 3 --secret 1:DB_URL --secret 2:API_KEY -- <cmd>
                                                  # Unix, one pipe per agent, unlisted agents get EOF
 bash demo/run_work_demo.sh                       # parallel-agents round-trip proof
-cargo run --bin sc -- ws sandbox 1 --image <repo@sha256:digest> [--secret NAME] -- <cmd>  # Linux, disposable copy, signed JSON on stdout
+cargo run --bin sc -- ws sandbox 1 [--session <n>] --image <repo@sha256:digest> [--seconds 300] [--secret NAME] [--identity <key>] -- <cmd>
+                                                 # Linux, disposable Docker copy (--seconds 1..=600), signed JSON on stdout
 cargo run --bin sc -- verify-execution <receipt.json> --signer <trusted-scl-sig-key>
-# Operator-owned plan outside the repo. See docs/adr/0063-agent-orchestration.md.
-cargo run --bin sc -- agent --plan <plan.json> setup --reviewer <scl-pk-key> --image <pinned-image> --write <path> --job <script>
+# Operator-owned plan outside the repo. See docs/adr/0063..0066.
+cargo run --bin sc -- agent [--plan <plan.json>] start   # interactive guided private plan setup (P46; default path under ~/.local/state/src-control/plans/)
+cargo run --bin sc -- agent --plan <plan.json> setup --reviewer <scl-pk-key> --image <pinned-image> [--seconds 60] [--write <path>...] --job <script>...
 cargo run --bin sc -- agent --plan <plan.json> share
 cargo run --bin sc -- agent --plan <new-plan.json> receive <proposal> --digest <trusted-batch>
 cargo run --bin sc -- agent --plan <plan.json> run [--approve-plan <batch>]
-cargo run --bin sc -- watch --plan <plan.json> [--once]
+cargo run --bin sc -- agent --plan <plan.json> retry <agent-index> --out <new-plan.json>  # retry one failed 1-based slot under a new batch digest (P46)
+cargo run --bin sc -- watch --plan <plan.json> [--once]  # follow local agent plan progress (also pipes to `scl-desktop --agent-watch`)
+cargo run --bin sc -- watch [--after <n>] [--once]       # follow sc-forge /sc/events feed (SC_FORGE_REPO + SC_FORGE_TOKEN, ADR-0061)
+cargo run --bin sc -- agent status [--dir <dir>]         # discover guided plans in default state dir or --dir (P46)
 cargo run --bin sc -- agent --plan <plan.json> status
 cargo run --bin sc -- agent --plan <plan.json> review [--interactive | --compare]
 cargo run --bin sc -- agent --plan <plan.json> accept <reviewed-digest>
 # Private plans only, opted-in sc+git or sc+forge origin. See docs/adr/0064-private-agent-proposals.md.
 cargo run --bin sc -- agent --plan <plan.json> push
 cargo run --bin sc -- agent --plan <plan.json> mcp [--allow-run --approve-plan <batch>] [--allow-push] [--approve <reviewed-digest>]
+bash demo/run_agent_demo.sh                              # Linux/Docker/jq disposable sandbox + private agent proposal proof (P46)
 # Private branch, trusted agents only. Repeat the active identity's ID once per agent.
 cargo run --bin sc -- ws fork --agents 1 --name review --private-recipient <id>
 cargo run --bin sc -- ws run --session review 1 --with-secrets --secrets-fd 5 --secret DB_URL -- <cmd>
@@ -359,6 +369,7 @@ bash demo/run_streaming_demo.sh               # streaming pack transfer proof (P
                                               # .sc/tmp residue on either end
 cargo run --bin sc -- serve --http <addr> <path> [--read-only] [--allow-public]
                              [--max-connections <n>] [--timeout <secs>] [--max-pack-size <bytes>]
+                             [--max-conn-bytes <size>] [--max-object-size <size>]
                                               # sc-native wire protocol over TCP (P26); e.g.
                                               # `sc serve --http 127.0.0.1:8730 .`; exactly one
                                               # of --stdio/--http is required; a non-loopback
@@ -432,8 +443,50 @@ cargo run --bin sc -- remote add <name> sc+s3://<bucket>/<prefix>   # same, on a
                                               # refused; signatures, transcripts and drop
                                               # tombstones travel like on any native remote (#229)
 cargo run --bin sc -- remote add <name> "sc+forge::$SC_FORGE_REPO" [--allow-private-branches]
-                                              # Native push/clone/fetch, curl >=8.3, SC_FORGE_TOKEN.
+cargo run --bin sc -- clone "sc+forge::$SC_FORGE_REPO" <dst> [--allow-private-branches]
+cargo run --bin sc -- remote set <name> --allow-private-branches|--no-allow-private-branches
+                                              # Native push/clone/fetch on sc-forge (P50, ADR-0068):
+                                              # requires curl >=8.3, SC_FORGE_REPO (exact
+                                              # https://host/owner/repo or http://127.0.0.1:PORT/o/r),
+                                              # and SC_FORGE_TOKEN. Set SC_FORGE_SIGNING_IDENTITY
+                                              # (absolute path to v2 identity) to sign pushes/rotations/
+                                              # private pulls. `sc+forge::` refuses `remote compact`
+                                              # (use offline `sc forge-storage`) and `serve --store`.
                                               # See docs/FORGE-OPERATIONS.md for limits and scopes.
+cargo run --bin sc -- forge-storage --data-dir <dir> --repo-id <id> [--apply]
+                                              # offline inspection and compaction of a stopped sc-forge
+                                              # native WAL store under its exclusive data lock (P51,
+                                              # ADR-0069; dry-run by default)
+cargo run --bin sc -- forge-trust [--status [--json]]
+                                              # inspect local pin / verify remote without advancing pin
+cargo run --bin sc -- forge-trust --pin <attestation-id|empty> --signer <scl-sig-key>...
+                                              # enroll SC_FORGE_REPO native history pin (P52, ADR-0070)
+cargo run --bin sc -- forge-trust --rotate-from <current-pin> --signer <scl-sig-key>... [--pin <new-pin>]
+                                              # publish or adopt full publisher-set rotation (P53, ADR-0071)
+cargo run --bin sc -- forge-trust --recover-from <current-pin> --pin <backup-pin>
+                                              # explicitly confirm rollback after a verified backup restore
+cargo run --bin sc -- forge-trust --export <path>   # write trust bundle JSON + print BLAKE3 fingerprint (P54)
+cargo run --bin sc -- forge-trust --compare <path>  # compare peer bundle against remote without saving
+cargo run --bin sc -- forge-trust --import <path>... --confirm <fingerprint>...
+                                              # adopt up to 32 verified checkpoints oldest-first (ADR-0072)
+cargo run --bin sc -- forge list              # print JSON schemas of all 18 forge tools
+cargo run --bin sc -- forge <tool> [json | -] # call one forge tool (default "{}"; `-` reads ≤64 KiB stdin):
+                                              # read: events, pulls, pull, status, trust_status, private_tip
+                                              # write: private_review, set_status
+                                              # private pulls (needs SC_FORGE_REVIEW absolute path):
+                                              #   read: private_pulls, private_report, private_pull
+                                              #   write: private_open, private_check, private_update,
+                                              #          private_comment, private_verdict, private_close,
+                                              #          private_merge (P55–P59, ADR-0073..0077)
+cargo run --bin sc -- forge-worker [--once] [--interval 15] [--takeover-after 900]
+                                              # dedicated encrypted-check worker loop for open private
+                                              # pulls (P59, ADR-0077; --interval 1..=3600,
+                                              # --takeover-after 1..=86400; --once exits after one pass
+                                              # and never takes over abandoned claims)
+cargo run --bin sc -- mcp [--allow-write] [--private-pulls] [--allow-checks]
+                                              # JSON-RPC 2.0 MCP stdio server over SC_FORGE_REPO
+                                              # (read-only by default; --allow-checks requires both
+                                              # --allow-write and --private-pulls; ADR-0061, P54–P56)
 cargo run --bin sc -- remote add <name> sc+git::<git-url> [--allow-private-branches]
                                               # bucket remote stored INSIDE a Git repository as
                                               # refs/sc/* (P39, ADR-0060); <git-url> is https://,

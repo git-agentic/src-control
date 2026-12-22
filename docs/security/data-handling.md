@@ -16,8 +16,16 @@ string, timestamps, messages), and sealed agent-session transcripts.
 
 The **project** (this repository and its maintainers) stores none of your data:
 there is no telemetry, no phone-home, no hosted service. Every `.sc/` store
-lives where you put it. Data leaves your machine only when *you* push/fetch to
-a remote you chose, export to Git, or run `sc serve` for others.
+lives where you put it, alongside user-level client state outside `.sc/`
+(`$XDG_CONFIG_HOME/sc/known_hosts`, `$XDG_CONFIG_HOME/sc/forge-trust`,
+`SC_FORGE_REVIEW` policy files, local agent plan/receipt files, and Linux
+`/dev/shm/sc-agent-*` tmpfs staging directories, which can survive a crash or
+`SIGKILL`). Data leaves your machine only when *you* push/fetch to a remote you
+chose (`ssh://`, `sc+http(s)://`, `sc+wal://`, `sc+s3://`, `sc+git::`,
+`sc+forge::`, or Git), export to Git, run `sc serve`, or operate `sc-forge`
+(which stores bare Git repos, SQLite `forge.db` with user accounts, emails,
+Argon2id password hashes, token hashes, PRs/comments/reviews/statuses and
+`repo_events`, and `.sc-native/` WAL files).
 
 ## The retention model — read this before committing sensitive data
 
@@ -38,9 +46,14 @@ The consequences, stated plainly:
   observer of that ciphertext can forever confirm a guessed plaintext.
 - **Escrow holders can read escrow-wrapped content** — including private
   branches before publish. See [`docs/agents/ACCESS.md`](../agents/ACCESS.md).
+- **Tombstones and deleted refs are not erasure.** `sc transcript drop` writes
+  a grow-only tombstone that hides the body on peers trusting the signer, and
+  deleting refs on `sc+git::` or closing private pulls on `sc+forge::` does not
+  guarantee removal from hosts, forks, or clones.
 - **Injected secrets are not isolated.** `sc run` places decrypted secrets in
-  a child-process environment: an authorized local context, observable by
-  same-user processes.
+  a child-process environment by default (observable by same-user processes);
+  `sc run --secrets-fd N` and workspace/sandbox descriptor grants (`--secret`)
+  keep secrets out of the environment, which is hygiene rather than isolation.
 
 ## Personal data (PII) and erasure obligations
 
@@ -51,9 +64,10 @@ committed and propagated** — the honest mitigations are: don't commit PII you
 may need to erase; use protected paths/private branches so future revocation at
 least limits *new* readers; and treat any committed-then-regretted PII like a
 leaked credential (rotate/invalidate the real-world referent where possible).
-Operators of `sc serve` instances that accept other people's pushes take on
-data-controller-like responsibility for what they retain; the project provides
-no compliance tooling for that today.
+Operators of `sc serve` or `sc-forge` instances that accept other people's
+accounts and pushes (`sc-forge` stores user accounts and emails in SQLite and
+surfaces them in API responses) take on data-controller-like responsibility for
+what they retain; the project provides no compliance tooling for that today.
 
 ## Current recommendation
 

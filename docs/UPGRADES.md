@@ -1,18 +1,35 @@
 # Upgrading an sc repository
 
-Only [main receives security fixes](../SECURITY.md#supported-versions).
-There is no tagged release upgrade guarantee. The supported scope for this
-pre-release rehearsal is a direct upgrade from the exact source snapshots
-below for the cases listed, with all writers stopped. No other source range
-or in-place downgrade is supported.
+Only [`main` receives security fixes](../SECURITY.md#supported-versions); tagged
+`0.x` developer previews (`v0.1.0`–`v0.14.0`) carry no long-term backport or
+in-place downgrade guarantee. Always upgrade all writers, servers, and peers
+together with writers stopped, and take a consistent backup before upgrading.
 
-## Native forge publisher updates
+## Native forge & `sc-forge` version boundaries
 
-Upgrade all clients before [rotating publishers](FORGE-OPERATIONS.md#rotate-native-publishers).
-v0.9.0 clients cannot read the new policy or signed updates after rotation.
-Keep stopped backups of the store and corresponding client policies before
-and after rotation. Restoring old trust can authorize a removed key again.
-Inspect older backups in isolation with writes disabled.
+- **`sc-forge` database schema (currently schema 7):** schema 6 added
+  `pull_floor` and schema 7 added `repo_events` for `/sc/events`. Older
+  `sc-forge` binaries refuse an upgraded data directory. See
+  [Forge operations — Upgrades](FORGE-OPERATIONS.md#upgrades) and
+  [Compose backup and upgrade](FORGE-OPERATIONS.md#compose-backup-and-upgrade).
+- **Publisher rotation (`v0.9.0` → `v0.10.0`, ADR-0071):** Upgrade all clients
+  before [rotating publishers](FORGE-OPERATIONS.md#rotate-native-publishers).
+  `v0.9.0` clients cannot read the new `v2` policy or signed updates after
+  rotation. Keep stopped backups of the store and corresponding client policies
+  before and after rotation. Restoring old trust can authorize a removed key
+  again. Inspect older backups in isolation with writes disabled.
+- **Trust bundles (`v0.11.0`, ADR-0072):** Exporting, comparing, and importing
+  signed transition checkpoints require `v0.11.0` or newer.
+- **Private pull requests & encrypted checks (`v0.12.0` → `v0.13.0`, ADR-0073,
+  ADR-0074):** Native private pull journals (`sc-pr-*`) require `v0.12.0+`;
+  upgrade both author and reviewer clients to `v0.13.0+` before opening a
+  check-gated pull.
+- **Approval thresholds & check workers (`v0.14.0`, ADR-0075, ADR-0077):**
+  Multi-reviewer `reviewers`/`approvals` policies and `workers` require
+  upgrading all participating clients before use. Existing single-`reviewer`
+  policies and journals keep working with older clients; changing policy
+  members, their order, or the threshold hides earlier journals until the old
+  policy file is restored.
 
 ## Before changing binaries
 
@@ -121,10 +138,12 @@ naming both versions and no checked-out file.
 | Ubuntu 26.04.1 x86_64, local disk, Rust 1.96.1, Python 3.14.4 | Passed, locked debug builds with debug info disabled |
 | macOS, Windows, other Linux targets and architectures | Skipped |
 
-Tagged installers and staged release binaries were unavailable and remain
-unqualified. Regenerating a separate backup also passed. As a negative
-control, supplying a1332dd as the candidate failed the v2 index assertion
-even though it speaks wire v6.
+At the time of this 2026-12-14 rehearsal, tagged installers and staged release
+binaries were not yet available; Linux amd64 candidate staging and rehearsal
+(`sc`, Tauri `.deb`, and `sc-forge` Docker archive) now live in
+[`release/README.md`](../release/README.md). Regenerating a separate backup also
+passed. As a negative control, supplying a1332dd as the candidate failed the v2
+index assertion even though it speaks wire v6.
 
 No evidence here for other wire versions, real SSH authentication, HTTP/TLS,
 bucket recovery, desktop clients, private conflict aborts, arbitrary crashes
@@ -142,9 +161,10 @@ absolute workspace `dir` prefixes to `/fixture` for storage, then binds those
 prefixes to each extraction. Objects, operation state and signatures come
 from the historical CLIs. Never run these commands against your own data.
 
-From the source checkout, export the four revisions and transfer the inputs
-to a fresh directory. Use the full revisions above if abbreviations become
-ambiguous.
+From the source checkout, export the four revisions and copy the inputs to a
+fresh isolated Linux build directory (replace `<target-dir>` with an empty
+directory on your rehearsal host). Use the full revisions above if
+abbreviations become ambiguous.
 
 ```bash
 set -euo pipefail
@@ -153,13 +173,10 @@ for rev in f79af5f a1332dd 3055da8 5ed0abe; do
   git archive --prefix="$rev/" "$rev" > "$inputs/$rev.tar"
 done
 cp demo/upgrade.{py,tar.gz} "$inputs/"
-remote=$(ssh -o ClearAllForwardings=yes agent-runner 'mktemp -d "$HOME/sc409.XXXXXXXX"')
-rsync -a -e "ssh -o ClearAllForwardings=yes" "$inputs/" "agent-runner:$remote/"
-echo "$remote"
-ssh -o ClearAllForwardings=yes agent-runner
+# Copy "$inputs/" to an isolated Linux working directory, then run below there.
 ```
 
-In the printed directory on the runner, build each revision with its own
+In that isolated directory, build each revision with its own
 target directory. Sharing a Cargo target between archives of the same
 package versions can silently reuse the wrong executable.
 

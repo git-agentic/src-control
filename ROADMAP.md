@@ -1,10 +1,12 @@
 # src-control — Roadmap
 
-This roadmap sequences the phases that build src-control from its current state
-(a persistent, branchable, content-addressed VCS with committed secrets) toward
-the full thesis: a snapshot-and-tag version control system with **per-file
-permissions**, **native committed secrets**, and **in-memory clones**, that
-interoperates with Git rather than replacing it wholesale.
+This roadmap records the vertical-slice phases that built src-control from its
+two founding wedges (in-RAM virtual worktrees and native committed secrets) into
+a collaborative snapshot-and-tag VCS with **per-file and per-branch permissions**,
+**native committed secrets**, **in-memory and isolated agent execution**, a
+keyless desktop app, and the self-hosted **`sc-forge`** Git and native-WAL
+server — currently implemented through **Phase 59 (`v0.14.0`, ADR-0077)** —
+interoperating with Git rather than replacing it wholesale.
 
 Each phase is a vertical slice that ends in something demoable to a real user.
 Phases are built **one at a time, systematically**: each gets its own focused
@@ -524,13 +526,22 @@ across every phase.
   `signatures::reindex` and `transcripts::reindex` scan outside the index lock
   and merge late arrivals under it (#273, #277).
 
+- **Phase 31 — Listener resource limits.** Bounds `sc serve --http` and `--stdio`
+  against hostile or overloaded peers with `--max-connections` (default 32,
+  busy-shed at capacity), `--timeout` (default 300 s session idle/progress
+  timeout), `--max-pack-size` (default 16 GiB incoming-pack cap across both
+  transports), capped read-only drain, and exponential accept backoff; later
+  extended with `--max-conn-bytes` per-connection write budget (#233). Proven by
+  `demo/run_limits_demo.sh`. (ADR-0041.)
+
 - **Phase 32 — In-binary TLS (`sc+https://`).** Closes the audit's High #1
   (plaintext bearer tokens/traffic on `sc+http://`) and ADR-0036's "no TLS"
   boundary. A new leaf crate, `crates/tlsio` (`scl-tlsio`), is the only crate
   linking rustls (0.23, ring provider, `default-features = false` —
   ~14 new crates, C compiler only, no cmake) and rcgen; `repo` is its sole
-  consumer, extending the dependency rule to
-  `cli → repo → {vfs, gitio, crypto, tlsio} → core`. Two seam functions grow
+  consumer, adding the leaf edge `repo → tlsio` alongside
+  `cli → repo → {vfs, crypto} → core` (`tlsio` has no workspace deps, and
+  `gitio → core` stays linked only by `cli`). Two seam functions grow
   a TLS wrap and nothing else changes — the opening codec, `wire.rs`, and
   `serve_tokens.rs` are byte-for-byte unchanged, `PROTOCOL_VERSION` stays 3.
   Trust is accept-new TOFU (the SSH `known_hosts` shape): the client pins
@@ -591,8 +602,10 @@ across every phase.
   `.sc` repositories through the Rust crates and renders local/remote refs, the
   all-parent snapshot DAG, provenance, public files, and first-parent diffs.
   Protected files are explicit lock states and unauthorized private branches
-  remain opaque. The frontend uses stable `@pierre/trees` 1.2.0 and exposes
-  no editing or decryption commands. (ADR-0045.)
+  remain opaque. The frontend uses stable `@pierre/trees` (currently 1.4.0) and
+  exposes no editing or decryption commands; later phases added three incognito
+  stdin-piped viewer modes (`--agent-review`, `--agent-watch`,
+  `--private-pulls`). (ADR-0045, ADR-0065, ADR-0066, ADR-0076.)
 - **Phase 36 — Bucket WAL remotes (`sc+wal://`, `sc+s3://`).** A remote that
   is only a bucket: immutable packs, a log of versioned entries and one
   compare-and-swap manifest, so no long-lived server is needed to push or
@@ -649,6 +662,9 @@ across every phase.
   on a partial clone: a workspace sees the host's sparse view, and harvest lands
   through the ADR-0049 merge. (ADR-0050.)
 - **Post-P37 additions (phase-less).**
+  - Locally accepted recipients (`sc policy status|accept|forget`,
+    `.sc/accepted-recipients`): every seal site refuses to wrap to a key this
+    clone has not explicitly accepted for that scope (ADR-0059).
   - `sc rewrap --rotate` re-seals every protected blob at the tip under a fresh
     DEK (ADR-0051).
   - `sc run --secrets-fd N` hands secrets to the command on a descriptor instead
@@ -720,33 +736,53 @@ across every phase.
 - **Forge agent workflows ([#440](https://github.com/git-agentic/src-control/issues/440)).**
   Resumable PR, review and status events, a shared CLI and MCP tool set,
   client-side private reviews and an external Docker check. [ADR-0061](docs/adr/0061-forge-agent-workflows.md).
+- **Phases 40–46 — Agent recovery, private workspaces, isolated sandboxes &
+  encrypted proposals.** Failed public harvest recovery and `sc ws relocate`/
+  `sc doctor` plus Linux candidate qualification (P40); private-branch `sc ws`/
+  `sc work` with explicit recipient and Unix fd secret grants (P41, ADR-0044/0052
+  addenda); disposable Linux Docker execution with signed receipts via
+  `sc ws sandbox` and `sc verify-execution` (P42, ADR-0062); parallel operator-
+  planned public batches (`sc agent`, P43, ADR-0063); sealed private proposals
+  pushed via `sc+git::`/`sc+forge::` (P44, ADR-0064); encrypted plan sharing,
+  `sc watch`, and terminal/desktop `--agent-review` comparison (P45, ADR-0065);
+  and interactive `sc agent start`, plan discovery, single-failure retry,
+  desktop `--agent-watch`, and `demo/run_agent_demo.sh` (P46, ADR-0066).
+- **Phases 47–51 — Self-hosted forge limits, packaging, browser, native WAL &
+  offline maintenance.** Live password-budget preservation plus opt-in
+  per-account transport and per-owner storage admission limits (P47); Linux
+  amd64 Docker archive, Compose quickstart, and upgrade/restore rehearsal (P48);
+  embedded three-asset browser dashboard over authenticated API routes (P49,
+  ADR-0067); direct native WAL storage on `sc-forge` via `sc+forge::` (P50,
+  ADR-0068); and offline native WAL inspection/compaction via `sc forge-storage`
+  (P51, ADR-0069).
+- **Phases 52–54 — Trusted native forge history.** Signed `SCWT` manifests and
+  client-pinned `sc forge-trust` rollback detection (P52, ADR-0070); policy-bound
+  publisher rotation (`sc-forge-refs-v2`) without rewriting branch history (P53,
+  ADR-0071); and authenticated JSON trust bundles (`--export`/`--compare`/
+  `--import`) plus JSON/MCP trust inspection (P54, ADR-0072).
+- **Phases 55–59 — Native private pull requests, checks, thresholds & workers.**
+  Encrypted signed review journals on `sc-pr-*` branches with client-side
+  target-relative diff/squash and atomic merge (P55, ADR-0073); pinned local
+  Docker checks binding signed start/result to the exact checked root (P56,
+  ADR-0074); multi-reviewer approval thresholds with objection blocking (P57,
+  ADR-0075); keyless incognito desktop view via `sc forge private_report |
+  scl-desktop --private-pulls` (P58, ADR-0076); and dedicated `sc forge-worker`
+  check workers with lockless signed claims and abandonment takeover (P59,
+  ADR-0077).
+- **Post-v0.14.0 security hardening (#500, #501, #502).** External CI container
+  output cap (1 MiB), disabled Docker log driver, and bounded container removal
+  (#500); bounded three-way line merge LCS allocation (`LCS_CELL_BUDGET =
+  4_000_000`, degrading cleanly to whole-file conflict, #501); and 4 MiB /
+  field-bounded receipt parsing across `sc verify-execution` and `sc agent`
+  (#502).
 
-## Completed phases (usability-first ordering)
+## Completed phases (chronological summary)
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
-| **P59 — Check workers** | Run private checks away from reviewers | Several `sc forge-worker` hosts share a signed queue, take over abandoned runs and cannot approve. | [0077](docs/adr/0077-check-workers.md) |
-| **P58 — Desktop private pulls** | Read encrypted review visually | Pipe a verified report into the keyless desktop to see approvals, checks, logs, discussion and diffs. | [0076](docs/adr/0076-desktop-private-pulls.md) |
-| **P57 — Approval thresholds** | Require several reviewers | Pin reviewers and a threshold in every signature. One open objection blocks the merge. | [0075](docs/adr/0075-review-thresholds.md) |
-| **P56 — Encrypted checks** | Test a private squash locally | Require a signed reviewer check and current approval, with encrypted logs and explicit MCP execution permission. | [0074](docs/adr/0074-private-checks.md) |
-| **P55 — Private pull requests** | Review encrypted changes locally | Discuss and sign exact revisions via CLI or MCP, then squash approved changes atomically on a native forge. | [0073](docs/adr/0073-private-pulls.md) |
-| **P54 — Multi-client trust** | Coordinate checkpoints across clients | Export, compare and import verified pins, including missed publisher rotations. Inspect trust through JSON and MCP. | [0072](docs/adr/0072-trust-bundles.md) |
-| **P53 — Publisher rotation** | Replace trusted publishers without rewriting branch history | Verify local and remote pins, rotate the signer set and confirm it independently on peers. | [0071](docs/adr/0071-publisher-rotation.md) |
-| **P52 — Trusted native history** | Detect replay of previously seen forge history | Enroll publishers, verify signed branch updates and explicitly recover a restored pin with `sc forge-trust`. | [0070](docs/adr/0070-trusted-forge-history.md) |
-| **P51 — Native storage** | Maintain a stopped forge | Inspect bytes and live packs, verify the WAL, merge small packs and reclaim aged orphans with `sc forge-storage`. | [0069](docs/adr/0069-native-storage.md) |
-| **P50 — Native forge** | Share encrypted sc history directly on a private forge | Push, clone and fetch via `sc+forge::` with local decryption, scoped repository tokens and a separate Git history. | [0068](docs/adr/0068-native-forge.md) |
-| **P49 — Forge browser** | Review code on a self-hosted forge | Browse branches and history, inspect PRs, follow checks, comment, review and merge from the packaged image. | [0067](docs/adr/0067-forge-browser.md) |
-| **P48 — Self-hosted forge** | Install and recover a local forge | Verify a versioned Docker archive, bootstrap with Compose, rehearse upgrade and restore, and test encrypted collaboration and admission limits on the image. | [Operations](docs/FORGE-OPERATIONS.md#local-compose-quickstart) |
-| **P47 — Forge resource limits** | Share a forge across accounts | Preserve password budgets under load and optionally bound account transports and owner storage at admission (#316). | [Operations](docs/FORGE-OPERATIONS.md#sharing-the-forge) |
-| **P46 — Guided agent workflow** | Try and manage local jobs | Prepare plans interactively, discover approvals and results, watch progress on desktop and retry one signed failure. | [0066](docs/adr/0066-guided-agent-workflow.md) |
-| **P45 — Agent collaboration** | Prepare and review private work locally | Share sealed plans, approve execution by digest, watch local and MCP progress, and compare proposals in the terminal or desktop. | [0065](docs/adr/0065-agent-review-workflow.md) |
-| **P44 — Private agent proposals** | Share signed results without exposing edits to the forge | Run on a private manifest, push sealed receipts and accept a reviewed digest on a private branch through CLI or MCP. | [0064](docs/adr/0064-private-agent-proposals.md) |
-| **P43 — Agent orchestration** | Compare isolated proposals and accept one by digest | `sc agent` runs a pinned public snapshot in parallel and harvests reviewed replacements to a new branch. CLI and plan-scoped MCP. | [0063](docs/adr/0063-agent-orchestration.md) |
-| **P42 — Isolated agent execution** | Run checks without host writes | `sc ws sandbox` runs in disposable Linux Docker storage with bounded resources, selected secrets and signed output. Verify with `sc verify-execution`. | [0062](docs/adr/0062-isolated-agent-execution.md) |
-| **P41 — Private agent workspaces** | Keep agent results on private branches | Trusted agents use explicit recipient grants, selected Unix descriptor delivery and optional signed, sealed local transcripts. Harvest creates separate recipient-only branches. | [0044](docs/adr/0044-per-branch-access-control.md), [0052](docs/adr/0052-secret-injection-by-fd.md) |
-| **P40 — Recovery and release readiness** | Recover agent edits and verify Linux candidates | Workspace relocation, rejected harvest recovery, recipient preflight and schema 7 restore rehearsal. The [Linux candidate at 17d3a9b](https://github.com/git-agentic/src-control/actions/runs/50503406256) passed independent manifest signature verification and installed CLI and desktop checks on a fresh Ubuntu 24.04 amd64 VM. Publication remains separate. | [Qualification record](https://github.com/git-agentic/src-control/issues/442) |
-| **P39 — Git-carried bucket remotes** | Carry private branches, protected paths and secrets through a Git host | `sc remote add origin sc+git::<git-url>` (or `sc clone sc+git::<git-url> <dst>`): the bucket WAL as `refs/sc/*` in any Git repository; a private-branch push needs `--allow-private-branches`; a plain `git clone` of the same repo sees none of it; sc-forge accepts `refs/sc/`; proven by `demo/run_git_carrier_demo.sh` | [0060](docs/adr/0060-git-carried-bucket-remotes.md) |
-| **P38 — sc-forge** | Configurable project Git host | Bare Git over smart HTTP, recorded Gitea API subset, protected merges and operations tooling; all 24 recorded scenarios and all six first-consumer acceptance scenarios pass. Local acceptance only; production migration is separate. | [0058](docs/adr/0058-sc-forge-gitea-compatible-git-forge.md) |
+| **P1 — In-RAM virtual worktrees** | Parallel copy-on-write agent checkouts with zero disk residue | `sc demo --agents 4` / `demo/run_demo.sh` fork N in-RAM worktrees with bounded blob budget, LRU eviction, optional spill, and verified zero residue | [0005](docs/adr/0005-in-ram-vfs-over-fuse.md), [0006](docs/adr/0006-memory-budget-and-eviction.md), [0007](docs/adr/0007-git-interop-via-gix.md) |
+| **P2 — Native committed secrets** | Commit secrets encrypted at rest and in transit | `sc secret-demo` / `sc secret add` + `sc run` unwrap DEKs only for authorized recipients and inject into child env (or `--secrets-fd`, ADR-0052) | [0008](docs/adr/0008-committed-secrets-envelope-encryption.md), [0009](docs/adr/0009-key-management-and-authorization.md), [0010](docs/adr/0010-secret-registry-and-opaque-wrapped-dek.md) |
+| **P3 — Persistent repo + branches** | Durable `.sc/` repository and Git-like working tree | `sc init`/`commit`/`status`/`diff`/`log`/`branch`/`switch` survive across invocations with crash-durable atomic writes and PID-checked lock | [0011](docs/adr/0011-persistent-store-and-working-tree.md), [0021](docs/adr/0021-durability-and-concurrency-hardening.md) |
 | **P4 — Merge & conflict resolution** | Combine work from two branches | `sc merge <branch>` creates a merge snapshot; clean merges auto-resolve, conflicts are detected and reported | [0012](docs/adr/0012-three-way-merge.md) |
 | **P5 — Secret scanner (accidental-plaintext guard)** | Stop plaintext secrets being committed | pattern + entropy scan hard-rejects plaintext secrets, with `sc scan` and a hash-scoped allowlist | [0017](docs/adr/0017-secret-scanner.md) |
 | **P6 — Remotes: clone / push / fetch** | Sync a repo between locations | `sc clone <src> <dst>`, `sc push`, `sc fetch` transfer objects + refs; `fetch` then `merge` integrates remote work | [0013](docs/adr/0013-remote-sync-model.md) |
@@ -763,20 +799,20 @@ across every phase.
 | **P17 — Bulk re-wrap + multiple escrow keys** | org-scale recipient/escrow cutover | change escrow, one `sc rewrap`, every entry re-sealed; R1 wraps stripped; proven by `demo/run_rewrap_demo.sh` | [0027](docs/adr/0027-bulk-rewrap-and-multi-escrow.md) |
 | **P18 — Network Git remotes** | fetch/push against hosted Git | `sc clone git@github.com:…` / push visible on github.com; proven hermetically by `demo/run_network_git_demo.sh` | [0028](docs/adr/0028-network-git-remotes.md) |
 | **P19 — History-editing polish** | `sc amend`, resumable rebase, pick abort, mainline picks | `sc rebase main` stops on conflict (not aborts), `sc rebase --continue` resumes and lands in ONE oplog record; `sc cherry-pick --abort` restores byte-identical; `sc amend -m` fixes the tip message; proven by the extended `demo/run_history_demo.sh` | [0029](docs/adr/0029-history-editing-polish.md) |
-| **P20 — Agent sessions + auto-merge** | Multi-invocation agent sessions with hands-off integration | `sc ws fork --agents N`, edit across separate invocations, `sc ws harvest` auto-merges clean results cumulatively and falls back to `work-<i>` on conflict; proven by `demo/run_ws_demo.sh` | [0030](docs/adr/0030-agent-sessions-and-automerge.md) |
+| **P20 — Agent sessions + auto-merge** | Multi-invocation agent sessions with hands-off integration | `sc ws fork --agents N`, edit across separate invocations, `sc ws harvest` auto-merges clean results cumulatively and falls back to `work-<i>` on conflict; proven by `demo/run_ws_demo.sh` | [0030](docs/adr/0030-agent-sessions-and-automerge.md), [0056](docs/adr/0056-named-concurrent-ws-sessions.md) |
 | **P21 — Hardening & consolidation** | Close the P16–P20 review tail before new capability work | policy ops refuse during in-progress merge/pick/rebase; a pruned git commit behind a stale mark self-heals on push; rebase/pick aborts report the protected-skip list; `sc ws list` names an undone landing truthfully; every existing demo stays green plus new pinned regression tests | [0031](docs/adr/0031-hardening-consolidation.md) |
 | **P22 — Signed commits & provenance** | Detect history rewriting; attribute commits to an identity | `sc keygen` v2 identities (X25519 + Ed25519 from one seed), `sc commit --sign`/`sc sign <ref>`, `sc log` four-state markers, `sc verify --require`; signatures ride existing packs with zero wire changes; proven by `demo/run_provenance_demo.sh` (rewrite attack caught in a clone while the original stays clean) | [0032](docs/adr/0032-signed-commits-provenance.md) |
 | **P23 — Merge ergonomics** | Resolve conflicts without hand-editing markers | `sc conflicts [<path>]` lists/shows base-ours-theirs (decrypted under `--identity` for protected paths); `sc resolve --ours\|--theirs <path>` writes clean content; proven by `demo/run_merge_ergonomics_demo.sh` (text + protected conflicts resolved end-to-end) | [0033](docs/adr/0033-merge-ergonomics.md) |
 | **P24 — Sparse checkouts / sub-tree sharing** | Materialize one subtree of a large repo, leave the rest on the CAS | `sc sparse set <prefix…>`/`show`/`disable`; `commit`'s absent-path carry widens to out-of-sparse paths (byte-identical carried subtrees); `materialize` filters both its write and removal loops; proven by `demo/run_sparse_demo.sh` (narrow, edit, commit, then disable/clone restore byte-identical) | [0034](docs/adr/0034-sparse-checkouts.md) |
 | **P25 — Streaming pack transfer (bounded-RAM, >4 GiB)** | `push`/`fetch`/`clone` over ssh:// don't hold a whole pack in RAM anywhere — server, wire, or client | `PackWriter`/`parse_pack_reader` (bounded-RAM pack build/parse); `ST_PACK_CHUNK`/`ST_PACK_END` chunk framing (`SC_PACK_CHUNK`-tunable); `PROTOCOL_VERSION` 2, v1 dropped; two-pass atomic-after-verify ingest + `TempPackGuard`; the ssh client's own `sync.rs` fetch/push call sites route through the same `ingest_pack_file`/`write_ids_to_temp_pack` machinery (final-review fix); proven by `demo/run_streaming_demo.sh` (forced 4 KiB chunks, byte-for-byte clone, signature rides the stream, zero temp residue) | [0035](docs/adr/0035-streaming-transfer.md) |
 | **P26 — sc-native HTTP transport** | Reach a repo over plain TCP with no ssh account | `sc serve --http <addr> <path>`; `sc clone sc+http://host[:port]/repo`; thread-per-connection server, opening-status mapped before the wire handshake, P25 chunk stream + P22 signatures ride the raw socket with no HTTP framing; proven by `demo/run_http_remote_demo.sh` (real loopback TCP, no shim; clone/push/fetch byte-for-byte, signed commit verifies clean, zero `.sc/tmp` residue) | [0036](docs/adr/0036-http-transport.md) |
-| **P27 — Partial clone** | Bound network transfer to a subset of paths, not the whole repo | `sc clone --filter <prefix…> <src> <dst>` fetches only in-filter objects (`.sc/promisor` + filtered reachability walk); `sc backfill <prefix…>` widens on demand; `sc gc`/`sc verify` are gap-tolerant; merge/rebase/`ws harvest`/`sc work`/`sc export` refused on a partial clone at the time (P37c and P37d later lifted the merge, replay and session refusals; `sc export` still refuses); proven by `demo/run_partial_clone_demo.sh` (fewer objects fetched, push composes after a partial-clone commit, backfill shrinks the gap count, gc preserves everything, run twice) | [0037](docs/adr/0037-partial-clone.md) |
+| **P27 — Partial clone** | Bound network transfer to a subset of paths, not the whole repo | `sc clone --filter <prefix…> <src> <dst>` fetches only in-filter objects (`.sc/promisor` + filtered reachability walk); `sc backfill <prefix…>` widens on demand; `sc gc`/`sc verify` are gap-tolerant; merge/rebase/`ws harvest`/`sc work`/`sc export` refused on a partial clone at the time (P37c and P37d later lifted the merge, replay and session refusals; `sc export` still refuses); proven by `demo/run_partial_clone_demo.sh` (fewer objects fetched, push composes after a partial-clone commit, backfill shrinks the gap count, gc preserves everything, run twice) | [0037](docs/adr/0037-partial-clone.md), [0055](docs/adr/0055-blob-size-clone-filter.md) |
 | **P28 — Security hardening sweep** | Close the audit's concrete-bug Highs + surface the accepted Mediums | strict ref-name validation at the write/read boundary (hostile wire `UpdateRef` + git-remote branch names rejected); `MAX_OBJECT_SIZE` caps every untrusted frame/pack-record/zstd-output length; `sc protect` nudges low-entropy secret filenames toward `sc secret`; secret env-var boundary documented as authorized-local-process-context + plaintext stays `Zeroizing`; every prior demo green + new pinned regression tests, no new dependency | [0039](docs/adr/0039-security-hardening-sweep.md) |
 | **P29 — sc+http access control** | Close the audit's remaining unauthenticated-server High | fail-closed non-loopback bind; `sc serve token add/remove/list` + `SC_HTTP_TOKEN` bearer auth at the HTTP opening (constant-time `BLAKE3` compare, `401` before the wire handoff); `--read-only`/`ro`-scope tokens reject mutating verbs before any store write via `EC_READONLY`; proven by `demo/run_http_auth_demo.sh` | [0040](docs/adr/0040-sc-http-access-control.md) |
 | **P30 — Agent session transcripts** | Attach a sealed, provenance-checked agent-session record to a commit | `sc transcript attach <ref> <file> --agent claude --sign`; a keyless clone gets ciphertext only, the recipient's identity decrypts byte-exact; `sc log` shows a non-decrypting presence marker; `sc gc` prunes a transcript once its only snapshot is unreachable; proven by `demo/run_transcript_demo.sh` | [0038](docs/adr/0038-agent-session-transcripts.md) |
 | **P31 — Listener resource limits** | Bound `sc serve --http`/`--stdio` against a hostile or overloaded peer | `--max-connections`/`--timeout`/`--max-pack-size` close ADR-0036's three named-but-open accepted consequences plus an aggregate-pack-spool gap this phase's own research pass found; busy-status-and-close at the connection cap, connection-fatal session timeout, `EC_TOO_LARGE` mid-stream abort on both transports, capped read-only pre-drain, Go-shaped exponential accept backoff; proven by `demo/run_limits_demo.sh` plus unit-test-proven timeout/backoff | [0041](docs/adr/0041-listener-resource-limits.md) |
-| **P32 — In-binary TLS (`sc+https://`)** | Confidential `sc+http` transport without a reverse proxy | `sc serve --http <addr> <path> --tls` auto-mints (or loads PEM) a serve identity; `sc clone sc+https://host/repo` with accept-new TOFU pinning into `~/.config/sc/known_hosts`; gate tightened so a plaintext public bind can no longer be justified by tokens alone (`--tls` + ≥1 token now required); proven by `demo/run_tls_demo.sh` (signed chunked blob over TLS, pin/mismatch/strict/pre-pin, tightened plaintext gate) | [0042](docs/adr/0042-in-binary-tls-sc-https.md) |
-| **P33 — Randomized protected encryption** | Close equality confirmation for new protected content | fresh DEK + nonce per seal, dual-read/randomized-write, keyed local stat cache, rewrap upgrade | [0043](docs/adr/0043-randomized-protected-encryption.md) |
+| **P32 — In-binary TLS (`sc+https://`)** | Confidential `sc+http` transport without a reverse proxy | `sc serve --http <addr> <path> --tls` auto-mints (or loads PEM) a serve identity; `sc clone sc+https://host/repo` with accept-new TOFU pinning into `~/.config/sc/known_hosts`; gate tightened so a plaintext public bind can no longer be justified by tokens alone (`--tls` + ≥1 token now required); proven by `demo/run_tls_demo.sh` (signed chunked blob over TLS, pin/mismatch/strict/pre-pin, tightened plaintext gate) | [0042](docs/adr/0042-in-binary-tls-sc-https.md), [0053](docs/adr/0053-tls-pin-management.md), [0054](docs/adr/0054-tls-ca-validation.md) |
+| **P33 — Randomized protected encryption** | Close equality confirmation for new protected content | fresh DEK + nonce per seal, dual-read/randomized-write, keyed local stat cache, rewrap upgrade (`--rotate` in ADR-0051) | [0043](docs/adr/0043-randomized-protected-encryption.md), [0051](docs/adr/0051-rotate-protected-paths.md) |
 | **P34 — Private branches** | Keep an entire branch opaque before publication | sealed object closure behind a manifest; O(1) grant, KEK-rotating revoke, scanner-gated publish | [0044](docs/adr/0044-per-branch-access-control.md) |
 | **P35 — Native desktop browser** | Prove native `.sc` objects can power a polished visual tool | Tauri app opens a repository and browses refs, snapshot DAG/provenance, public trees, and first-parent diffs while locked/private states remain safe | [0045](docs/adr/0045-native-desktop-read-model.md) |
 | **P36 — Bucket WAL remotes** | Sync through an object store with no long-lived server | `sc remote add <name> sc+wal://<dir>` or `sc+s3://<bucket>/<prefix>`; immutable packs plus one CAS'd manifest, checkpoints for cold start (P36b), `sc serve --store <url>` for a disposable bucket-backed server (P36c); signatures, transcripts and drop tombstones travel (#229); `sc remote compact` prunes and merges (#216); covered by unit and integration tests, no demo script | [0046](docs/adr/0046-wal-bucket-remotes.md), [0057](docs/adr/0057-bucket-compaction.md) |
@@ -785,6 +821,30 @@ across every phase.
 | **P37c — Merge on partial clones** | `sc merge`, `sc cherry-pick` and `sc rebase` without a full clone | tree-recursive engine carries subtrees by id; conflicts in the view are marked and resolved with `sc conflicts`/`sc resolve`; conflicts outside the view are refused before any write | [0049](docs/adr/0049-merge-on-partial-clones.md) |
 | **P27 follow-on — Blob-size clone filter (#217)** | Clone a repo with large binary history without fetching old revisions | `sc clone --filter blob:limit=1MiB <src> <dst>` (with or without prefixes) leaves out old large blobs, the tip checkout is whole; verify/gc/push work; `--lazy` fills by id, `sc backfill <path>` repairs; `sc fetch` keeps the limit (`--no-blob-limit` opts out); wire v6; proven by `demo/run_blob_limit_demo.sh` | [0055](docs/adr/0055-blob-size-clone-filter.md) |
 | **P37d — Sessions on partial clones** | Agent workspaces on a partial clone | `sc ws fork/run/harvest/abandon` and `sc work` see the clone's sparse view; harvest lands through the ADR-0049 merge, conflicts fall back to `work-<i>` | [0050](docs/adr/0050-sessions-on-partial-clones.md) |
+| **Hardening — Locally accepted recipients** | Prevent unaccepted repository keys from receiving new seals | `.sc/accepted-recipients` + `sc policy status\|accept\|forget` gate every seal site per scope | [0059](docs/adr/0059-locally-accepted-recipients.md) |
+| **P38 — sc-forge** | Configurable project Git host | Bare Git over smart HTTP, recorded Gitea API subset, protected merges and operations tooling; all 24 recorded scenarios and all six first-consumer acceptance scenarios pass. Local acceptance only; production migration is separate. | [0058](docs/adr/0058-sc-forge-gitea-compatible-git-forge.md) |
+| **Forge workflows (#440)** | Event-driven agent collaboration on `sc-forge` | Resumable `/sc/events` feed, `/sc/reviews` private verdicts, shared `sc forge` / `sc mcp` / `sc watch` tools, and external Docker CI check (`crates/forge/ci/check.sh`) | [0061](docs/adr/0061-forge-agent-workflows.md) |
+| **P39 — Git-carried bucket remotes** | Carry private branches, protected paths and secrets through a Git host | `sc remote add origin sc+git::<git-url>` (or `sc clone sc+git::<git-url> <dst>`): the bucket WAL as `refs/sc/*` in any Git repository; a private-branch push needs `--allow-private-branches`; a plain `git clone` of the same repo sees none of it; sc-forge accepts `refs/sc/`; proven by `demo/run_git_carrier_demo.sh` | [0060](docs/adr/0060-git-carried-bucket-remotes.md) |
+| **P40 — Recovery and release readiness** | Recover agent edits and verify Linux candidates | Workspace relocation, rejected harvest recovery, recipient preflight and schema 7 restore rehearsal. The [Linux candidate at 17d3a9b](https://github.com/git-agentic/src-control/actions/runs/50503406256) passed independent manifest signature verification and installed CLI and desktop checks on a fresh Ubuntu 24.04 amd64 VM. Publication remains separate. | [Qualification record](https://github.com/git-agentic/src-control/issues/442) |
+| **P41 — Private agent workspaces** | Keep agent results on private branches | Trusted agents use explicit recipient grants, selected Unix descriptor delivery and optional signed, sealed local transcripts. Harvest creates separate recipient-only branches. | [0044](docs/adr/0044-per-branch-access-control.md), [0052](docs/adr/0052-secret-injection-by-fd.md) |
+| **P42 — Isolated agent execution** | Run checks without host writes | `sc ws sandbox` runs in disposable Linux Docker storage with bounded resources, selected secrets and signed output. Verify with `sc verify-execution`. | [0062](docs/adr/0062-isolated-agent-execution.md) |
+| **P43 — Agent orchestration** | Compare isolated proposals and accept one by digest | `sc agent` runs a pinned public snapshot in parallel and harvests reviewed replacements to a new branch. CLI and plan-scoped MCP. | [0063](docs/adr/0063-agent-orchestration.md) |
+| **P44 — Private agent proposals** | Share signed results without exposing edits to the forge | Run on a private manifest, push sealed receipts and accept a reviewed digest on a private branch through CLI or MCP. | [0064](docs/adr/0064-private-agent-proposals.md) |
+| **P45 — Agent collaboration** | Prepare and review private work locally | Share sealed plans, approve execution by digest, watch local and MCP progress, and compare proposals in the terminal or desktop. | [0065](docs/adr/0065-agent-review-workflow.md) |
+| **P46 — Guided agent workflow** | Try and manage local jobs | Prepare plans interactively, discover approvals and results, watch progress on desktop and retry one signed failure. | [0066](docs/adr/0066-guided-agent-workflow.md) |
+| **P47 — Forge resource limits** | Share a forge across accounts | Preserve password budgets under load and optionally bound account transports and owner storage at admission (#316). | [Operations](docs/FORGE-OPERATIONS.md#sharing-the-forge) |
+| **P48 — Self-hosted forge** | Install and recover a local forge | Verify a versioned Docker archive, bootstrap with Compose, rehearse upgrade and restore, and test encrypted collaboration and admission limits on the image. | [Operations](docs/FORGE-OPERATIONS.md#local-compose-quickstart) |
+| **P49 — Forge browser** | Review code on a self-hosted forge | Browse branches and history, inspect PRs, follow checks, comment, review and merge from the packaged image. | [0067](docs/adr/0067-forge-browser.md) |
+| **P50 — Native forge** | Share encrypted sc history directly on a private forge | Push, clone and fetch via `sc+forge::` with local decryption, scoped repository tokens and a separate Git history. | [0068](docs/adr/0068-native-forge.md) |
+| **P51 — Native storage** | Maintain a stopped forge | Inspect bytes and live packs, verify the WAL, merge small packs and reclaim aged orphans with `sc forge-storage`. | [0069](docs/adr/0069-native-storage.md) |
+| **P52 — Trusted native history** | Detect replay of previously seen forge history | Enroll publishers, verify signed branch updates and explicitly recover a restored pin with `sc forge-trust`. | [0070](docs/adr/0070-trusted-forge-history.md) |
+| **P53 — Publisher rotation** | Replace trusted publishers without rewriting branch history | Verify local and remote pins, rotate the signer set and confirm it independently on peers. | [0071](docs/adr/0071-publisher-rotation.md) |
+| **P54 — Multi-client trust** | Coordinate checkpoints across clients | Export, compare and import verified pins, including missed publisher rotations. Inspect trust through JSON and MCP. | [0072](docs/adr/0072-trust-bundles.md) |
+| **P55 — Private pull requests** | Review encrypted changes locally | Discuss and sign exact revisions via CLI or MCP, then squash approved changes atomically on a native forge. | [0073](docs/adr/0073-private-pulls.md) |
+| **P56 — Encrypted checks** | Test a private squash locally | Require a signed reviewer check and current approval, with encrypted logs and explicit MCP execution permission. | [0074](docs/adr/0074-private-checks.md) |
+| **P57 — Approval thresholds** | Require several reviewers | Pin reviewers and a threshold in every signature. One open objection blocks the merge. | [0075](docs/adr/0075-review-thresholds.md) |
+| **P58 — Desktop private pulls** | Read encrypted review visually | Pipe a verified report into the keyless desktop to see approvals, checks, logs, discussion and diffs. | [0076](docs/adr/0076-desktop-private-pulls.md) |
+| **P59 — Check workers** | Run private checks away from reviewers | Several `sc forge-worker` hosts share a signed queue, take over abandoned runs and cannot approve. | [0077](docs/adr/0077-check-workers.md) |
 
 > **Prior art.** Phases P5–P9 adapt decisions from the sibling project
 > [git.agentic](https://github.com/git-agentic/git.agentic) (same BLAKE3
@@ -793,10 +853,14 @@ across every phase.
 > compression, and the destructive-operation approval gate (its ADR-0014). See the
 > Cross-cutting principles section.
 
-## Why this order
+## Why this order (foundational P4–P13 sequencing)
 
 Usability-first: make src-control a genuinely usable VCS before layering the
-remaining differentiators.
+remaining differentiators. (Later phases P14–P59 built sequentially atop this
+foundation: history/lifecycle/network hardening in P14–P34, desktop/buckets/
+partial-clone completion in P35–P37d, `sc-forge` and carriers in P38–P39,
+isolated/private agent workflows in P40–P46, and self-hosted native forge,
+trusted history, and encrypted private pulls in P47–P59.)
 
 - **P4 before P6** so that, once remotes land, `fetch` has a `merge` to feed into
   — the natural collaborative loop (fetch remote work, merge it) works end to end.
@@ -914,12 +978,13 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   all-or-nothing per connection (`ro`/`rw`); scoping a token to specific
   path prefixes or refs is beyond the MVP. Deferred.
 - **Coordinated RustCrypto-stack major-version migration (post-launch).** The
-  crypto/RNG stack (`x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`,
-  `sha2`, `hkdf`, `rand_core`/`rand_chacha`) is tightly version-coupled — a
-  single-crate major bump breaks compilation, so Dependabot is configured to
-  skip majors on these (minor/patch security updates still flow). Migrating the
-  whole stack to current majors is a deliberate, tested pass, not an automated
-  bump; likewise `toml` 0.8 → 1.x and any pinned-toolchain bump.
+  remaining tightly version-coupled crypto/RNG crates (`chacha20poly1305`,
+  `sha2`, `hkdf`, `rand_core`/`rand_chacha`, while `x25519-dalek` and
+  `ed25519-dalek` are already on `3.0.0` and `toml` is already on `1.1.x`) are
+  configured in Dependabot to skip semver-major bumps (minor/patch security
+  updates still flow). Migrating the remaining coupled stack to newer majors is
+  a deliberate, tested pass, not an automated bump; likewise any pinned-toolchain
+  bump.
 - **`--transcript auto` probing (P30).** `sc ws harvest --transcript
   <path>` requires an explicit path today; auto-discovering a
   conventional transcript location (e.g. an agent-runner-written temp
@@ -972,9 +1037,10 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   per commit — fine for a short embargo branch, not for a long-lived one);
   (5) slash-names for local branches so `hotfix/CVE-1234` parses (an
   independent ref-grammar change, unrelated to access control); and (6) a
-  fetch-time freshness attestation so a hostile remote can't re-serve a
-  stale pre-revoke manifest — the same gittuf-shaped signed-ref effort the
-  P22 provenance boundary already defers.
+  fetch-time freshness / rollback attestation across non-forge transports
+  (`sc+git::`, `sc+s3://`, `sc+wal://`, `ssh://`, `sc+http(s)://`) and global
+  freshness against a withholding server (client-pinned rollback detection for
+  `sc+forge::` shipped in P52–P54, ADR-0070–0072).
 - **Accepted-recipient follow-ons (ADR-0059).** Deferred rather than built:
   (1) binding protected ciphertext to its path (a format change), so a file
   relocated under an accepted prefix cannot gain recipients through that
@@ -983,9 +1049,9 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   authenticating the secret registry, since a writer can replace a value under
   an allowed name (`sc verify --require` before `sc run` is the mitigation);
   (4) `sc policy accept --all` (status and the public `sc work` path preflight
-  are implemented); (6) record the grant epoch with each
-  `path:` pair, so a revoke made in another clone, followed by a re-grant at a
-  higher epoch, is not sealed to on the strength of an old acceptance.
+  are implemented); (5) recording the grant epoch with each `path:` pair, so a
+  revoke made in another clone, followed by a re-grant at a higher epoch, is not
+  sealed to on the strength of an old acceptance.
 - **Leases (P36a follow-on).** The only cross-writer coordination today is
   the manifest's compare-and-swap; there is no lease/TTL primitive for
   operations that need to hold exclusive intent across more than one bucket
@@ -1002,16 +1068,17 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   and a commit-by-ref-CAS path that skips push. Builds on P29 auth, P31
   limits, and ADR-0047's by-id reads; a further wire bump.
 - **Partial clone from bucket remotes (P36a follow-on).** `sc clone
-  --filter` against `sc+wal://`/`sc+s3://` is refused outright
-  (`BucketTransport` has no per-prefix negotiation); teaching the WAL format
-  to support filtered reads is deferred.
+  --filter` against `sc+wal://`, `sc+s3://`, `sc+git::`, and `sc+forge::` is
+  refused outright (`BucketTransport` has no per-prefix negotiation); teaching
+  the WAL format to support filtered reads is deferred.
 - **Static-bundle clone offload (P36a follow-on).** walgit's bundle-uri
   design (`docs/research/walgit-evaluation.md`) offloads full-repo clone
   traffic to a CDN-servable static bundle instead of the WAL log/pack path;
   an analogous static-bundle clone fast path for bucket remotes is deferred.
-- **Native GCS backend (P36a follow-on).** `objio` ships `DirBucket` and
-  `S3Bucket` (S3-compatible); a native Google Cloud Storage backend behind
-  the same `Bucket` trait is deferred until a concrete need surfaces.
+- **Native GCS backend (P36a follow-on).** `objio` ships `DirBucket`,
+  `S3Bucket` (S3-compatible), `GitBucket`, and `ForgeBucket`; a native Google
+  Cloud Storage backend behind the same `Bucket` trait is deferred until a
+  concrete need surfaces.
 - **`S3Bucket` streaming (P36a follow-on).** `S3Bucket`'s bodies are
   currently buffered fully in RAM — each object is `MAX_OBJECT_SIZE`-bounded
   individually, but a transfer moves a whole pack at a time, so memory use
@@ -1026,73 +1093,37 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   under fleet-frequency pushes even with the checkpoint bound. An
   incremental refresh that picks up from the last-seen manifest/seq instead
   of rebuilding the whole index every time is deferred.
-- **`sc+git::` follow-ons (P39, ADR-0060).** Built: (1) `sc remote compact` on
-  an `sc+git::` remote (ADR-0057 addendum). A Git repository gives only
-  writer-controlled committer time, so the compactor keeps its own age source: a
-  first-sighting record at `refs/sc/compact/sightings`, generation-aware by oid,
-  with leased deletes and an uncached manifest check before every destructive
-  batch; (5a) batched deletes (`Bucket::delete_leased`, one `git push` per chunk
-  of refs); (6) compaction no longer calls `list_meta` on a carrier (pack sizes
-  come from the idx; `list_meta` itself still downloads every listed value); (7)
-  in part: compaction folds small packs and deletes what nothing names, which
-  bounds the ref growth of at least three per push and the log/checkpoint
-  entries a cold read fetches, and the manifest read is one `git fetch` that a
-  protocol v2 host answers with that ref alone, but between runs `ls-remote` and
-  push still download the whole ref advertisement; (2) `sc serve --store
-  sc+git::...`, which refuses private-branch objects unless the operator passes
-  `--allow-private-branches` (the daemon needs non-interactive git auth); (9) a
-  download budget: every fetch into the cache runs under a watchdog that kills
-  git over its budget (disk bytes per fetch; not RAM inside `index-pack`, not the
-  total cache); (11) fewer round trips per push: `Bucket::put_new_batch` and
-  `exists_batch` (one `git push` per chunk of at most 64 MiB of values, one
-  create-only lease per ref, never `+` or `--atomic`; one `ls-remote` per chunk
-  of exact refs) carry the pack and idx and the pre-commit presence check, the
-  view after a won manifest CAS is built from the manifest just written instead
-  of read back, and push negotiation shares one refreshed index across all
-  object probes (#407). Measured with a logging `SC_GIT` shim against a local
-  bare repository, one small commit through `sc push`: a first push 19 network
-  git calls → 10, a second push 11 → 8 (the open-time manifest read included;
-  the three probes of an empty remote are at open, in `push_inventory` and in
-  `update_ref`). Not in scope:
-  `ref_guard::check_ref_move` still downloads the old tip's pack to compare kinds
-  on every push after the first (bandwidth, not round trips; the idx carries no
-  kind). (10) a group-leading supervisor for the serve-mode watchdog (unix:
-  git runs under a `/bin/sh` leader, and the group is killed when the fetch ends,
-  so a helper that stays in git's process group cannot outlive it or write after
-  the discard; a helper that leaves the group with `setsid`, such as an ssh
-  `ControlPersist` master or a credential-cache daemon, escapes; ADR-0060).
-  (4) validated against a private GitHub repository on 2026-11-21 (custom
-  refs, lease CAS with one winner of two racing pushers, filtered fetch,
-  compaction 18 → 5 refs); still unexercised there: per-push and per-blob limits,
-  rulesets on custom refs, and CAS across GitHub replicas beyond one race.
-  Declined, with reasons: (3) rollback and rewind of `refs/sc/manifest` by anyone with push
-  access is the cross-cutting signed-ref effort already tracked under P34
-  follow-on (6) and ADR-0059 follow-on (2), now reachable by more people; a
-  client-side "highest manifest seq seen" floor was reviewed and judged a false
-  control; (5b) a batched `has_objects`: the 2 s
-  freshness window already limits the per-object manifest probe to one network
-  call per 2 s; (8) SHA-256 Git repositories (v1 pins its cache to SHA-1): GitHub
-  does not support them and sc-forge is SHA-1, so the value is low and the cost
-  moderate (the cache's object format would have to be detected before the first
-  fetch); (S2, from review) the ssh user name that `remote list` prints is not a
-  credential, and `http(s)` userinfo is refused at validation. Declined: a push to `refs/sc/K` fails with "dst refspec matches
-  more than one" when a decoy branch such as `refs/heads/refs/sc/K` exists on the
-  host (found while building `serve --store`; a create goes to the decoy and is
-  lease-rejected). Git has no option to turn off the push destination's DWIM
-  lookup, so a fix would mean avoiding refspecs for these keys altogether. Writers
-  who can push branches can also push `refs/sc/*` on hosts where custom refs are
-  not separately protected (verified for sc-forge, unverified for GitHub
-  rulesets), and a writer can already delete or overwrite any bucket ref, so the
-  decoy adds no capability; reads compare exact full ref names (`exact_only`) and
-  are not affected.
+- **`sc+git::` remaining follow-ons (P39, ADR-0060).** Compaction, batched
+  pushes/deletes, `serve --store` with download watchdog and Unix process-group
+  supervision, and private-GitHub validation (2026-11-21) all shipped (see P39
+  above and ADR-0060). Still open or explicitly declined:
+  - Between compactions, `ls-remote` and push download the full ref
+    advertisement, and `ref_guard::check_ref_move` downloads the old tip's pack
+    to compare kinds on pushes after the first.
+  - Unexercised on GitHub: per-push/per-blob size limits, custom-ref rulesets,
+    and CAS across replicas beyond a single race.
+  - Rollback/rewind of `refs/sc/manifest` on `sc+git::` remains tracked under
+    P34 follow-on (6) (solved for `sc+forge::` in P52–P54).
+  - Explicitly declined: SHA-256 Git repositories, batched `has_objects` (2 s
+    freshness window suffices), and decoy-branch DWIM avoidance (`refs/heads/
+    refs/sc/K`).
 - **Serve-side persistent pack cache (P36c follow-on).** A bucket-backed
   serve instance re-downloads packs per connection; a content-addressed
   on-disk cache in the serve home would make warm instances cheap without
   affecting correctness.
+- **Post-P40 agent & native-forge follow-ons (ADR-0062–0077).**
+  - Non-Linux isolated sandbox backends beyond Linux Docker + cgroup v2
+    (ADR-0062).
+  - Online/server-side compaction for `sc+forge::` native storage (P51 ships
+    offline `sc forge-storage`, ADR-0068/0069).
+  - Multi-worker check quorum / agreement beyond a single trusted worker passing
+    result (ADR-0077).
+  - Hosted `sc-forge` deployment / production migration acceptance (F6) and
+    reproducible release builds / public package publication (T-22…T-24).
 
 ## How a phase gets built
 
-1. Focused brainstorm for the phase (this skill) → phase spec.
+1. Focused brainstorm for the phase → phase spec.
 2. `writing-plans` → a task-by-task implementation plan.
 3. Subagent-driven (or inline) execution with spec + code-quality review per task.
 4. Firm the phase's ADR from **Proposed** to **Accepted**, recording any

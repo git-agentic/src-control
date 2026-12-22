@@ -26,15 +26,25 @@ it are consolidated in [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md). In brief:
   tokens (which can carry an expiry and be rotated) cross the wire in the
   clear — use it only on loopback or behind the documented stream-mode proxy
   setup; prefer `sc+https://` for any public bind.
-- **Bucket remotes (`sc+wal://`, `sc+s3://`) put the bucket's ACL on the
-  perimeter.** Public content sits in the bucket as plaintext at rest and a
-  writer with raw bucket access can move refs outside the `sc` client; sealed
-  content stays ciphertext. `sc remote compact` deletes bucket objects, so it
-  needs list and delete rights, which belong to a dedicated compaction identity;
-  ordinary pushers and `sc serve --store` instances should not hold delete
-  rights. A bucket cannot judge a transcript drop tombstone, so
-  it serves a dropped transcript's body next to the tombstone; the receiver
-  honors the drop only for a signer in its `[signers] trusted` list.
+- **Bucket remotes (`sc+wal://`, `sc+s3://`, `sc+git::`, `sc+forge::`) put the
+  storage ACL on the perimeter.** Public content sits in the store as plaintext
+  at rest and anyone with write access to the backing store can move refs
+  outside `sc` (client-pinned rollback detection for `sc+forge::` requires
+  enrolling `sc forge-trust`, ADR-0070–0072); sealed content stays ciphertext.
+  `sc remote compact` deletes bucket objects (and `sc forge-storage` compacts a
+  stopped `sc-forge` native store offline), so delete rights belong only to a
+  dedicated maintenance role — except on `sc+git::`, where every Git pusher
+  holds delete rights and deleting a ref is not erasure. A bucket cannot judge
+  a transcript drop tombstone, so it serves a dropped transcript's body next to
+  the tombstone; the receiver honors the drop only for a signer in its
+  `[signers] trusted` list.
+- **`sc-forge`, private pulls, and isolated checks:** `sc-forge` stores user
+  accounts, emails, Argon2id password hashes, token hashes, and ordinary Git
+  repositories in SQLite + bare Git; native private pulls, encrypted checks,
+  and worker runs keep decryption and verification on clients, while the forge
+  still observes encrypted branch/journal metadata. Disposable Docker checks
+  (`sc ws sandbox`, `sc agent`, `private_check`, `sc forge-worker`, `check.sh`)
+  trust the local Docker daemon and pinned container image.
 - Committed secrets injected by `sc run` live in an **authorized local process
   context, not strong isolation** — same-user processes can observe the child
   environment. `sc run --secrets-fd N` (unix only; other platforms refuse it) keeps them
@@ -51,13 +61,14 @@ it are consolidated in [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md). In brief:
 
 ## Supported Versions
 
-The repository is pre-release. Only `main` receives security fixes today; a
-supported-release table will appear once a tagged `0.x`/`1.0` line exists.
+The project is pre-1.0. Tagged `0.x` developer previews (`v0.1.0`–`v0.14.0`)
+are cut from `main`, but only `main` (and the next preview cut from it)
+receives security fixes — older `0.x` tags do not receive backports.
 
 | Version | Supported          |
 | ------- | ------------------ |
 | `main`  | :white_check_mark: |
-| tagged  | not yet cut        |
+| `0.x` tags (up to `v0.14.0`) | :x: (no backports; upgrade to latest / `main`) |
 
 ## Reporting a Vulnerability
 

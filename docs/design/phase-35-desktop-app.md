@@ -19,24 +19,28 @@ apps/desktop/
 ├── src/                       TypeScript/React presentation
 │   ├── api.ts                 typed IPC wrappers
 │   ├── model.ts               renderer-side DTO declarations
-│   ├── app/                   selection and loading state
-│   └── components/            refs, DAG, inspector, tree, file/diff views
+│   ├── App.tsx                repository browser selection and loading state
+│   └── components/            tree, file/diff views, plus piped viewers
+│                              (AgentWatch, AgentReview, PrivatePulls)
 └── src-tauri/
-    ├── src/commands.rs        narrow Tauri commands
+    ├── src/commands.rs        narrow Tauri commands & stdin pipe-mode dispatch
     └── src/read_model.rs      native repository read-model adapter
 ```
 
-The adapter opens the repository only for the duration of a query. This reuses
-the existing `Repo` lock and avoids inventing a second concurrency contract.
-Phase 35 never moves a ref or writes an object.
+The adapter opens the repository only for the duration of a query via
+`Layout::discover` and `scl_repo::Inspection::query` (added in #400, sharing
+read-only advisory locks `inspection.lock` and `index.lock` with
+`Store::open_existing` so read-only repositories open cleanly without a
+writable `.sc/lock`). The desktop never moves a ref or writes an object.
 
 ## Typed IPC boundary
 
-The renderer can invoke only five repository operations:
+In default repository-browser mode, the renderer can invoke `agent_input`
+(mode dispatch, returning `browser`) plus five repository operations:
 
 - `choose_repository()` opens a native directory chooser, validates the chosen
-  directory through `Repo::open`, stores the canonical repository root in Rust
-  state, and returns `RepositoryOverview`.
+  directory through `Layout::discover` and `Inspection::query`, stores the
+  canonical repository root in Rust state, and returns `RepositoryOverview`.
 - `select_reference(reference_id)` returns the selected public ref's reachable
   snapshot history, or an explicit opaque private-branch result.
 - `snapshot_details(snapshot_id)` returns metadata-only tree entries and changed
@@ -46,6 +50,12 @@ The renderer can invoke only five repository operations:
 - `compare_first_parent(snapshot_id, path)` lazily returns one public file change
   against the first parent; a root snapshot compares against an empty tree.
 
+In stdin-piped viewer modes (`--agent-watch`, `--agent-review`,
+`--private-pulls`; ADR-0065, ADR-0066, ADR-0076), the backend launches an
+incognito WebView, refuses dev mode and TTY stdin, and registers **only**
+`agent_input` (neither the five repository commands nor `tauri-plugin-dialog`
+are registered).
+
 Repository paths never enter ordinary IPC calls. Snapshot ids and file paths are
 validated against native reachable objects before use. There is no arbitrary
 filesystem, shell, URL, or process command.
@@ -53,10 +63,10 @@ filesystem, shell, URL, or process command.
 The DTOs use tagged unions for every confidentiality-sensitive state:
 
 ```text
-ReferenceAccess = public | private_opaque
-TreeState       = public_available | protected_locked | unavailable
-ContentState    = text | binary | too_large | protected_locked | unavailable
-SignatureState  = trusted | untrusted | invalid | unsigned
+ReferenceAccess                   = public | private_opaque
+ContentState (TS: TreeContentState) = public_available | protected_locked | unavailable
+ContentView                       = text | binary | too_large | protected_locked | unavailable
+SignatureView                     = trusted | untrusted | invalid | unsigned
 ```
 
 Ciphertext bytes have no field in the public DTO schema. Transcript bodies and
@@ -64,18 +74,20 @@ private keys likewise have no DTO representation.
 
 ## Repository read model
 
-The adapter reads refs with `scl_repo::refs`, snapshots and objects through the
-repository's native `Store`, tree entries through the canonical tree walker, and
-signature/transcript metadata through `Repo` APIs. It walks all snapshot parents
-for the DAG, not only the first-parent `sc log` view.
+The adapter reads refs with `scl_repo::refs`, snapshots and objects through
+`Inspection::query` (`Store::open_existing`), tree entries through the canonical
+tree walker, and signature/transcript metadata through `scl_repo` read-only
+inspection APIs. It walks all snapshot parents for the DAG, not only the
+first-parent `sc log` view.
 
 The renderer receives presentation-ready, immutable records:
 
 - local and remote-tracking refs, current-ref marker, tip id, and access state;
 - DAG nodes with all parent ids, author, timestamp, message, merge marker,
-  signature status, transcript count, and ref labels;
-- a hierarchical public tree containing path, mode, and a metadata-only access
-  state (public-available, locked, or unavailable);
+  signature status, transcript count, secret count (`secret_count`), and ref
+  labels;
+- a hierarchical public tree containing path, mode, optional byte `size`, and a
+  metadata-only access state (public-available, locked, or unavailable);
 - metadata-only first-parent changes classified as added, modified, deleted, or
   protected, with content fetched only for the selected path;
 - file content classified as UTF-8 text, binary, too large for the renderer,
@@ -134,4 +146,6 @@ typed API boundary.
 
 There is no commit, amend, merge, rebase, switch, identity import, decryption,
 private-branch membership operation, terminal, hosting integration, or updater.
-Those require separate mutation and authorization designs.
+Post-Phase-35 additions (`--agent-watch`, `--agent-review`, `--private-pulls`)
+extend the app strictly with incognito read-only stdin viewers; all mutations
+and cryptographic operations remain in the CLI.
