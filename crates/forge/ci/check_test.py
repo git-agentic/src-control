@@ -55,6 +55,8 @@ time.sleep(20)
         assert result.returncode == 1, result.stderr
         assert len(result.stdout) == 1048576
         assert b"exceeded" in result.stderr
+        if stalled:
+            assert b"could not confirm removal of container fixture" in result.stderr
         assert '"state":"error"' in status_file.read_text()
     status_file.write_text("")
     # Deliberately leave stdout unread, so the limiter blocks on its consumer.

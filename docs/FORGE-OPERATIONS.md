@@ -410,6 +410,7 @@ The Docker logging driver
 is disabled, so the daemon does not retain a second copy of job output.
 Output forwarding has a 610-second deadline, including blocked output consumers.
 Each container removal is limited to five seconds plus a two-second kill grace.
+Failed removal logs the container ID on stderr for operator reconciliation.
 Serialize controller attempts for the same commit and reconcile pending statuses
 before retrying, so an older attempt cannot overwrite the retry’s result.
 The controller posts pending and a final `sc/isolated` status. Reconcile

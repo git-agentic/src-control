@@ -18,7 +18,8 @@ timeout_cmd=$(command -v gtimeout || command -v timeout)
 tmp=$(mktemp -d)
 stop_container() {
     if [[ -s $tmp/cid ]]; then
-        "$timeout_cmd" -k 2s 5s docker rm -f "$(cat "$tmp/cid")" >/dev/null 2>&1 || true
+        "$timeout_cmd" -k 2s 5s docker rm -f "$(cat "$tmp/cid")" >/dev/null 2>&1 ||
+            echo "could not confirm removal of container $(cat "$tmp/cid")" >&2
     fi
 }
 cleanup() {
