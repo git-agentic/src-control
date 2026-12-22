@@ -306,20 +306,19 @@ impl Batch {
     }
 
     fn receipt(&self, index: usize, bundle: Option<&[String]>) -> Result<Option<Receipt>> {
-        let local;
-        let bytes = if self.plan.private.is_some() {
+        let receipt = if self.plan.private.is_some() {
             let Some(rows) = bundle else { return Ok(None) };
-            rows[index - 1].as_bytes()
+            let bytes = rows[index - 1].as_bytes();
+            ensure!(!bytes.is_empty(), "execution failed");
+            sandbox::parse_receipt(bytes)?
         } else {
             let path = self.dir.join(index.to_string());
             if !path.try_exists()? {
                 return Ok(None);
             }
-            local = fs::read(path)?;
-            &local
+            ensure!(path.metadata()?.len() != 0, "execution failed");
+            sandbox::read_receipt(&path)?
         };
-        ensure!(!bytes.is_empty(), "execution failed");
-        let receipt: Receipt = serde_json::from_slice(bytes)?;
         receipt.check(&self.plan.signer)?;
         ensure!(
             receipt.execution.batch == Some((self.id.clone(), index)),
