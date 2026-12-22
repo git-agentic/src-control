@@ -43,6 +43,8 @@ in-memory clones. The workspace implements the following capabilities.
    encrypted and let two people review, sign and merge locally. Optional
    [encrypted checks](docs/FORGE-OPERATIONS.md#encrypted-checks) run the proposed
    squash on the reviewer's machine and seal the result for both participants.
+   Teams can require [several approvals](docs/FORGE-OPERATIONS.md#approval-thresholds)
+   and hand checks to [separate workers](docs/FORGE-OPERATIONS.md#check-workers).
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run
    on a Linux Docker copy of a workspace with no external network, explicit
    secret grants and a signed receipt. Changes stay inside the container.

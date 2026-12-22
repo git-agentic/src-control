@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 
 const PREFIX: &str = "sc-pr-";
 const LIMIT: usize = 256;
+// All members can decrypt the pull, so keep the sealed audience small.
+const MEMBERS: usize = 16;
+// Bounds repeated claims for one reviewed pair. A new pair starts over.
+const WORKER_STARTS: usize = 10;
 
 fn invalid(reason: &str) -> Error {
     Error::InvalidArgument(format!("private pull: {reason}"))
@@ -35,10 +39,60 @@ struct Member {
 struct Policy {
     repository: String,
     author: Member,
-    reviewer: Member,
+    // Signatures cover this struct. Omit absent fields so older journals still verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer: Option<Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reviewers: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approvals: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    workers: Vec<Member>,
     // Pin the check in Open so older journals remain verifiable across policy changes.
     #[serde(default, skip_serializing)]
     check: Option<PrivateCheck>,
+}
+
+/// A participant's role and position in that role's list. Only list entries
+/// carry a position, which keeps single reviewer events unchanged.
+type Seat = (Role, Option<usize>);
+
+impl Policy {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let p: Policy =
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid review policy"))?;
+        require(
+            p.reviewer.is_some() == p.reviewers.is_empty()
+                && p.reviewer.is_some() == p.approvals.is_none(),
+            "set either reviewer, or reviewers with approvals",
+        )?;
+        require(
+            p.reviewer.is_some() || (1..=p.reviewers.len()).contains(&p.required()),
+            "approvals must be between 1 and the number of reviewers",
+        )?;
+        require(
+            p.workers.is_empty() || p.check.is_some(),
+            "workers need a check",
+        )?;
+        require(p.members().len() <= MEMBERS, "too many members")?;
+        Ok(p)
+    }
+
+    fn required(&self) -> usize {
+        self.approvals.unwrap_or(1)
+    }
+
+    fn members(&self) -> Vec<(Seat, &Member)> {
+        let mut out = vec![((Role::Author, None), &self.author)];
+        out.extend(self.reviewer.iter().map(|m| ((Role::Reviewer, None), m)));
+        for (role, list) in [
+            (Role::Reviewer, &self.reviewers),
+            (Role::Worker, &self.workers),
+        ] {
+            out.extend(list.iter().enumerate().map(|(i, m)| ((role, Some(i)), m)));
+        }
+        out
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +118,9 @@ type Runner<'a> = dyn Fn(&std::path::Path, &PrivateCheck) -> Result<CheckOutput>
 enum Role {
     Author,
     Reviewer,
+    Worker,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Open {
@@ -82,6 +137,9 @@ enum Action {
         exit: i32,
         output_hex: String,
         truncated: bool,
+        // Position of the worker's own start. One key can run several processes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<usize>,
     },
     Update,
     Comment {
@@ -99,6 +157,8 @@ enum Action {
 #[serde(deny_unknown_fields)]
 struct Event {
     role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<usize>,
     integrated: Option<String>,
     source_tip: String,
     target_tip: String,
@@ -121,9 +181,47 @@ fn digest(policy: &Policy, id: &str, prev: Option<ObjectId>, event: &Event) -> O
 struct Pull {
     events: Vec<Event>,
     state: &'static str,
-    verdict: Option<String>,
+    // Latest verdict per reviewer for the current pair.
+    verdicts: Vec<Option<String>>,
+    required: usize,
+    workers: bool,
+    starts: usize,
 }
 impl Pull {
+    fn new(policy: &Policy) -> Self {
+        Pull {
+            events: Vec::new(),
+            state: "open",
+            verdicts: vec![None; policy.reviewers.len().max(1)],
+            required: policy.required(),
+            workers: !policy.workers.is_empty(),
+            starts: 0,
+        }
+    }
+
+    // One open objection outweighs any number of approvals.
+    fn verdict(&self) -> Option<&'static str> {
+        let count = |v| {
+            self.verdicts
+                .iter()
+                .filter(|x| x.as_deref() == Some(v))
+                .count()
+        };
+        if count("request_changes") > 0 {
+            Some("request_changes")
+        } else {
+            (count("approve") >= self.required).then_some("approve")
+        }
+    }
+
+    fn mergeable(&self) -> Result<Option<ObjectId>> {
+        require(
+            self.verdict() == Some("approve"),
+            "enough current approvals and no change request required",
+        )?;
+        self.checked_tree()
+    }
+
     fn names(&self) -> (&str, &str, &str) {
         let Action::Open {
             source,
@@ -162,6 +260,15 @@ impl Pull {
         Some(("required", None))
     }
 
+    /// Position of the start still waiting for a result.
+    fn pending_start(&self) -> Option<usize> {
+        let i = self
+            .events
+            .iter()
+            .rposition(|e| !matches!(e.action, Action::Comment { .. } | Action::Verdict { .. }))?;
+        matches!(self.events[i].action, Action::CheckStarted).then_some(i)
+    }
+
     fn checked_tree(&self) -> Result<Option<ObjectId>> {
         match self.check() {
             None => Ok(None),
@@ -191,6 +298,12 @@ impl Pull {
             "closed or full journal",
         )?;
         let author = event.role == Role::Author;
+        let reviewer = event.role == Role::Reviewer;
+        let checker = if self.workers {
+            Role::Worker
+        } else {
+            Role::Reviewer
+        };
         let old = self.events.last();
         let same = old.is_some_and(|e| {
             e.source_tip == event.source_tip
@@ -222,6 +335,10 @@ impl Pull {
                     )?;
                 }
                 require(
+                    !self.workers || check.is_some(),
+                    "workers need a pinned check",
+                )?;
+                require(
                     author && old.is_none() && source != target && valid(title),
                     "invalid opening event",
                 )?;
@@ -232,20 +349,40 @@ impl Pull {
             }
             Action::CheckStarted => {
                 require(
-                    !author && same && self.policy().is_some() && self.events.len() + 2 < LIMIT,
-                    "configured reviewer check and space for result required",
+                    event.role == checker
+                        && same
+                        && self.policy().is_some()
+                        && self.events.len() + 2 < LIMIT,
+                    "configured checker and space for result required",
                 )?;
+                require(
+                    !self.workers || self.starts < WORKER_STARTS,
+                    "too many check attempts for these tips",
+                )?;
+                self.starts += 1;
             }
             Action::Check {
                 tree,
                 archive,
                 exit,
                 output_hex,
+                start: claimed,
                 ..
             } => {
+                // Discussion may continue while a worker runs. Journals without
+                // workers keep the stricter order that earlier clients enforce.
+                let start = self.pending_start();
                 require(
-                    !author && same && matches!(old.map(|e| &e.action), Some(Action::CheckStarted)),
-                    "expected reviewer check after start",
+                    same && start.is_some_and(|i| {
+                        let e = &self.events[i];
+                        (e.role, e.member) == (event.role, event.member)
+                            && if self.workers {
+                                *claimed == start
+                            } else {
+                                claimed.is_none() && i + 1 == self.events.len()
+                            }
+                    }),
+                    "expected a result from whoever started the check",
                 )?;
                 parse(tree)?;
                 parse(archive)?;
@@ -262,33 +399,44 @@ impl Pull {
                     author && old.is_some() && !same,
                     "author must select changed tips",
                 )?;
-                self.verdict = None;
+                self.verdicts.fill(None);
+                self.starts = 0;
             }
             Action::Close => {
                 require(author && same, "only author can close")?;
                 self.state = "closed";
             }
-            Action::Comment { text } => require(same && valid(text), "invalid comment")?,
+            Action::Comment { text } => require(
+                (author || reviewer) && same && valid(text),
+                "invalid comment",
+            )?,
             Action::Verdict { verdict } => {
                 require(
-                    !author && same && matches!(verdict.as_str(), "approve" | "request_changes"),
+                    reviewer && same && matches!(verdict.as_str(), "approve" | "request_changes"),
                     "expected reviewer verdict",
                 )?;
-                self.verdict = Some(verdict.clone());
+                *self
+                    .verdicts
+                    .get_mut(event.member.unwrap_or(0))
+                    .ok_or_else(|| invalid("unknown reviewer"))? = Some(verdict.clone());
             }
             Action::Merge { result } => {
-                require(
-                    author && same && self.verdict.as_deref() == Some("approve"),
-                    "author and current approval required",
-                )?;
-                self.checked_tree()?;
+                require(author && same, "only author can merge")?;
+                self.mergeable()?;
                 parse(result)?;
                 self.state = "merged";
             }
         }
+        // Discussion must not take the slot a running worker needs.
+        let discussing = matches!(
+            event.action,
+            Action::Comment { .. } | Action::Verdict { .. }
+        );
+        let reserved =
+            1 + usize::from(self.workers && discussing && self.pending_start().is_some());
         require(
-            self.events.len() + 1 < LIMIT || self.state != "open",
-            "last slot reserved for closing",
+            self.events.len() + reserved < LIMIT || self.state != "open",
+            "last slots reserved for a check result and closing",
         )?;
         parse(&event.source_tip)?;
         parse(&event.target_tip)?;
@@ -314,7 +462,10 @@ impl Pull {
             json!({"id":id,"revision":revision.to_hex(),"state":self.state,"stale":stale,
             "source":source,"target":target,"title":title,"integrated":self.integrated()?.map(|id|id.to_hex()),"source_tip":a.to_hex(),"target_tip":b.to_hex(),
             "check":self.check().map(|(state,_)|if stale{"stale"}else{state}),
-            "verdict":if stale {None} else {self.verdict.as_ref()}}),
+            "check_start":self.pending_start(),
+            "verdict":if stale {None} else {self.verdict()},
+            "approvals_required":self.required,
+            "verdicts":if stale {vec![None; self.verdicts.len()]} else {self.verdicts.clone()}}),
         )
     }
 }
@@ -327,9 +478,9 @@ struct Session<'a> {
     repo: &'a Repo,
     policy: Policy,
     identity: &'a Identity,
-    role: Role,
-    readers: [PublicKey; 2],
-    signers: [SigPublicKey; 2],
+    seat: Seat,
+    readers: Vec<PublicKey>,
+    signers: Vec<(Seat, SigPublicKey)>,
     transport: BucketTransport,
     refs: BTreeMap<String, ObjectId>,
     tag: String,
@@ -347,8 +498,7 @@ impl Repo {
     ) -> Result<Value> {
         self.guard_states()?;
         self.refuse_on_partial("private pulls")?;
-        let policy: Policy =
-            serde_json::from_slice(policy).map_err(|_| invalid("invalid review policy"))?;
+        let policy = Policy::parse(policy)?;
         let cfg = RemoteConfig::load(self.layout())?;
         let url = format!("sc+forge::{}", policy.repository);
         require(
@@ -358,72 +508,77 @@ impl Repo {
                 && cfg.allow_private_branches("origin"),
             "pin the native origin and allow private branches",
         )?;
-        let readers = [
-            PublicKey::from_key_string(&policy.author.encryption)?,
-            PublicKey::from_key_string(&policy.reviewer.encryption)?,
-        ];
-        let signers = [
-            SigPublicKey::from_key_string(&policy.author.signing)?,
-            SigPublicKey::from_key_string(&policy.reviewer.signing)?,
-        ];
-        require(
-            readers[0].recipient_id() != readers[1].recipient_id() && signers[0] != signers[1],
-            "distinct author and reviewer required",
-        )?;
+        let mut readers = Vec::new();
+        let mut signers = Vec::new();
+        for (seat, member) in policy.members() {
+            let enc = PublicKey::from_key_string(&member.encryption)?;
+            let sig = SigPublicKey::from_key_string(&member.signing)?;
+            // A repeated key would let one person count twice.
+            require(
+                readers
+                    .iter()
+                    .all(|r: &PublicKey| r.recipient_id() != enc.recipient_id())
+                    && signers.iter().all(|(_, s)| *s != sig),
+                "distinct members required",
+            )?;
+            readers.push(enc);
+            signers.push((seat, sig));
+        }
         let key = identity
             .signing
             .as_ref()
             .ok_or_else(|| invalid("v2 identity required"))?;
-        let role = if key.public() == signers[0] {
-            Role::Author
-        } else {
-            Role::Reviewer
-        };
-        require(
-            key.public() == signers[role as usize]
-                && identity.enc.public().to_key_string() == readers[role as usize].to_key_string(),
-            "identity outside policy",
-        )?;
+        let at = signers
+            .iter()
+            .position(|(_, s)| *s == key.public())
+            .filter(|&i| identity.enc.public().to_key_string() == readers[i].to_key_string())
+            .ok_or_else(|| invalid("identity outside policy"))?;
+        let seat = signers[at].0;
         let transport = BucketTransport::open(&url)?;
-        transport.refresh()?;
-        let (refs, tag) = {
-            let view = transport.view.borrow();
-            let v = view
-                .as_ref()
-                .filter(|v| v.manifest.attestation.is_some() && !v.tag.is_empty())
-                .ok_or_else(|| invalid("signed native repository required"))?;
-            (v.refs.clone(), v.tag.clone())
-        };
-        {
-            let arc = self.vfs().store();
-            let mut store = arc.lock().unwrap();
-            let haves = crate::sync::local_have_tips(self.layout(), &store)?;
-            crate::sync::transfer_objects_opts(
-                self.layout(),
-                &transport,
-                &mut store,
-                &refs.values().copied().collect::<Vec<_>>(),
-                &haves,
-                None,
-                true,
-            )?;
-        }
-        Session {
+        let mut session = Session {
             repo: self,
             identity,
             policy,
-            role,
+            seat,
             readers,
             signers,
             transport,
-            refs,
-            tag,
-        }
-        .run(name, args, runner)
+            refs: BTreeMap::new(),
+            tag: String::new(),
+        };
+        session.sync()?;
+        session.run(name, args, runner)
     }
 }
 
 impl Session<'_> {
+    /// Adopt the current signed refs and fetch what they name.
+    fn sync(&mut self) -> Result<()> {
+        self.transport.refresh()?;
+        {
+            let view = self.transport.view.borrow();
+            let v = view
+                .as_ref()
+                .filter(|v| v.manifest.attestation.is_some() && !v.tag.is_empty())
+                .ok_or_else(|| invalid("signed native repository required"))?;
+            self.refs = v.refs.clone();
+            self.tag = v.tag.clone();
+        }
+        let arc = self.repo.vfs().store();
+        let mut store = arc.lock().unwrap();
+        let haves = crate::sync::local_have_tips(self.repo.layout(), &store)?;
+        crate::sync::transfer_objects_opts(
+            self.repo.layout(),
+            &self.transport,
+            &mut store,
+            &self.refs.values().copied().collect::<Vec<_>>(),
+            &haves,
+            None,
+            true,
+        )?;
+        Ok(())
+    }
+
     fn open(&self, id: ObjectId) -> Result<crate::private::PrivateCtx> {
         let m = self
             .repo
@@ -445,9 +600,14 @@ impl Session<'_> {
                 serde_json::from_slice(&bytes).map_err(|_| invalid("malformed event"))?;
             let mut sig = [0; 64];
             hex::decode_to_slice(signature, &mut sig).map_err(|_| invalid("bad signature"))?;
+            let (_, signer) = self
+                .signers
+                .iter()
+                .find(|(seat, _)| *seat == (event.role, event.member))
+                .ok_or_else(|| invalid("unknown member"))?;
             require(
                 signing::verify_pull(
-                    &self.signers[event.role as usize],
+                    signer,
                     digest(&self.policy, id, cursor, &event).as_bytes(),
                     &sig,
                 ),
@@ -455,11 +615,7 @@ impl Session<'_> {
             )?;
             events.push(event);
         }
-        let mut pull = Pull {
-            events: Vec::new(),
-            state: "open",
-            verdict: None,
-        };
+        let mut pull = Pull::new(&self.policy);
         for event in events.into_iter().rev() {
             pull.apply(event)?;
         }
@@ -518,12 +674,16 @@ impl Session<'_> {
     }
 
     fn run(mut self, name: &str, args: &Value, runner: &Runner<'_>) -> Result<Value> {
-        if name == "private_pulls" {
+        if matches!(name, "private_pulls" | "private_report") {
             let mut list = Vec::new();
             for (id, &mid) in self.refs.iter().filter(|(k, _)| k.starts_with(PREFIX)) {
                 // A repository can carry journals for other review pairs.
                 if let Ok(p) = self.load(id, Some(mid)) {
-                    list.push(p.summary(id, mid, &self.refs)?);
+                    if name == "private_pulls" {
+                        list.push(p.summary(id, mid, &self.refs)?);
+                    } else if p.state == "open" {
+                        list.push(self.detail(id, mid, &p)?);
+                    }
                 }
             }
             return Ok(Value::Array(list));
@@ -551,10 +711,12 @@ impl Session<'_> {
         };
         if let Some(mid) = prev {
             if name == "private_pull" {
-                let mut out = p.summary(&id, mid, &self.refs)?;
+                let out = self.detail(&id, mid, &p)?;
+                // One pull has nothing else to show, so report its failure directly.
                 let (a, b) = p.tips()?;
-                out["diff"] = json!(diff(a, b, self.checked_base(&p)?)?);
-                out["events"] = json!(p.events);
+                if out["diff"].is_null() {
+                    diff(a, b, self.checked_base(&p)?)?;
+                }
                 return Ok(out);
             }
             require(
@@ -609,11 +771,8 @@ impl Session<'_> {
             },
             "private_close" => Action::Close,
             "private_merge" => {
-                require(
-                    self.role == Role::Author && p.verdict.as_deref() == Some("approve"),
-                    "author and current approval required",
-                )?;
-                let checked = p.checked_tree()?;
+                require(self.seat.0 == Role::Author, "only author can merge")?;
+                let checked = p.mergeable()?;
                 let new = self.repo.private_pull_merge(
                     source,
                     target,
@@ -638,8 +797,10 @@ impl Session<'_> {
             }
             _ => return Err(invalid("unknown tool")),
         };
+        let (role, member) = self.seat;
         let event = |action| Event {
-            role: self.role,
+            role,
+            member,
             integrated: integrated.map(|id| id.to_hex()),
             source_tip: source.to_hex(),
             target_tip: target.to_hex(),
@@ -651,42 +812,84 @@ impl Session<'_> {
         }
         let mut mid = self.append(&id, prev, &p, merge)?;
         if name == "private_check" {
-            // Publish pending first. An interruption must never leave an older pass green.
-            self.refs.insert(id.clone(), mid);
-            {
-                let view = self.transport.view.borrow();
-                let current = view
-                    .as_ref()
-                    .filter(|v| v.refs == self.refs)
-                    .ok_or_else(|| invalid("refs changed during check"))?;
-                self.tag = current.tag.clone();
-            }
-            let spec = p.policy().ok_or_else(|| invalid("check required"))?;
-            let (dir, _cleanup) = crate::workspace::private_scratch()?;
-            let tree = self.repo.checkout_pull(
-                source,
-                target,
-                integrated,
-                &self.identity.enc,
-                &self.readers,
-                &dir,
-            )?;
-            let result = runner(&dir, spec)?;
-            let output = &result.output;
-            p.apply(event(Action::Check {
-                tree: tree.to_hex(),
-                archive: result.archive.to_hex(),
-                exit: result.exit,
-                output_hex: hex::encode(&output[..output.len().min(LOG_BYTES)]),
-                truncated: output.len() > LOG_BYTES,
-            }))?;
-            mid = self.append(&id, Some(mid), &p, None)?;
+            // Pending is already published. An interruption cannot leave an older pass green.
+            (mid, p) = self
+                .finish_check(&id, p, integrated, &event, runner)
+                .map_err(|e| {
+                    Error::Unconfirmed(format!("check started but did not complete: {e}"))
+                })?;
         }
         p.summary(&id, mid, &self.refs)
     }
 
+    /// Run the pinned check for the start just published and record its result.
+    fn finish_check(
+        &mut self,
+        id: &str,
+        mut p: Pull,
+        integrated: Option<ObjectId>,
+        event: &dyn Fn(Action) -> Event,
+        runner: &Runner<'_>,
+    ) -> Result<(ObjectId, Pull)> {
+        let (source, target) = p.tips()?;
+        let spec = p.policy().ok_or_else(|| invalid("check required"))?;
+        let (dir, _cleanup) = crate::workspace::private_scratch()?;
+        let tree = self.repo.checkout_pull(
+            source,
+            target,
+            integrated,
+            &self.identity.enc,
+            &self.readers,
+            &dir,
+        )?;
+        let result = runner(&dir, spec)?;
+        let output = &result.output;
+        let check = Action::Check {
+            tree: tree.to_hex(),
+            archive: result.archive.to_hex(),
+            exit: result.exit,
+            output_hex: hex::encode(&output[..output.len().min(LOG_BYTES)]),
+            truncated: output.len() > LOG_BYTES,
+            start: p.workers.then_some(p.events.len() - 1),
+        };
+        // Others can push or review during a long run. Record the result on
+        // the current journal, where replay decides whether it still applies.
+        let mut tries = 0;
+        loop {
+            self.sync()?;
+            let head = self.refs.get(id).copied();
+            p = self.load(id, head)?;
+            require(!p.stale(&self.refs)?, "tips changed during check")?;
+            p.apply(event(check.clone()))?;
+            let tag = self.tag.clone();
+            match self.append(id, head, &p, None) {
+                Ok(mid) => return Ok((mid, p)),
+                Err(Error::Unconfirmed(e)) => return Err(Error::Unconfirmed(e)),
+                // A newer manifest means another publication came first.
+                Err(_) if tries < 5 && self.tag != tag => tries += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // A pull that no longer merges must not hide the others in a report.
+    fn detail(&self, id: &str, mid: ObjectId, p: &Pull) -> Result<Value> {
+        let mut out = p.summary(id, mid, &self.refs)?;
+        let (a, b) = p.tips()?;
+        let diff = self.checked_base(p).and_then(|base| {
+            self.repo
+                .private_pull_diff(a, b, base, &self.identity.enc, &self.readers)
+        });
+        match diff {
+            Ok(text) => out["diff"] = json!(text),
+            Err(e) => out["diff_error"] = json!(e.to_string()),
+        }
+        out["events"] = json!(p.events);
+        Ok(out)
+    }
+
     fn append(
-        &self,
+        &mut self,
         id: &str,
         prev: Option<ObjectId>,
         p: &Pull,
@@ -703,8 +906,25 @@ impl Session<'_> {
         let mid = self
             .repo
             .seal_bundle(&self.open(target)?, prev, &self.readers, bytes)?;
-        self.publish(id, prev, mid, merge)?;
-        Ok(mid)
+        let Err(e) = self.publish(id, prev, mid, merge) else {
+            return Ok(mid);
+        };
+        // A write can land after its reply is lost. Look before reporting failure.
+        let unsure = |e| Error::Unconfirmed(format!("inspect the pull before retrying: {e}"));
+        let tag = self.tag.clone();
+        if self.sync().is_err() {
+            return Err(unsure(e));
+        }
+        let mut cursor = self.refs.get(id).copied();
+        while cursor != prev {
+            let Some(at) = cursor else { break };
+            if at == mid {
+                return Ok(mid);
+            }
+            cursor = self.repo.manifest_at(&at)?.and_then(|m| m.prev);
+        }
+        // The write names the manifest it replaces. Only a newer one rules it out.
+        Err(if tag == self.tag { unsure(e) } else { e })
     }
 
     fn publish(
@@ -750,48 +970,218 @@ impl Session<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn interrupted_rerun_invalidates_even_an_approved_pass() {
-        let mut p = Pull {
-            events: vec![],
-            state: "open",
-            verdict: None,
-        };
-        let event = |role, action| Event {
+    fn member(name: &str) -> Value {
+        json!({"encryption": format!("{name}-enc"), "signing": format!("{name}-sig")})
+    }
+
+    fn policy(fields: Value) -> Result<Policy> {
+        let mut p = json!({"repository": "https://example.test/a/b", "author": member("a"),
+            "check": {"image": format!("test@sha256:{}", "a".repeat(64)),
+                      "command": ["true"], "seconds": 30}});
+        for (k, v) in fields.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        Policy::parse(&serde_json::to_vec(&p).unwrap())
+    }
+
+    fn event((role, member): Seat, action: Action) -> Event {
+        Event {
             role,
+            member,
             action,
             source_tip: ObjectId::of(b"source").to_hex(),
             target_tip: ObjectId::of(b"target").to_hex(),
             integrated: None,
-        };
-        let spec = PrivateCheck {
-            image: format!("test@sha256:{}", "a".repeat(64)),
-            command: vec!["true".into()],
-            seconds: 30,
-        };
+        }
+    }
+
+    fn opened(fields: Value) -> Pull {
+        let policy = policy(fields).unwrap();
+        let mut p = Pull::new(&policy);
         p.apply(event(
-            Role::Author,
+            (Role::Author, None),
             Action::Open {
                 source: "a".into(),
                 target: "b".into(),
                 title: "test".into(),
-                check: Some(spec),
+                check: policy.check,
             },
         ))
         .unwrap();
-        let tree = ObjectId::of(b"tree");
-        let pass = || {
-            event(
-                Role::Reviewer,
-                Action::Check {
-                    tree: tree.to_hex(),
-                    archive: ObjectId::of(b"archive").to_hex(),
-                    exit: 0,
-                    output_hex: String::new(),
-                    truncated: false,
-                },
+        p
+    }
+
+    fn passed() -> Action {
+        Action::Check {
+            tree: ObjectId::of(b"tree").to_hex(),
+            archive: ObjectId::of(b"archive").to_hex(),
+            exit: 0,
+            output_hex: String::new(),
+            truncated: false,
+            start: None,
+        }
+    }
+
+    fn passed_from(start: usize) -> Action {
+        let mut action = passed();
+        if let Action::Check { start: s, .. } = &mut action {
+            *s = Some(start);
+        }
+        action
+    }
+
+    fn verdict(v: &str) -> Action {
+        Action::Verdict { verdict: v.into() }
+    }
+
+    fn merge() -> Action {
+        Action::Merge {
+            result: ObjectId::of(b"tree").to_hex(),
+        }
+    }
+
+    // Journals signed by v0.12 and v0.13 must keep verifying.
+    #[test]
+    fn single_reviewer_signatures_keep_their_original_encoding() {
+        let p = policy(json!({"reviewer": member("r")})).unwrap();
+        let e = event((Role::Reviewer, None), verdict("approve"));
+        let tips = (ObjectId::of(b"source"), ObjectId::of(b"target"));
+        assert_eq!(
+            serde_json::to_string(&(&p, "id", None::<String>, &e)).unwrap(),
+            format!(
+                concat!(
+                    r#"[{{"repository":"https://example.test/a/b","#,
+                    r#""author":{{"encryption":"a-enc","signing":"a-sig"}},"#,
+                    r#""reviewer":{{"encryption":"r-enc","signing":"r-sig"}}}},"id",null,"#,
+                    r#"{{"role":"reviewer","integrated":null,"source_tip":"{}","#,
+                    r#""target_tip":"{}","action":{{"verdict":{{"verdict":"approve"}}}}}}]"#
+                ),
+                tips.0.to_hex(),
+                tips.1.to_hex()
             )
+        );
+    }
+
+    #[test]
+    fn policy_shapes_and_thresholds_are_strict() {
+        let two = json!([member("r"), member("s")]);
+        for bad in [
+            json!({}),
+            json!({"reviewers": two}),
+            json!({"reviewers": two, "approvals": 0}),
+            json!({"reviewers": two, "approvals": 3}),
+            json!({"reviewer": member("r"), "approvals": 1}),
+            json!({"reviewer": member("r"), "reviewers": two, "approvals": 1}),
+            json!({"reviewer": member("r"), "workers": [member("w")], "check": null}),
+            json!({"reviewers": vec![member("r"); MEMBERS], "approvals": 1}),
+        ] {
+            assert!(policy(bad.clone()).is_err(), "{bad}");
+        }
+        let a = policy(json!({"reviewers": two, "approvals": 1})).unwrap();
+        let b = policy(json!({"reviewers": two, "approvals": 2})).unwrap();
+        let e = event((Role::Author, None), Action::Close);
+        assert_ne!(digest(&a, "id", None, &e), digest(&b, "id", None, &e));
+    }
+
+    #[test]
+    fn quorum_counts_each_reviewer_once_and_one_objection_blocks() {
+        let reviewers = json!([member("r"), member("s"), member("t")]);
+        let mut p = opened(json!({"reviewers": reviewers, "approvals": 2, "check": null}));
+        let mut vote = |i, v| {
+            p.apply(event((Role::Reviewer, Some(i)), verdict(v)))
+                .unwrap();
+            p.verdict()
         };
+        assert_eq!(vote(0, "approve"), None);
+        assert_eq!(vote(0, "approve"), None);
+        assert_eq!(vote(1, "request_changes"), Some("request_changes"));
+        assert_eq!(vote(2, "approve"), Some("request_changes"));
+        assert!(p.apply(event((Role::Author, None), merge())).is_err());
+        assert!(p
+            .apply(event((Role::Reviewer, Some(3)), verdict("approve")))
+            .is_err());
+        p.apply(event((Role::Reviewer, Some(1)), verdict("approve")))
+            .unwrap();
+        assert!(p.apply(event((Role::Reviewer, Some(1)), merge())).is_err());
+        p.apply(event((Role::Author, None), merge())).unwrap();
+        assert_eq!(p.state, "merged");
+    }
+
+    #[test]
+    fn workers_only_run_checks_and_only_finish_their_own() {
+        let mut p = opened(json!({"reviewer": member("r"),
+            "workers": [member("w"), member("x")]}));
+        let (w, x) = ((Role::Worker, Some(0)), (Role::Worker, Some(1)));
+        let reviewer = (Role::Reviewer, None);
+        for action in [
+            verdict("approve"),
+            Action::Comment { text: "hi".into() },
+            Action::Close,
+            merge(),
+        ] {
+            assert!(p.apply(event(w, action)).is_err());
+        }
+        assert!(p.apply(event(reviewer, Action::CheckStarted)).is_err());
+        p.apply(event(w, Action::CheckStarted)).unwrap();
+        assert!(p.apply(event(x, passed_from(1))).is_err());
+        assert!(p.apply(event(reviewer, passed_from(1))).is_err());
+        assert!(p.apply(event(w, passed())).is_err());
+        // Another worker takes over an abandoned claim. The first result is then late.
+        p.apply(event(x, Action::CheckStarted)).unwrap();
+        assert!(p.apply(event(w, passed_from(1))).is_err());
+        // The same key in a second process is still a different claim.
+        p.apply(event(x, Action::CheckStarted)).unwrap();
+        assert!(p.apply(event(x, passed_from(2))).is_err());
+        // Approval during the run neither loses the result nor substitutes for it.
+        p.apply(event(reviewer, verdict("approve"))).unwrap();
+        assert_eq!(p.check(), Some(("pending", None)));
+        assert!(p.apply(event((Role::Author, None), merge())).is_err());
+        p.apply(event(x, passed_from(3))).unwrap();
+        assert!(p.mergeable().is_ok());
+        assert!(p.apply(event(x, passed_from(3))).is_err());
+        for _ in 3..WORKER_STARTS {
+            p.apply(event(w, Action::CheckStarted)).unwrap();
+        }
+        assert!(p.apply(event(w, Action::CheckStarted)).is_err());
+        assert!(p.apply(event((Role::Author, None), merge())).is_err());
+        let mut update = event((Role::Author, None), Action::Update);
+        update.source_tip = ObjectId::of(b"next").to_hex();
+        p.apply(update).unwrap();
+        assert_eq!((p.verdict(), p.starts), (None, 0));
+    }
+
+    #[test]
+    fn discussion_leaves_room_for_a_running_result_and_closing() {
+        let fields = json!({"reviewer": member("r"), "workers": [member("w")]});
+        let worker = (Role::Worker, Some(0));
+        let mut p = opened(fields.clone());
+        p.apply(event(worker, Action::CheckStarted)).unwrap();
+        let note = || event((Role::Author, None), Action::Comment { text: "x".into() });
+        while p.apply(note()).is_ok() {}
+        p.apply(event(worker, passed_from(1))).unwrap();
+        p.apply(event((Role::Author, None), Action::Close)).unwrap();
+        assert_eq!(p.events.len(), LIMIT);
+
+        let unpinned = Action::Open {
+            source: "a".into(),
+            target: "b".into(),
+            title: "t".into(),
+            check: None,
+        };
+        let mut p = Pull::new(&policy(fields).unwrap());
+        assert!(p.apply(event((Role::Author, None), unpinned)).is_err());
+    }
+
+    #[test]
+    fn interrupted_rerun_invalidates_even_an_approved_pass() {
+        let mut p = opened(json!({"reviewer": member("r")}));
+        let event = |role, action| event((role, None), action);
+        let tree = ObjectId::of(b"tree");
+        let pass = || event(Role::Reviewer, passed());
+        assert!(p.apply(pass()).is_err());
+        p.apply(event(Role::Reviewer, Action::CheckStarted))
+            .unwrap();
+        p.apply(event(Role::Reviewer, verdict("approve"))).unwrap();
         assert!(p.apply(pass()).is_err());
         p.apply(event(Role::Reviewer, Action::CheckStarted))
             .unwrap();

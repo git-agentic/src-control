@@ -2,9 +2,11 @@
 use anyhow::{bail, ensure, Context, Result};
 use scl_repo::bucket_transport::{self, TrustBundle};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const MAX_BUNDLE: usize = 65536;
 
@@ -197,7 +199,13 @@ fn tools(write: bool, private: bool, checks: bool) -> Vec<Value> {
         let text = json!({"type":"string","minLength":1,"maxLength":1024});
         list.push(tool(
             "private_pulls",
-            "List verified encrypted pulls for the configured pair",
+            "List verified encrypted pulls for the configured members",
+            json!({}),
+            json!([]),
+        ));
+        list.push(tool(
+            "private_report",
+            "Decrypt every open private pull with its history and local diff",
             json!({}),
             json!([]),
         ));
@@ -383,6 +391,95 @@ fn call(name: &str, args: &Value, write: bool, private: bool, checks: bool) -> R
             )?)
         }
         _ => bail!("unknown tool"),
+    }
+}
+
+/// Run the pinned check for every open pull that still needs one.
+///
+/// A signed start is the claim. The forge accepts only one successor per
+/// revision, so workers need no other coordination. A claim still waiting
+/// after `takeover` is treated as abandoned. Discussion does not renew it.
+pub fn worker(once: bool, interval: Duration, takeover: Duration) -> Result<()> {
+    let list = || call("private_pulls", &json!({}), true, true, true);
+    let mut claims: HashMap<String, (Value, Instant)> = HashMap::new();
+    loop {
+        let pulls = match list() {
+            Ok(pulls) => pulls,
+            Err(e) if once => return Err(e),
+            Err(e) => {
+                eprintln!("warning: cannot list pulls: {e:#}");
+                json!([])
+            }
+        };
+        let mut failed = false;
+        for pull in pulls.as_array().context("expected pulls")? {
+            let id = pull["id"].as_str().context("expected pull id")?;
+            let due = pull["state"] == "open"
+                && match pull["check"].as_str() {
+                    Some("required") => true,
+                    Some("pending") => {
+                        let claim = &pull["check_start"];
+                        let seen = claims
+                            .entry(id.into())
+                            .and_modify(|seen| {
+                                if seen.0 != *claim {
+                                    *seen = (claim.clone(), Instant::now());
+                                }
+                            })
+                            .or_insert_with(|| (claim.clone(), Instant::now()));
+                        seen.1.elapsed() >= takeover
+                    }
+                    _ => false,
+                };
+            if !due {
+                continue;
+            }
+            // A comment can move the revision without claiming the job, so look again.
+            let mut current = pull.clone();
+            for attempt in 1.. {
+                let args = json!({"id":id,"revision":current["revision"]});
+                let e = match call("private_check", &args, true, true, true) {
+                    Ok(done) => {
+                        super::print_line(&json!({"id":id,"check":done["check"]}).to_string());
+                        break;
+                    }
+                    Err(e) => e,
+                };
+                let unconfirmed = matches!(
+                    e.downcast_ref::<scl_repo::Error>(),
+                    Some(scl_repo::Error::Unconfirmed(_))
+                );
+                let now = list()
+                    .ok()
+                    .and_then(|all| all.as_array()?.iter().find(|p| p["id"] == id).cloned());
+                match now {
+                    Some(now) if !unconfirmed && now["revision"] != current["revision"] => {
+                        if (&now["check"], &now["check_start"])
+                            != (&current["check"], &current["check_start"])
+                        {
+                            // Another worker holds or finished the job.
+                            break;
+                        }
+                        if attempt == 3 {
+                            failed = true;
+                            eprintln!("warning: {id}: {e:#}");
+                            break;
+                        }
+                        current = now;
+                    }
+                    _ => {
+                        failed = true;
+                        eprintln!("warning: {id}: {e:#}");
+                        break;
+                    }
+                }
+            }
+        }
+        if once {
+            ensure!(!failed, "a check did not complete");
+            return Ok(());
+        }
+        std::thread::sleep(interval);
     }
 }
 

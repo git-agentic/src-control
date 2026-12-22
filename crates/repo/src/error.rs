@@ -34,6 +34,10 @@ pub enum Error {
     NotAuthorized(String),
     #[error("invalid argument: {}", scl_core::sanitize_display_line(.0))]
     InvalidArgument(String),
+    /// A private pull write may have landed, or a claimed check has no result.
+    /// Never treat this as losing a race.
+    #[error("{0}")]
+    Unconfirmed(String),
     /// A seal would wrap a key to a recipient this clone never accepted for the
     /// scope (ADR-0059). Raised before any ref moves.
     #[error("{}", crate::accepted::describe(.pairs))]

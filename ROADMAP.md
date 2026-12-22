@@ -725,6 +725,9 @@ across every phase.
 
 | Phase | Goal | Demoable outcome | ADR |
 |-------|------|------------------|-----|
+| **P59 — Check workers** | Run private checks away from reviewers | Several `sc forge-worker` hosts share a signed queue, take over abandoned runs and cannot approve. | [0077](docs/adr/0077-check-workers.md) |
+| **P58 — Desktop private pulls** | Read encrypted review visually | Pipe a verified report into the keyless desktop to see approvals, checks, logs, discussion and diffs. | [0076](docs/adr/0076-desktop-private-pulls.md) |
+| **P57 — Approval thresholds** | Require several reviewers | Pin reviewers and a threshold in every signature. One open objection blocks the merge. | [0075](docs/adr/0075-review-thresholds.md) |
 | **P56 — Encrypted checks** | Test a private squash locally | Require a signed reviewer check and current approval, with encrypted logs and explicit MCP execution permission. | [0074](docs/adr/0074-private-checks.md) |
 | **P55 — Private pull requests** | Review encrypted changes locally | Discuss and sign exact revisions via CLI or MCP, then squash approved changes atomically on a native forge. | [0073](docs/adr/0073-private-pulls.md) |
 | **P54 — Multi-client trust** | Coordinate checkpoints across clients | Export, compare and import verified pins, including missed publisher rotations. Inspect trust through JSON and MCP. | [0072](docs/adr/0072-trust-bundles.md) |

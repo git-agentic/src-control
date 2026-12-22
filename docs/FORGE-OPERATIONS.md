@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.13.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.13.0
+docker load -i "$DIR/sc-forge-0.14.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.14.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,8 +93,8 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host,
-load the previous verified v0.12.0 image too and run
-`bash "$forge" rehearse sc-forge:0.13.0 sc-forge:0.12.0`. Omit the previous
+load the previous verified v0.13.0 image too and run
+`bash "$forge" rehearse sc-forge:0.14.0 sc-forge:0.13.0`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -463,6 +463,34 @@ For agents, `sc mcp --private-pulls` allows plaintext reads. Adding
 `--allow-write` also grants the identity's signing and publishing powers.
 See [ADR-0073](adr/0073-private-pulls.md) for limits.
 
+### Approval thresholds
+
+For a team, replace `reviewer` with a list and the number of approvals to
+require. Use the same file, in the same order, on every client.
+
+```json
+{
+  "reviewers": [
+    {"encryption": "scl-pk-…", "signing": "scl-sig-…"},
+    {"encryption": "scl-pk-…", "signing": "scl-sig-…"},
+    {"encryption": "scl-pk-…", "signing": "scl-sig-…"}
+  ],
+  "approvals": 2
+}
+```
+
+Enroll every member as a publisher and seal both branches to exactly the
+members. The limit is 16 people and workers together. Each reviewer's latest
+verdict counts once. One current `request_changes` blocks the merge until
+that reviewer approves or the author updates the tips. `verdicts` lists
+reviewers in policy order and `verdict` shows the combined result.
+
+Every signature covers the whole policy. Changing a member, their order or
+the threshold hides earlier journals until the old file is restored. Close
+open pulls first. Existing single `reviewer` files and journals keep working
+with older clients. Upgrade every client before using a list.
+See [ADR-0075](adr/0075-review-thresholds.md).
+
 ### Encrypted checks
 
 Upgrade both clients before opening a gated pull. Add the same top-level
@@ -510,6 +538,54 @@ output as `output_hex` with a `truncated` flag. Keep this output private
 and treat it as untrusted. MCP execution requires
 `sc mcp --private-pulls --allow-write --allow-checks`. The caller supplies
 only the ID and revision. See [ADR-0074](adr/0074-private-checks.md).
+
+### Check workers
+
+Name separate identities under `workers` to take execution off reviewers'
+machines. Workers then run every check and reviewers cannot. A worker can
+decrypt the pull and sign check results. Clients reject its verdicts,
+comments and merges.
+
+```json
+{
+  "workers": [
+    {"encryption": "scl-pk-…", "signing": "scl-sig-…"}
+  ]
+}
+```
+
+Give each worker its own identity, forge token and full clone on a host that
+meets the check requirements above. Enroll it as a publisher and seal both
+branches to it. Set the same environment as a reviewer and run
+
+```sh
+sc forge-worker            # keep checking open pulls
+sc forge-worker --once     # one pass, for a scheduler
+```
+
+A signed start claims the run, so several workers can watch one repository.
+Approval and comments can continue during a run. If a worker stops midway,
+another takes over once the claim is unchanged for `--takeover-after`
+seconds (900 by default). Keep that well above the check timeout. Each
+reviewed pair allows ten starts. A failed check is not retried. Ask a worker
+to run `sc forge private_check` again or push a fix and update the pull.
+
+A killed worker can leave the decrypted tree in `/dev/shm/sc-agent-*`. Stop
+all `sc` processes on that host, then remove those directories.
+See [ADR-0077](adr/0077-check-workers.md).
+
+### Desktop view
+
+Install the desktop package on a machine with a member's clone and identity.
+
+```sh
+sc forge private_report | scl-desktop --private-pulls
+```
+
+The report covers every open pull. Pipe `sc forge private_pull '{"id":"…"}'`
+to inspect one, including a merged pull. The window shows the state at the
+time of the command. Sign verdicts and merge with the CLI.
+See [ADR-0076](adr/0076-desktop-private-pulls.md).
 
 ## Serving
 ```sh
