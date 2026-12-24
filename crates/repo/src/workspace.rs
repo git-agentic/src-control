@@ -392,7 +392,11 @@ impl Repo {
     pub(crate) fn record_agent_branch(&self, branch: &str, id: ObjectId) -> Result<()> {
         let layout = self.layout();
         let head = refs::current_branch(layout)?;
-        refs::write_branch_tip(layout, branch, &id)?;
+        if self.manifest_at(&id)?.is_some() {
+            self.write_private_tip(branch, &id)?;
+        } else {
+            refs::write_branch_tip(layout, branch, &id)?;
+        }
         crate::oplog::record(
             layout,
             &format!("agent {branch}"),
@@ -771,7 +775,7 @@ impl Repo {
                 )
                 .and_then(|result| {
                     if let HarvestResult::Committed(mid) = &result {
-                        refs::write_branch_tip(self.layout(), &label, mid)?;
+                        self.write_private_tip(&label, mid)?;
                     }
                     Ok(result)
                 })

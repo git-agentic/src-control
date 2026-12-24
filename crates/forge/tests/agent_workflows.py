@@ -59,6 +59,12 @@ def serve(data, tag):
         yield port, container, reader
 
 
+def confirm(sc, branch, tip=None):
+    """Confirm a private branch on its first use in a clone."""
+    tip = tip or sc("branch", "trust", branch).split()[1]
+    sc("branch", "trust", branch, "--tip", tip)
+
+
 def check_limits(port):
     fixture.api(port, "/api/v1/user/repos", "POST", {"name": "other", "auto_init": True})
     auth = {"Authorization": "token " + fixture.token}
@@ -412,8 +418,20 @@ def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
     approved = call(review, "verdict", **at(current), verdict="approve")
     merged = call(author, "merge", **at(approved))
     assert merged["state"] == "merged"
+    # A clone that saw an event the remote no longer holds, or a pull that is gone, stops.
+    tips = root / "critic/.sc/private-tips"
+    seen = tips.read_text()
+    head = next(line for line in seen.splitlines() if "/" + pull["id"] in line)
+    gone = head.replace(pull["id"], "sc-pr-" + "0" * 32)
+    for line in (head.split()[0] + " " + "0" * 64, gone):
+        tips.write_text(seen.replace(head, line))
+        denied(review, "pulls")
+        denied(review, "pull", id=pull["id"])
+    tips.write_text(seen)
+    assert call(review, "pulls")
     fresh = clone("after-review")
     assert comment in str(call(fresh, "pull", id=pull["id"])["events"])
+    confirm(fresh, "release")
     fresh("switch", "release")
     checkout = root / "after-review"
     assert (checkout / "topic.txt").read_text() == incoming + " updated"
@@ -500,6 +518,7 @@ def check_private_pulls(root, port, env, alice, bob, signer, reviewer):
     config.write_text(json.dumps(policy))
     assert call(author, "merge", **at(approved))["state"] == "merged"
     fresh = clone("after-ci")
+    confirm(fresh, "stable")
     fresh("switch", "stable")
     assert (root / "after-ci/candidate.txt").read_text() == "fixed"
     assert (root / "after-ci/stable.txt").read_text() == marker + "2"
@@ -752,6 +771,7 @@ def check_native(root, port, env, reader, alice, bob, signer, recipient):
     read("switch", "main")
     assert (peer / "config/settings").read_text() == protected
     assert read("run", "--", "sh", "-c", 'printf %s "$API_TOKEN"') == secret
+    confirm(read, "sealed", write("branch", "trust", "sealed").split()[1])
     read("switch", "sealed")
     assert (peer / "payload").read_text() == private
     (source / "payload").write_text(private + " updated")
@@ -759,6 +779,9 @@ def check_native(root, port, env, reader, alice, bob, signer, recipient):
     tip = write("push", "origin").split()[-1]
     assert "origin/sealed -> " + tip in read("fetch", "origin")
     assert (peer / "payload").read_text() == private
+    read("branch", "update", "sealed")
+    assert (peer / "payload").read_text() == private + " updated"
+    assert "up to date" in read("branch", "update", "sealed")
     run("sc", "clone", url, outsider, cwd=root, env=other_env)
     assert "sealed (private, no access)" in run("sc", "branch", "list", cwd=outsider, env=other_env)
     assert (outsider / "public.bin").read_bytes() == public
@@ -908,6 +931,7 @@ with tempfile.TemporaryDirectory() as tmp:
         env["SC_IDENTITY"] = tmp + "/bob"
         work = Path(tmp) / "reviewer"
         sc("fetch", "origin")
+        confirm(sc, "embargo", tip)
         sc("switch", "embargo")
         assert (work / "payload").read_text() == "restricted"
         env["SC_IDENTITY"] = tmp + "/other"
@@ -1191,6 +1215,7 @@ os.execv(real_docker, [real_docker, *args])
                 run("sc", "switch", "main", cwd=clone, env=reader)
                 assert (clone / "public.bin").read_bytes() == public
                 assert (clone / "config/settings").read_bytes() == sentinels[0]
+                confirm(lambda *a: run("sc", *a, cwd=clone, env=reader), "sealed")
                 run("sc", "switch", "sealed", cwd=clone, env=reader)
                 assert (clone / "payload").read_bytes() == sentinels[2] + b" updated"
         print("PASS fresh encrypted clone from compacted and backup generations")

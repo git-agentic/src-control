@@ -118,6 +118,13 @@ pub enum Error {
     /// or one that is not a recipient of the branch KEK (P34, ADR-0044).
     #[error("branch {0} is private; provide a recipient --identity to access it")]
     PrivateNoAccess(String),
+    /// A private branch version this clone cannot tie to one it trusts (ADR-0079).
+    #[error("private branch {branch} is not verified at {tip}: {reason}. Compare the full id with a member who uses it, then run `sc branch trust {branch} --tip <id>`")]
+    PrivateUnverified {
+        branch: String,
+        tip: ObjectId,
+        reason: &'static str,
+    },
     /// An operation that is not supported on a private branch (P34). `{0}` is
     /// the operation name; the covering flows are `sc branch publish` (make
     /// it public) or performing the operation on a public branch.

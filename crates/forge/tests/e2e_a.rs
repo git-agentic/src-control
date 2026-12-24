@@ -1314,7 +1314,8 @@ fn admin_passwords_can_come_from_stdin_but_not_both_ways() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        // It can refuse its arguments and exit before it reads anything.
+        let _ = c.stdin.take().unwrap().write_all(stdin.as_bytes());
         let o = c.wait_with_output().unwrap();
         (
             o.status.success(),
@@ -1381,4 +1382,44 @@ fn admin_passwords_can_come_from_stdin_but_not_both_ways() {
     );
     assert!(!hash_of(&pw1));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_private_profile_stays_hidden_from_a_repository_admin() {
+    let s = Srv::start();
+    let owner = token(&s.mk_token("owner", &s.mk_user("owner"), "t", &["all"]));
+    s.mk_user("shy");
+    let hide = json!({"login_name": "shy", "source_id": 0, "visibility": "private",
+        "full_name": "Real Name", "email": "shy@secret.example"});
+    let r = s.send(
+        "PATCH",
+        "/api/v1/admin/users/shy",
+        Some(&token(&s.admin)),
+        Some(&hide),
+    );
+    assert_eq!(r.status, 200, "{}", r.msg());
+    let r = s.post("/api/v1/user/repos", &owner, json!({"name": "mine"}));
+    assert_eq!(r.status, 201, "{}", r.msg());
+    assert_eq!(s.get("/api/v1/users/shy", &owner).status, 404);
+
+    let repo = "/api/v1/repos/owner/mine/collaborators";
+    let put = s.send(
+        "PUT",
+        &format!("{repo}/shy"),
+        Some(&owner),
+        Some(&json!({})),
+    );
+    assert_eq!(put.status, 204, "an owner can still add them by login");
+    for path in [repo.to_string(), format!("{repo}/shy/permission")] {
+        let seen = s.get(&path, &owner);
+        assert_eq!(seen.status, 200);
+        let text = seen.s_text();
+        assert!(text.contains("\"shy\""), "{text}");
+        assert!(
+            !text.contains("Real Name") && !text.contains("secret.example"),
+            "{text}"
+        );
+        let admin = s.get(&path, &token(&s.admin)).s_text();
+        assert!(admin.contains("Real Name") && admin.contains("shy@secret.example"));
+    }
 }

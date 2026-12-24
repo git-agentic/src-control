@@ -604,16 +604,8 @@ pub struct Diff {
 /// path:
 /// - absent on disk => CLEAN (the expected state for an unauthorized/skipped
 ///   checkout — not a user deletion);
-/// - present on disk, format dispatches on the `RANDOMIZED` bit (P33):
-///   - clear (convergent/legacy) => re-encrypt the disk bytes convergently
-///     (`encrypt_path` is a pure, keyless function) and compare the
-///     resulting ciphertext blob id to the stored one: equal => CLEAN,
-///     different => MODIFIED (a genuine edit). Unchanged from pre-P33.
-///   - set (randomized) => re-encryption proves nothing (a fresh seal never
-///     matches the old ciphertext even for identical plaintext), so the only
-///     public-key-free unchanged proof is the local stat cache
-///     (`cache::unchanged`, Task 3): a hit reports CLEAN, a miss/disagreement
-///     reports MODIFIED — spurious-but-safe, never incorrect.
+/// - present on disk => [`cache::proves`](crate::cache::proves), which needs no
+///   key. A lost cache reports MODIFIED: spurious but safe, never incorrect.
 ///
 /// Non-protected paths use the usual plaintext-blob-id comparison.
 ///
@@ -660,28 +652,13 @@ pub(crate) fn diff_worktree(
         match head.get(p) {
             None => diff.added.push(p.clone()),
             Some((hid, _mode, perms)) => {
-                let disk_id = if perms & PROTECTED != 0 {
-                    if perms & scl_core::RANDOMIZED == 0 {
-                        // Convergent (legacy) entry: re-encryption yields the same
-                        // id as the commit did — still exact, no cache needed.
-                        Object::blob(scl_crypto::encrypt_path(bytes).0).id()
-                    } else {
-                        // Randomized entry (P33): re-encrypting proves nothing. The
-                        // stat cache (stat hit, then keyed-tag fallback) is the only
-                        // public-key-free unchanged proof; a missing entry reports
-                        // modified — spurious-but-safe, never incorrect. The cache
-                        // resolves the abs stat path against its own checkout root.
-                        match cache.and_then(|c| c.unchanged(p, bytes)) {
-                            Some(id) => id,
-                            None => {
-                                diff.modified.push(p.clone());
-                                continue;
-                            }
-                        }
+                if perms & PROTECTED != 0 {
+                    if !crate::cache::proves(cache, p, bytes, hid) {
+                        diff.modified.push(p.clone());
                     }
-                } else {
-                    Object::blob(bytes.clone()).id()
-                };
+                    continue;
+                }
+                let disk_id = Object::blob(bytes.clone()).id();
                 if &disk_id != hid {
                     diff.modified.push(p.clone());
                 }
@@ -1105,12 +1082,13 @@ pub(crate) fn decrypt_protected(
     blob_id: &ObjectId,
     protection: &Protection,
     identity: Option<&scl_crypto::SecretKey>,
+    path: &str,
 ) -> Option<scl_crypto::Zeroizing<Vec<u8>>> {
     let sk = identity?;
     for wk in protection.wrapped.get(blob_id)? {
         if let Ok(dek) = scl_crypto::unwrap_dek_with(wk, sk) {
-            if let Ok(pt) = scl_crypto::decrypt_path(bytes, &dek) {
-                return Some(pt);
+            if let Ok(opened) = scl_crypto::open_path(bytes, &dek, path) {
+                return Some(opened.bytes);
             }
         }
     }
@@ -1215,6 +1193,7 @@ pub(crate) fn materialize_restore(
     protection: &Protection,
     sparse: &Sparse,
     owned: &BTreeSet<String>,
+    cache: &mut ProtectedCache,
 ) -> Result<Materialized> {
     materialize_impl(
         layout,
@@ -1226,7 +1205,7 @@ pub(crate) fn materialize_restore(
         sparse,
         None,
         Some(owned),
-        None,
+        Some(cache),
     )
 }
 
@@ -1427,7 +1406,7 @@ fn materialize_impl(
         };
         if perms & PROTECTED != 0 {
             // Protected: try to decrypt with the provided identity.
-            let decrypted = decrypt_protected(&bytes, blob_id, protection, identity);
+            let decrypted = decrypt_protected(&bytes, blob_id, protection, identity, path);
             match decrypted {
                 Some(pt) => {
                     clear(&full, path)?;
@@ -1435,7 +1414,7 @@ fn materialize_impl(
                         std::fs::create_dir_all(parent)?;
                     }
                     write_file(&full, &pt[..], *mode)?;
-                    // Record a randomized entry's cache entry right after the
+                    // Record the cache entry right after the
                     // write (P33): without this, the next `diff_worktree`/
                     // `status` on this exact, unmodified plaintext has no
                     // stat-hit or keyed-tag to match and spuriously reports
@@ -1443,10 +1422,8 @@ fn materialize_impl(
                     // unchanged-ness for a randomized seal. Mirrors the
                     // record call `commit`'s carry/fresh-seal paths already
                     // make (`repo.rs`'s `snapshot_files`).
-                    if perms & scl_core::RANDOMIZED != 0 {
-                        if let Some(c) = cache.as_deref_mut() {
-                            c.record(path, &pt, *blob_id);
-                        }
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.record(path, &pt, *blob_id);
                     }
                     // `pt` (Zeroizing<Vec<u8>>) is dropped and zeroed here.
                 }
@@ -1471,6 +1448,9 @@ fn materialize_impl(
                 std::fs::create_dir_all(parent)?;
             }
             write_file(&full, &bytes[..], *mode)?;
+            if let Some(c) = cache.as_deref_mut() {
+                c.forget(path);
+            }
         }
     }
     // The removal walk above covered the replaced view, and the tree is now

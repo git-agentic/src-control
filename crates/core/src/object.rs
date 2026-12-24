@@ -524,9 +524,13 @@ impl Object {
             TAG_BLOB => Object::Blob(Arc::from(r.rest())),
             TAG_TREE => {
                 let n = r.count()?;
-                let mut entries = Vec::with_capacity(n);
+                let mut entries = Vec::new();
                 for _ in 0..n {
                     let name = r.str()?;
+                    // Lookups search by name, so order and uniqueness are part of the format.
+                    if entries.last().is_some_and(|e: &TreeEntry| e.name >= name) {
+                        return Err(Error::Malformed("tree entries out of order".into()));
+                    }
                     let kind = match r.u8()? {
                         0 => EntryKind::Blob,
                         1 => EntryKind::Tree,
@@ -555,7 +559,7 @@ impl Object {
             TAG_SNAPSHOT => {
                 let root = r.id()?;
                 let np = r.count()?;
-                let mut parents = Vec::with_capacity(np);
+                let mut parents = Vec::new();
                 for _ in 0..np {
                     parents.push(r.id()?);
                 }
@@ -570,11 +574,11 @@ impl Object {
                     secrets.insert(name, id);
                 }
                 let n_prefixes = r.count()?;
-                let mut prefixes = Vec::with_capacity(n_prefixes);
+                let mut prefixes = Vec::new();
                 for _ in 0..n_prefixes {
                     let prefix = r.str()?;
                     let n_recipients = r.count()?;
-                    let mut recipients = Vec::with_capacity(n_recipients);
+                    let mut recipients = Vec::new();
                     for _ in 0..n_recipients {
                         let mut rk = [0u8; 32];
                         rk.copy_from_slice(r.take(32)?);
@@ -597,7 +601,7 @@ impl Object {
                 for _ in 0..n_wrapped {
                     let id = r.id()?;
                     let n_keys = r.count()?;
-                    let mut wks = Vec::with_capacity(n_keys);
+                    let mut wks = Vec::new();
                     for _ in 0..n_keys {
                         let recipient_id = r.str()?;
                         let wrapped_dek = r.bytes()?;
@@ -624,7 +628,7 @@ impl Object {
                 let nonce = r.bytes()?;
                 let ciphertext = r.bytes()?;
                 let nk = r.count()?;
-                let mut wrapped_keys = Vec::with_capacity(nk);
+                let mut wrapped_keys = Vec::new();
                 for _ in 0..nk {
                     let recipient_id = r.str()?;
                     let wrapped_dek = r.bytes()?;
@@ -665,7 +669,7 @@ impl Object {
                 let nonce = r.bytes()?;
                 let ciphertext = r.bytes()?;
                 let nk = r.count()?;
-                let mut wrapped_keys = Vec::with_capacity(nk);
+                let mut wrapped_keys = Vec::new();
                 for _ in 0..nk {
                     let recipient_id = r.str()?;
                     let wrapped_dek = r.bytes()?;
@@ -694,18 +698,18 @@ impl Object {
                     b => return Err(Error::Malformed(format!("bad manifest prev marker {b}"))),
                 };
                 let na = r.count()?;
-                let mut anchors = Vec::with_capacity(na);
+                let mut anchors = Vec::new();
                 for _ in 0..na {
                     anchors.push(r.id()?);
                 }
                 let nc = r.count()?;
-                let mut closure = Vec::with_capacity(nc);
+                let mut closure = Vec::new();
                 for _ in 0..nc {
                     closure.push(r.id()?);
                 }
                 let index_ct = r.bytes()?;
                 let nk = r.count()?;
-                let mut kek_wraps = Vec::with_capacity(nk);
+                let mut kek_wraps = Vec::new();
                 for _ in 0..nk {
                     let recipient_id = r.str()?;
                     let wrapped_dek = r.bytes()?;
@@ -792,8 +796,8 @@ impl<'a> Reader<'a> {
     }
     /// Read a `u32` element count and reject it if it exceeds the bytes left in
     /// the reader. Every element consumes at least one byte, so a count larger
-    /// than the remaining bytes is fabricated — rejecting it before allocating
-    /// prevents a multi-GB `Vec::with_capacity` from a malicious snapshot.
+    /// than the remaining bytes is fabricated. Do not reserve memory for it even
+    /// then: an element can take 64 times its encoded minimum.
     fn count(&mut self) -> Result<usize> {
         let n = self.u32()? as usize;
         if n > self.remaining() {
@@ -1132,13 +1136,33 @@ mod tests {
     }
 
     #[test]
+    fn tree_decode_requires_sorted_unique_names() {
+        let entry = |name: &str| TreeEntry {
+            name: name.into(),
+            kind: EntryKind::Blob,
+            id: ObjectId::of(b"x"),
+            mode: FileMode::FILE,
+            perms: 0,
+        };
+        let raw = |names: &[&str]| {
+            Object::Tree(Tree {
+                entries: names.iter().map(|n| entry(n)).collect(),
+            })
+            .encode()
+        };
+        assert!(Object::decode(&raw(&["a", "b"])).is_ok());
+        assert!(Object::decode(&raw(&["b", "a"])).is_err());
+        assert!(Object::decode(&raw(&["a", "a"])).is_err());
+    }
+
+    #[test]
     fn object_decode_fabricated_counts_rejected() {
         // Each buffer is hand-crafted with a fabricated huge u32 count
         // (0xFFFF_FFFF) as the LAST bytes, with nothing following it — the
         // same idiom Reader::count()'s own doc comment describes: every
         // element consumes at least one byte, so a count exceeding the
         // reader's remaining bytes (here, zero) is fabricated and must be
-        // rejected before `Vec::with_capacity(n)` ever runs.
+        // rejected at once.
         const HUGE: u32 = 0xFFFF_FFFF;
 
         // TAG_TREE: tag(1) + entry-count(u32, fabricated), no entries follow.
@@ -1365,7 +1389,10 @@ mod prop_tests {
             ),
             0..8,
         )
-        .prop_map(|es| {
+        .prop_map(|mut es| {
+            // A directory never repeats a name, and decode refuses one that does.
+            es.sort_by(|a, b| a.0.cmp(&b.0));
+            es.dedup_by(|a, b| a.0 == b.0);
             Tree::new(
                 es.into_iter()
                     .map(|(name, is_tree, id, mode, perms)| TreeEntry {

@@ -89,8 +89,18 @@ pub(crate) fn import_tree(
         }
     }
 
-    let tree = Object::Tree(Tree::new(entries));
-    store.put(tree).context("storing imported tree")
+    let tree = Tree::new(entries);
+    // Names that are not UTF-8 are converted, and two can become the same one.
+    if let Some(pair) = tree.entries.windows(2).find(|p| p[0].name == p[1].name) {
+        anyhow::bail!(
+            "two files in one directory are both named {:?} after conversion to UTF-8; rename one \
+             in Git, then import again",
+            pair[0].name
+        );
+    }
+    store
+        .put(Object::Tree(tree))
+        .context("storing imported tree")
 }
 
 #[cfg(test)]
@@ -98,6 +108,34 @@ mod tests {
     use super::*;
     use scl_core::StoreConfig;
     use std::process::Command;
+
+    #[test]
+    fn names_that_collide_as_utf8_are_refused() {
+        let dir = std::env::temp_dir().join(format!("scl-gitio-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = gix::init_bare(&dir).unwrap();
+        let blob = repo.write_blob(b"x").unwrap().detach();
+        let tree = |names: &[&[u8]]| {
+            let entries = names
+                .iter()
+                .map(|n| gix::objs::tree::Entry {
+                    mode: GitEntryKind::Blob.into(),
+                    filename: n.to_vec().into(),
+                    oid: blob,
+                })
+                .collect();
+            let id = repo.write_object(gix::objs::Tree { entries }).unwrap();
+            id.object().unwrap().into_tree()
+        };
+        let mut store = Store::new(StoreConfig::default());
+        // Git sorts `a.b` before the directory-like `a0`; the import sorts by byte.
+        let ok = import_tree(&mut store, &repo, &tree(&[b"a.b", b"a0", b"\xff"])).unwrap();
+        let bytes = store.get(&ok).unwrap().encode();
+        assert!(Object::decode(&bytes).is_ok());
+        let err = import_tree(&mut store, &repo, &tree(&[b"\xfe", b"\xff"])).unwrap_err();
+        assert!(err.to_string().contains("rename one"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Create a throwaway git repo with the `git` binary and import it.
     #[test]

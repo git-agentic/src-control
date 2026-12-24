@@ -58,6 +58,11 @@ struct Policy {
 type Seat = (Role, Option<usize>);
 
 impl Policy {
+    /// Names what event signatures cover, for this clone's record of seen pulls.
+    fn key(&self) -> String {
+        ObjectId::of(&serde_json::to_vec(self).expect("serializable policy")).to_hex()
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self> {
         let p: Policy =
             serde_json::from_slice(bytes).map_err(|_| invalid("invalid review policy"))?;
@@ -564,6 +569,8 @@ impl Session<'_> {
             self.refs = v.refs.clone();
             self.tag = v.tag.clone();
         }
+        self.repo
+            .check_pulls_present(&self.policy.key(), &self.refs)?;
         let arc = self.repo.vfs().store();
         let mut store = arc.lock().unwrap();
         let haves = crate::sync::local_have_tips(self.repo.layout(), &store)?;
@@ -585,10 +592,25 @@ impl Session<'_> {
             .manifest_at(&id)?
             .ok_or_else(|| invalid("private manifest required"))?;
         self.repo
-            .open_private("private pull", id, m, Some(&self.identity.enc))
+            .open_vouched("private pull", id, m, Some(&self.identity.enc))
     }
 
-    fn load(&self, id: &str, mut cursor: Option<ObjectId>) -> Result<Pull> {
+    /// Load one of many journals. A repository can carry journals for other
+    /// members, which do not verify here. One this clone has verified before must.
+    fn try_load(&self, id: &str, head: ObjectId) -> Result<Option<Pull>> {
+        let known = self.repo.check_pull_head(&self.policy.key(), id, head)?;
+        match self.load(id, Some(head)) {
+            Ok(p) => Ok(Some(p)),
+            Err(e) if known => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn load(&self, id: &str, head: Option<ObjectId>) -> Result<Pull> {
+        if let Some(head) = head {
+            self.repo.check_pull_head(&self.policy.key(), id, head)?;
+        }
+        let mut cursor = head;
         let mut events = Vec::new();
         while let Some(mid) = cursor {
             require(events.len() < LIMIT, "journal too long")?;
@@ -619,6 +641,9 @@ impl Session<'_> {
         for event in events.into_iter().rev() {
             pull.apply(event)?;
         }
+        if let Some(head) = head {
+            self.repo.set_pull_head(&self.policy.key(), id, head)?;
+        }
         Ok(pull)
     }
 
@@ -627,7 +652,7 @@ impl Session<'_> {
     fn last_integration(&self, source: ObjectId, target: ObjectId) -> Result<Option<ObjectId>> {
         let mut landed = BTreeMap::new();
         for (id, &mid) in self.refs.iter().filter(|(k, _)| k.starts_with(PREFIX)) {
-            let Ok(p) = self.load(id, Some(mid)) else {
+            let Some(p) = self.try_load(id, mid)? else {
                 continue;
             };
             if let Some(Event {
@@ -677,8 +702,7 @@ impl Session<'_> {
         if matches!(name, "private_pulls" | "private_report") {
             let mut list = Vec::new();
             for (id, &mid) in self.refs.iter().filter(|(k, _)| k.starts_with(PREFIX)) {
-                // A repository can carry journals for other review pairs.
-                if let Ok(p) = self.load(id, Some(mid)) {
+                if let Some(p) = self.try_load(id, mid)? {
                     if name == "private_pulls" {
                         list.push(p.summary(id, mid, &self.refs)?);
                     } else if p.state == "open" {
@@ -907,6 +931,7 @@ impl Session<'_> {
             .repo
             .seal_bundle(&self.open(target)?, prev, &self.readers, bytes)?;
         let Err(e) = self.publish(id, prev, mid, merge) else {
+            self.repo.set_pull_head(&self.policy.key(), id, mid)?;
             return Ok(mid);
         };
         // A write can land after its reply is lost. Look before reporting failure.

@@ -41,7 +41,7 @@ pub fn read_merge_head(layout: &Layout) -> Result<Option<ObjectId>> {
 /// The conflicted paths recorded for an in-progress merge.
 pub fn read_conflicts(layout: &Layout) -> Result<Vec<String>> {
     match std::fs::read_to_string(merge_conflicts_path(layout)) {
-        Ok(text) => Ok(text.lines().map(|l| l.to_string()).collect()),
+        Ok(text) => Ok(text.lines().map(crate::accepted::unesc).collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -73,7 +73,7 @@ pub fn write(
 ) -> Result<()> {
     atomic_write(
         &merge_conflicts_path(layout),
-        (conflicts.join("\n") + "\n").as_bytes(),
+        (crate::accepted::esc_lines(conflicts) + "\n").as_bytes(),
     )?;
     match decided_root {
         Some(root) => atomic_write(
@@ -100,7 +100,7 @@ pub fn set_conflicts(layout: &Layout, paths: &[String]) -> Result<()> {
     let text = if paths.is_empty() {
         String::new()
     } else {
-        format!("{}\n", paths.join("\n"))
+        format!("{}\n", crate::accepted::esc_lines(paths))
     };
     atomic_write(&merge_conflicts_path(layout), text.as_bytes())
 }
@@ -152,6 +152,21 @@ mod tests {
         let layout = Layout::at(&root);
         std::fs::create_dir_all(&layout.dot_sc).unwrap();
         layout
+    }
+
+    #[test]
+    fn a_conflicted_name_with_a_line_break_stays_one_path() {
+        let root = std::env::temp_dir().join(format!("scl-ms-{}", scl_crypto::random_hex(8)));
+        let layout = Layout::at(&root);
+        std::fs::create_dir_all(&layout.dot_sc).unwrap();
+        let names = vec!["a\nsrc/main.rs".to_string(), "50%0A".into(), "b".into()];
+        write(&layout, &ObjectId::of(b"x"), &names, None).unwrap();
+        assert_eq!(read_conflicts(&layout).unwrap(), names);
+        set_conflicts(&layout, &names[..1]).unwrap();
+        assert_eq!(read_conflicts(&layout).unwrap(), names[..1]);
+        set_conflicts(&layout, &[]).unwrap();
+        assert!(read_conflicts(&layout).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

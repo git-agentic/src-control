@@ -112,6 +112,7 @@ wait_for_port "$PORT"
 echo "server: listening on 127.0.0.1:$PORT (pid $SERVER_PID), auth mandatory ✔"
 
 URL="sc+http://127.0.0.1:$PORT/repo"
+export SC_HTTP_REMOTE="$URL"
 
 echo
 echo "=== 3: no token -> clone rejected (401, auth error) ==="
@@ -128,6 +129,14 @@ echo "=== 4: ro token -> clone succeeds; ro token -> push rejected read-only ===
 SC_HTTP_TOKEN="$RO_TOK" "$SC" clone "$URL" "$W/c-ro" >/dev/null
 [ "$(cat "$W/c-ro/tracked.txt")" = "v1" ] || fail "c-ro: clone content mismatch"
 echo "ro token: clone succeeded ✔"
+
+mkdir "$W/elsewhere"
+if (cd "$W/elsewhere" && SC_HTTP_REMOTE="sc+http://other.example" SC_HTTP_TOKEN="$RO_TOK" \
+    "$SC" clone "$URL" c) 2>"$W/err-other.txt"; then
+  fail "a token for another server must not be sent"
+fi
+grep -q "SC_HTTP_TOKEN was not sent" "$W/err-other.txt" || fail "got: $(cat "$W/err-other.txt")"
+echo "a token meant for another server is not sent ✔"
 
 cd "$W/c-ro"
 printf 'from ro client\n' > from_ro.txt

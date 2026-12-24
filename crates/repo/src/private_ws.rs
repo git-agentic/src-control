@@ -84,7 +84,8 @@ impl Repo {
         let manifest = self
             .manifest_at(&s.base_snapshot)?
             .ok_or_else(|| Error::NotPrivateBranch(s.base_branch.clone()))?;
-        self.open_private(&s.base_branch, s.base_snapshot, manifest, identity)
+        // The session recorded this version when it was the verified tip.
+        self.open_vouched(&s.base_branch, s.base_snapshot, manifest, identity)
     }
 
     pub(crate) fn check_private_dir(&self, s: &WsSession, e: &WsEntry) -> Result<()> {
@@ -243,9 +244,11 @@ impl Repo {
             prev: Some(ctx.manifest_id),
             anchors: ctx.manifest.anchors.clone(),
             closure: index.entries.values().map(|e| e.sealed).collect(),
-            index_ct: index.encrypt(&kek),
+            index_ct: Vec::new(),
             kek_wraps: vec![scl_crypto::wrap_kek_for(&kek, &sk.public())],
         };
+        // No link: this is a new branch, and must not pass as the next version of the source.
+        let manifest = crate::private_trust::seal_manifest(manifest, &index, &kek, None);
         let mid = store.put(Object::Manifest(manifest))?;
         drop(store);
         self.accept_keys(&crate::accepted::branch_scope(branch), &[sk.public()])?;
@@ -346,17 +349,20 @@ impl Repo {
             "sealed receipts",
         )?;
         let kek = scl_crypto::generate_kek();
-        let mid = store.put(Object::Manifest(BranchManifest {
+        let manifest = BranchManifest {
             base: ctx.manifest.base,
             prev,
             anchors: vec![],
             closure: index.entries.values().map(|e| e.sealed).collect(),
-            index_ct: index.encrypt(&kek),
+            index_ct: Vec::new(),
             kek_wraps: keys
                 .iter()
                 .map(|k| scl_crypto::wrap_kek_for(&kek, k))
                 .collect(),
-        }))?;
+        };
+        // No link: every event in a bundle carries its own signature.
+        let manifest = crate::private_trust::seal_manifest(manifest, &index, &kek, None);
+        let mid = store.put(Object::Manifest(manifest))?;
         Ok(mid)
     }
 
@@ -378,7 +384,8 @@ impl Repo {
         let manifest = self
             .manifest_at(&mid)?
             .ok_or_else(|| Error::NotPrivateBranch(branch.into()))?;
-        let ctx = self.open_private(branch, mid, manifest, Some(sk))?;
+        // The receipts inside are signed.
+        let ctx = self.open_vouched(branch, mid, manifest, Some(sk))?;
         Ok(Some(self.read_bundle(ctx)?))
     }
 
@@ -470,7 +477,7 @@ impl Repo {
                     let transcript = transcript
                         .map(|(id, body)| self.attach_private_transcript(manifest, id, body))
                         .transpose()?;
-                    refs::write_branch_tip(self.layout(), &branch, &manifest)?;
+                    self.write_private_tip(&branch, &manifest)?;
                     crate::oplog::record(
                         self.layout(),
                         "private workspace",

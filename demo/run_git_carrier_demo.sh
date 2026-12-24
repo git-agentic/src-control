@@ -263,6 +263,10 @@ scenario() {
   [ "$(cat config/prod.env)" = "DB=$SENT_FILE" ] || fail "keyed clone must decrypt the protected file"
   "$SC" run --identity "$key" -- sh -c "test \"\$API_TOKEN\" = $SENT_SECRET" \
     || fail "keyed clone must inject the secret"
+  ( "$SC" switch hotfix --identity "$key" >/dev/null 2>&1 ) \
+    && fail "a first use must wait until the version is confirmed"
+  tip=$(cd "$a" && "$SC" branch trust hotfix | sed -n 's/^current //p')
+  "$SC" branch trust hotfix --tip "$tip" >/dev/null
   "$SC" switch hotfix --identity "$key" >/dev/null
   [ "$(cat embargo.txt)" = "$SENT_EMBARGO" ] || fail "keyed clone must read the private branch"
   "$SC" log --identity "$key" | grep -q "$SENT_MSG" || fail "keyed clone must read the private log"

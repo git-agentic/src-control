@@ -21,7 +21,7 @@ it as the revocation checklist. Written as OSTIF-audit follow-up T-14 (G-012).
 | Reviewer (required PR approver) | `tonibergholm`, `tonibergholm-codento` | Since 2026-07-18 the `main` ruleset requires **1 approval** from a principal other than the last pusher, plus **code-owner review** (`.github/CODEOWNERS` names both accounts), so the two accounts review each other's PRs (closes audit G-032). |
 | `git-agentic.com` DNS/registrar | Toni Bergholm | Out-of-repo credential. |
 | crates.io publish rights | — (N/A) | Workspace is `publish = false`; no crates.io tokens exist. Revisit at first release (audit T-24 trigger). |
-| GitHub Releases / candidate staging | `tonibergholm`, `tonibergholm-codento` | Tagged `0.x` developer previews (`v0.1.0`–`v0.14.0`) staged via manual `candidate.yml` dispatch and offline-signed per `release/README.md`. |
+| GitHub Releases / candidate staging | `tonibergholm`, `tonibergholm-codento` | Tagged `0.x` developer previews (`v0.1.0`–`v0.15.0`) staged via manual `candidate.yml` dispatch and offline-signed per `release/README.md`. |
 | Security-report handler | Toni Bergholm | Per [`vulnerability-response.md`](../security/vulnerability-response.md). |
 
 ## Non-human principals

@@ -135,6 +135,10 @@ comparables as fee quotes.
 
 ## Pre-audit cleanup
 
+Status 2026-12-22: the specification, stale policy text and list of known limits
+are done. See the [audit scope](../security/audit-scope.md). Choosing a firm,
+funding and freezing a revision remain with the maintainer.
+
 - Freeze a commit/tag and pause crypto-adjacent feature work during review.
 - Reconcile `SECURITY.md` with the current P32 TLS and P33 randomized-protection
   design before soliciting bids; it currently contains stale pre-P32/P33 claims.

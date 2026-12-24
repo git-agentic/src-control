@@ -7,8 +7,9 @@
 //! The tag is `blake3::keyed_hash(local_key, plaintext)` under a random
 //! per-repo key (`.sc/local-key`, 0600), so the cache file alone leaks
 //! nothing — it does not reintroduce the equality oracle this phase closes.
-//! A lost/stale/corrupt cache degrades to spurious re-seals, never
-//! incorrectness and never a hard error.
+//! A lost, stale or corrupt entry never carries wrong content. It costs a re-seal.
+//! The entry also tells a commit which sealed blob the file came from (ADR-0078).
+//! A stale one can refuse a commit, and a lost one removes that check.
 //! Where the key file cannot be made owner-only (neither unix nor Windows, or
 //! the Windows ACL call failed; #214) it is still written with default
 //! permissions and a one-time warning is printed once the cache holds a
@@ -272,7 +273,7 @@ impl ProtectedCache {
                         let tag: [u8; 32] = hex::decode(it.next()?).ok()?.try_into().ok()?;
                         let blob_id = ObjectId::from_str(it.next()?).ok()?;
                         Some((
-                            it.next()?.to_string(),
+                            crate::accepted::unesc(it.next()?),
                             CacheEntry {
                                 mtime_ns,
                                 size,
@@ -331,6 +332,16 @@ impl ProtectedCache {
         (self.tag(plaintext) == e.tag).then_some(e.blob_id)
     }
 
+    /// Forget `rel`: the file there no longer holds content of a sealed one.
+    pub(crate) fn forget(&mut self, rel: &str) {
+        self.entries.remove(rel);
+    }
+
+    /// The sealed blob the file at `rel` was last written from or sealed to.
+    pub(crate) fn recorded(&self, rel: &str) -> Option<ObjectId> {
+        Some(self.entries.get(rel)?.blob_id)
+    }
+
     /// Record that `plaintext` at `rel` seals to `blob_id`. The absolute file
     /// is resolved against the cache's own `root`. Missing stat (file vanished
     /// mid-operation) just skips the entry.
@@ -376,7 +387,8 @@ impl ProtectedCache {
                 e.size,
                 hex::encode(e.tag),
                 e.blob_id.to_hex(),
-                p
+                // A name from the repository must not end the line and start another.
+                crate::accepted::esc(p)
             ));
         }
         if let Some(parent) = path.parent() {
@@ -399,6 +411,20 @@ impl ProtectedCache {
     }
 }
 
+/// Whether `bytes` at `path` are what the sealed blob `id` holds, judged without a
+/// key: by this checkout's record of what it wrote, or, for the oldest format, by
+/// sealing again and comparing. The tree entry's flags are repository data, so
+/// they do not choose the proof. A lost record reads as changed.
+pub(crate) fn proves(
+    cache: Option<&ProtectedCache>,
+    path: &str,
+    bytes: &[u8],
+    id: &ObjectId,
+) -> bool {
+    cache.and_then(|c| c.unchanged(path, bytes)) == Some(*id)
+        || scl_core::Object::blob(scl_crypto::encrypt_path(bytes).0).id() == *id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +439,29 @@ mod tests {
     fn cleanup(layout: &Layout) {
         std::fs::remove_dir_all(&layout.root).unwrap();
         assert!(!layout.root.exists());
+    }
+
+    #[cfg(unix)] // Windows has no such names.
+    #[test]
+    fn a_path_with_a_line_break_stays_one_entry() {
+        let root = std::env::temp_dir().join(format!("scl-cache-nl-{}", scl_crypto::random_hex(8)));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("cache");
+        let hex = "0".repeat(64);
+        let evil = format!("a\n0 0 {hex} {hex} README.md");
+        let id = ObjectId::of(b"x");
+        let mut cache = ProtectedCache::open([1; 32], root.clone(), Some(file.clone()));
+        for name in [evil.as_str(), "100%25 \r", "plain"] {
+            std::fs::write(root.join(name), "text").unwrap();
+            cache.record(name, b"text", id);
+        }
+        cache.save().unwrap();
+        let again = ProtectedCache::open([1; 32], root.clone(), Some(file));
+        for name in [evil.as_str(), "100%25 \r", "plain"] {
+            assert_eq!(again.unchanged(name, b"text"), Some(id), "{name:?}");
+        }
+        assert_eq!(again.recorded("README.md"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

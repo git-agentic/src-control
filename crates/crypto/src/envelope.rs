@@ -137,7 +137,7 @@ const PATH_AAD: &[u8] = b"scl-path-v1";
 /// Convergent file encryption: the data key and nonce are derived from the
 /// plaintext, so identical plaintext yields identical `nonce‖ciphertext` bytes
 /// (stable content-addressed id, perfect dedup). Legacy convergent format — kept
-/// for dual-read comparison only; new seals use `encrypt_path_randomized` (P33).
+/// for dual-read comparison only; new seals use `encrypt_path_bound`.
 /// Returns the blob bytes and the DEK (to be wrapped per recipient and stored
 /// in the snapshot policy).
 pub fn encrypt_path(plaintext: &[u8]) -> (Vec<u8>, Zeroizing<[u8; DEK_LEN]>) {
@@ -169,18 +169,55 @@ pub fn encrypt_path(plaintext: &[u8]) -> (Vec<u8>, Zeroizing<[u8; DEK_LEN]>) {
     (blob, dek)
 }
 
-/// Randomized file encryption (P33): fresh random DEK + random nonce per
-/// seal, so identical plaintext yields different ciphertext every time —
-/// the ADR-0014 equality oracle is closed for content sealed this way.
-/// Blob layout and AAD are identical to `encrypt_path` (`nonce ‖ ct`,
-/// `PATH_AAD`), so `decrypt_path` opens both formats unchanged (dual-read).
-pub fn encrypt_path_randomized(plaintext: &[u8]) -> (Vec<u8>, Zeroizing<[u8; DEK_LEN]>) {
-    encrypt_path_randomized_with_rng(plaintext, &mut OsRng)
+/// Starts every bound blob, so anyone can tell it from an older one without a key.
+const BOUND_MAGIC: &[u8] = b"scl-path-v2\0";
+
+/// The public start of a bound blob: the marker, then the length and text of the
+/// rule it was sealed under. It also starts the associated data, so changing it
+/// breaks the seal.
+fn bound_header(rule: &str) -> Vec<u8> {
+    let len = u32::try_from(rule.len()).expect("a rule is a short path");
+    [BOUND_MAGIC, &len.to_be_bytes(), rule.as_bytes()].concat()
 }
 
-/// `encrypt_path_randomized` with a caller-supplied RNG (deterministic in tests).
-pub fn encrypt_path_randomized_with_rng<R: RngCore + CryptoRng>(
+/// Split a bound blob into its rule and the sealed rest.
+fn split_bound(blob: &[u8]) -> Option<(&str, &[u8])> {
+    let (len, rest) = blob.strip_prefix(BOUND_MAGIC)?.split_first_chunk::<4>()?;
+    let (rule, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+    Some((std::str::from_utf8(rule).ok()?, rest))
+}
+
+/// The rule a sealed file says it was sealed under, or `None` for a file from
+/// before path binding. Anyone can read it, and opening checks it.
+pub fn bound_rule(blob: &[u8]) -> Option<&str> {
+    Some(split_bound(blob)?.0)
+}
+
+/// Seal a file for one repository path and protection rule under a fresh random
+/// DEK and nonce, so identical plaintext yields different ciphertext every time
+/// (P33). Returns the blob and the DEK. The blob opens at no other path, and
+/// shows the rule it belongs to, so a writer without keys cannot bring it under a
+/// rule with more readers unnoticed (ADR-0078).
+pub fn encrypt_path_bound(
     plaintext: &[u8],
+    path: &str,
+    rule: &str,
+) -> (Vec<u8>, Zeroizing<[u8; DEK_LEN]>) {
+    let header = bound_header(rule);
+    let aad = [&header, path.as_bytes()].concat();
+    let (blob, dek) = seal_blob(plaintext, &aad, &mut OsRng);
+    ([header, blob].concat(), dek)
+}
+
+/// The P33 form without a path. Kept so tests can build older repositories.
+#[doc(hidden)]
+pub fn encrypt_path_randomized(plaintext: &[u8]) -> (Vec<u8>, Zeroizing<[u8; DEK_LEN]>) {
+    seal_blob(plaintext, PATH_AAD, &mut OsRng)
+}
+
+fn seal_blob<R: RngCore + CryptoRng>(
+    plaintext: &[u8],
+    aad: &[u8],
     rng: &mut R,
 ) -> (Vec<u8>, Zeroizing<[u8; DEK_LEN]>) {
     let mut dek = Zeroizing::new([0u8; DEK_LEN]);
@@ -194,7 +231,7 @@ pub fn encrypt_path_randomized_with_rng<R: RngCore + CryptoRng>(
             XNonce::from_slice(&nonce),
             Payload {
                 msg: plaintext,
-                aad: PATH_AAD,
+                aad,
             },
         )
         .expect("aead encrypt is infallible for valid inputs");
@@ -205,23 +242,28 @@ pub fn encrypt_path_randomized_with_rng<R: RngCore + CryptoRng>(
     (blob, dek)
 }
 
-/// Decrypt a `nonce‖ciphertext` blob with its DEK (AEAD-verified).
-pub fn decrypt_path(blob: &[u8], dek: &[u8; DEK_LEN]) -> Result<Zeroizing<Vec<u8>>> {
-    if blob.len() < NONCE_LEN {
-        return Err(Error::Decrypt);
-    }
-    let (nonce, ct) = blob.split_at(NONCE_LEN);
-    let cipher = XChaCha20Poly1305::new_from_slice(dek).map_err(|_| Error::Decrypt)?;
-    let pt = cipher
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: ct,
-                aad: PATH_AAD,
-            },
-        )
+/// An opened protected file.
+pub struct OpenedPath {
+    pub bytes: Zeroizing<Vec<u8>>,
+    /// Whether the seal names this path. False for files sealed before ADR-0078,
+    /// which a writer without keys may have moved here.
+    pub bound: bool,
+}
+
+/// Open a protected file at `path`. Content bound to another path fails like any
+/// other corruption. Both unbound forms still open.
+pub fn open_path(blob: &[u8], dek: &[u8; DEK_LEN], path: &str) -> Result<OpenedPath> {
+    let (body, aad, bound) = match split_bound(blob) {
+        Some((rule, body)) => (body, [&bound_header(rule), path.as_bytes()].concat(), true),
+        None => (blob, PATH_AAD.to_vec(), false),
+    };
+    let (nonce, msg) = body.split_at_checked(NONCE_LEN).ok_or(Error::Decrypt)?;
+    let bytes = XChaCha20Poly1305::new_from_slice(dek)
+        .map_err(|_| Error::Decrypt)?
+        .decrypt(XNonce::from_slice(nonce), Payload { msg, aad: &aad })
+        .map(Zeroizing::new)
         .map_err(|_| Error::Decrypt)?;
-    Ok(Zeroizing::new(pt))
+    Ok(OpenedPath { bytes, bound })
 }
 
 /// Wrap a DEK for `recipient` (X25519→HKDF→AEAD); the wrap uses a random
@@ -432,10 +474,40 @@ mod tests {
             blob1, blob2,
             "same plaintext -> identical bytes (convergent)"
         );
-        let out = decrypt_path(&blob1, &dek1).unwrap();
+        let out = open_path(&blob1, &dek1, "p").unwrap().bytes;
         assert_eq!(&out[..], pt);
         let (blob3, _) = encrypt_path(b"different");
         assert_ne!(blob1, blob3);
+    }
+
+    #[test]
+    fn a_bound_file_opens_only_at_its_own_path_and_under_its_own_rule() {
+        let (blob, dek) = encrypt_path_bound(b"secret", "a/b", "a/");
+        let opened = open_path(&blob, &dek, "a/b").unwrap();
+        assert!(opened.bound && opened.bytes.as_slice() == b"secret");
+        assert_eq!(bound_rule(&blob), Some("a/"));
+        for other in ["a/c", "a", "a/b/", "", "b", "/a/b"] {
+            assert!(open_path(&blob, &dek, other).is_err(), "{other}");
+        }
+        // Neither the rule nor the marker can be changed, added or removed.
+        let sealed = &blob[bound_header("a/").len()..];
+        for forged in [
+            bound_header(""),
+            bound_header("a"),
+            bound_header("a/b"),
+            vec![],
+        ] {
+            assert!(open_path(&[&forged, sealed].concat(), &dek, "a/b").is_err());
+        }
+        let (old, dek) = encrypt_path_randomized(b"secret");
+        assert!(!open_path(&old, &dek, "anywhere").unwrap().bound);
+        assert_eq!(bound_rule(&old), None);
+        let marked = [bound_header("a/"), old].concat();
+        assert!(open_path(&marked, &dek, "a/b").is_err());
+        // Damaged headers are no claim at all.
+        for cut in 0..bound_header("a/").len() {
+            assert_eq!(bound_rule(&blob[..cut]), None);
+        }
     }
 
     #[test]
@@ -443,10 +515,10 @@ mod tests {
         let (mut blob, dek) = encrypt_path(b"secret");
         let n = blob.len();
         blob[n - 1] ^= 0xFF;
-        assert!(decrypt_path(&blob, &dek).is_err());
+        assert!(open_path(&blob, &dek, "p").is_err());
         let (good, _) = encrypt_path(b"secret");
         let wrong = [0u8; 32];
-        assert!(decrypt_path(&good, &wrong).is_err());
+        assert!(open_path(&good, &wrong, "p").is_err());
     }
 
     #[test]
@@ -472,16 +544,16 @@ mod tests {
         assert_ne!(blob1, blob2, "equality oracle must be closed");
         assert_ne!(dek1.as_slice(), dek2.as_slice());
         // Dual-read: the unchanged decrypt_path opens a randomized blob.
-        assert_eq!(&decrypt_path(&blob1, &dek1).unwrap()[..], pt);
-        assert_eq!(&decrypt_path(&blob2, &dek2).unwrap()[..], pt);
+        assert_eq!(&open_path(&blob1, &dek1, "p").unwrap().bytes[..], pt);
+        assert_eq!(&open_path(&blob2, &dek2, "p").unwrap().bytes[..], pt);
     }
 
     #[test]
     fn randomized_seal_is_deterministic_under_a_seeded_rng() {
         let mut r1 = rng(7);
         let mut r2 = rng(7);
-        let (b1, _) = encrypt_path_randomized_with_rng(b"x", &mut r1);
-        let (b2, _) = encrypt_path_randomized_with_rng(b"x", &mut r2);
+        let (b1, _) = seal_blob(b"x", PATH_AAD, &mut r1);
+        let (b2, _) = seal_blob(b"x", PATH_AAD, &mut r2);
         assert_eq!(b1, b2);
     }
 }

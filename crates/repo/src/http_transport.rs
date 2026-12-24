@@ -290,6 +290,13 @@ impl ScHttpUrl {
     }
 }
 
+/// Whether the token goes to `url`. A URL from a repository's configuration must
+/// not choose who receives it, or that it travels without TLS.
+fn token_is_for(remote: &str, url: &ScHttpUrl) -> Result<bool> {
+    let r = ScHttpUrl::parse(remote)?;
+    Ok((r.tls, r.port) == (url.tls, url.port) && r.host.eq_ignore_ascii_case(&url.host))
+}
+
 /// Split a URL authority into host and optional port text. A bracketed IPv6
 /// literal (`[::1]:7777`) yields the address in its canonical text form, so
 /// `[::1]` and `[0:0:0:0:0:0:0:1]` share one pin key; `None` means the brackets
@@ -381,10 +388,25 @@ impl HttpTransport {
     /// a clearly-named [`Error::Protocol`] — none of these are wire-protocol
     /// errors, so they must not be mistaken for a `HELLO` failure.
     pub fn connect(url: &ScHttpUrl) -> Result<HttpTransport> {
-        let token = std::env::var("SC_HTTP_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
-        Self::connect_with_token(url, token.as_deref())
+        let var = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
+        let token = var("SC_HTTP_TOKEN");
+        let send = match var("SC_HTTP_REMOTE") {
+            Some(remote) => token_is_for(&remote, url)?,
+            None => false,
+        };
+        let result = Self::connect_with_token(url, token.as_deref().filter(|_| send));
+        if token.is_some() && !send {
+            // Only worth saying when the server wanted it.
+            if let Err(Error::Remote(why)) = &result {
+                return Err(Error::Remote(format!(
+                    "{why}. SC_HTTP_TOKEN was not sent, because SC_HTTP_REMOTE does not name \
+                     this server. If the token is for it, set SC_HTTP_REMOTE={}://{}",
+                    if url.tls { "sc+https" } else { "sc+http" },
+                    url.authority()
+                )));
+            }
+        }
+        result
     }
 
     /// Connect presenting an explicit bearer `token` (or none). `connect`
@@ -2423,8 +2445,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(connect_within(&format!("127.0.0.1:{port}"), SHORT * 10).is_ok());
-        drop(listener);
-        assert!(connect_within(&format!("127.0.0.1:{port}"), SHORT * 10).is_err());
+        // A freed port could be taken by another test at once.
+        assert!(connect_within("127.0.0.1:1", SHORT * 10).is_err());
         // A name that cannot resolve is an error too, within the bound.
         let started = std::time::Instant::now();
         assert!(connect_within("host.invalid:1", Duration::from_secs(5)).is_err());
@@ -2617,6 +2639,21 @@ mod tests {
             };
             assert_eq!(ignored_https_knobs(&plain, odd), vec!["SC_HTTPS_CA_FILE"]);
         }
+    }
+
+    #[test]
+    fn a_token_goes_only_to_the_server_it_is_for() {
+        let url = |s| ScHttpUrl::parse(s).unwrap();
+        let mine = "sc+https://git.example.com:9000";
+        assert!(token_is_for(mine, &url("sc+https://GIT.example.com:9000/any/repo")).unwrap());
+        for other in [
+            "sc+http://git.example.com:9000/repo",
+            "sc+https://git.example.com/repo",
+            "sc+https://git.example.com.evil.test:9000/repo",
+        ] {
+            assert!(!token_is_for(mine, &url(other)).unwrap(), "{other}");
+        }
+        assert!(token_is_for("git.example.com", &url("sc+http://git.example.com/")).is_err());
     }
 
     // ── Task 5: client-side `SC_HTTP_TOKEN` support (`connect_with_token`). ──

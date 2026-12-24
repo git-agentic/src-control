@@ -116,6 +116,11 @@ impl Layout {
     pub fn accepted_recipients_path(&self) -> PathBuf {
         self.dot_sc.join("accepted-recipients")
     }
+    /// `.sc/private-tips` — the last version of each private branch this clone
+    /// verified (ADR-0079). Local state like `.sc/accepted-recipients`.
+    pub fn private_tips_path(&self) -> PathBuf {
+        self.dot_sc.join("private-tips")
+    }
     /// `.sc/tmp` — scratch space for transient files (P25 streaming pack
     /// transfer: spilled sender/receiver pack bodies). Never durable state —
     /// safe to delete at any time; callers that write here are responsible

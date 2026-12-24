@@ -88,6 +88,8 @@ supersedes the old one and update the **Status** line of the superseded record.
 | [0075](0075-review-thresholds.md) | Approval thresholds for private pulls | Accepted | 57 |
 | [0076](0076-desktop-private-pulls.md) | Desktop view for private pulls | Accepted | 58 |
 | [0077](0077-check-workers.md) | Trusted check workers | Accepted | 59 |
+| [0078](0078-path-bound-files.md) | Bind protected files to their path | Accepted | — |
+| [0079](0079-verified-private-branches.md) | Verify each private-branch version | Accepted | — |
 
 See [`ROADMAP.md`](../../ROADMAP.md) for the phase sequence. ADR numbers are
 assigned in creation order, so 0017 — the secret scanner — sequences as phase P5,

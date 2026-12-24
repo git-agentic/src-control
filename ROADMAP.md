@@ -1036,16 +1036,17 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   scalability past hotfix-scale closures (the flat closure list is rewritten
   per commit — fine for a short embargo branch, not for a long-lived one);
   (5) slash-names for local branches so `hotfix/CVE-1234` parses (an
-  independent ref-grammar change, unrelated to access control); and (6) a
+  independent ref-grammar change, unrelated to access control); (6) a
   fetch-time freshness / rollback attestation across non-forge transports
   (`sc+git::`, `sc+s3://`, `sc+wal://`, `ssh://`, `sc+http(s)://`) and global
   freshness against a withholding server (client-pinned rollback detection for
-  `sc+forge::` shipped in P52–P54, ADR-0070–0072).
+  `sc+forge::` shipped in P52–P54, ADR-0070–0072;
+  clones that confirmed a private branch detect rollback of it, ADR-0079); and (7) a
+  way to confirm a private branch once per person instead of once per clone.
 - **Accepted-recipient follow-ons (ADR-0059).** Deferred rather than built:
-  (1) binding protected ciphertext to its path (a format change), so a file
-  relocated under an accepted prefix cannot gain recipients through that
-  prefix's rewrap; (2) pinning the private-branch KEK generation, since `sc undo`
-  can restore a pre-revoke manifest and reuse a retired KEK; (3)
+  (1) and (2) are done in ADR-0078 and ADR-0079; (1b) a record in each clone of the protection
+  rules it has seen, so a dropped rule cannot widen who reads a new file
+  (ADR-0078); (3)
   authenticating the secret registry, since a writer can replace a value under
   an allowed name (`sc verify --require` before `sc run` is the mitigation);
   (4) `sc policy accept --all` (status and the public `sc work` path preflight
