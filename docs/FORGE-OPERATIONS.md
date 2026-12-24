@@ -12,8 +12,8 @@ inventory](../release/README.md) before loading the archive. From the matching
 source checkout, with `DIR` set to the verified download directory, run
 
 ```bash
-docker load -i "$DIR/sc-forge-0.14.0-linux-amd64.tar.gz"
-export SC_FORGE_IMAGE=sc-forge:0.14.0
+docker load -i "$DIR/sc-forge-0.15.0-linux-amd64.tar.gz"
+export SC_FORGE_IMAGE=sc-forge:0.15.0
 forge="$PWD/crates/forge/docker/quickstart.sh"
 bash "$forge" bootstrap
 curl -fsS http://127.0.0.1:3000/api/healthz
@@ -93,8 +93,8 @@ target stopped and retry in a fresh project. Follow [backup and restore](#backup
 before reopening traffic. Rollback excludes writes made after the backup.
 
 For a disposable rehearsal, install Python 3, OpenSSL and Git on the host,
-load the previous verified v0.13.0 image too and run
-`bash "$forge" rehearse sc-forge:0.14.0 sc-forge:0.13.0`. Omit the previous
+load the previous verified v0.14.0 image too and run
+`bash "$forge" rehearse sc-forge:0.15.0 sc-forge:0.14.0`. Omit the previous
 tag for a same-image round trip. The rehearsal checks authenticated clone,
 push and restart, refusal to overwrite a volume, and rollback from the stopped
 backup on a separate volume. It removes its temporary projects and data.
@@ -631,7 +631,8 @@ sc-forge serve --data-dir /data --listen 0.0.0.0:3000 --behind-proxy \
 - **Flags** (defaults in `sc-forge serve --help`): connection and body limits (`--max-connections`, `--max-body-bytes`), git
   concurrency (`--git-concurrency`, `--max-transports`, `--max-transports-per-repo`, `--admission-wait`, plus opt-in
   `--max-transports-per-user` and `--owner-storage-bytes` below), transfer bounds
-  (`--git-timeout`, `--git-idle-timeout`, `--max-pack-size`, `--max-request-bytes`, `--git-memory-limit`), disk (`--min-free-bytes`,
+  (`--git-timeout`, `--git-idle-timeout`, which also ends any response a client stops reading,
+  `--max-pack-size`, `--max-request-bytes`, `--git-memory-limit`), disk (`--min-free-bytes`,
   `--push-reserve`), password hashing (`--argon2-concurrency`), maintenance (below) and `--shutdown-timeout`. Duration flags take
   seconds, 0 is refused where it would mean "no limit", and maintenance durations are capped at ten years.
 

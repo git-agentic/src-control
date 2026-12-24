@@ -162,6 +162,11 @@ def replay(root, v5, legacy, refresh, upgrading):
     sc(legacy, sealed, "switch", "plain")
     sc(legacy, sealed, "switch", "main", "--identity", key)
     assert (sealed / "hidden").read_text() == "protected"
+    if upgrading:
+        # Branches from before versions proved their origin are confirmed once.
+        sc(legacy, sealed, "switch", "draft", "--identity", key, failure="not verified")
+        tip = sc(legacy, sealed, "branch", "trust", "draft").split()[1]
+        sc(legacy, sealed, "branch", "trust", "draft", "--tip", tip)
     sc(legacy, sealed, "switch", "draft", "--identity", key)
     assert (sealed / "draft").read_text() == "private"
     sc(legacy, sealed, "switch", "plain", "--identity", key)

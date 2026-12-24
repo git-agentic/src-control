@@ -611,7 +611,40 @@ impl Repo {
             &all,
             merge_head.or(pick_head),
             checkout,
+            cache.as_deref(),
         )?;
+
+        {
+            let on_disk: std::collections::BTreeSet<&str> = all
+                .iter()
+                .map(|f| f.0.as_str())
+                .chain(protected.iter().map(|f| f.0.as_str()))
+                .collect();
+            let mut entries: BTreeMap<String, u8> = BTreeMap::new();
+            // A completion can also hold plaintext from the other side.
+            let mut roots: Vec<ObjectId> = decided_root.into_iter().collect();
+            if let Some(other) = merge_head.or(pick_head) {
+                roots.push(self.snapshot(&other)?.root);
+            }
+            let store_arc = self.vfs.store();
+            let mut store = store_arc.lock().unwrap();
+            for root in roots {
+                let tree = if partial {
+                    worktree::tree_file_entries_with_perms_sparse(&mut store, root, sparse)?
+                } else {
+                    worktree::tree_file_entries_with_perms(&mut store, root)?
+                };
+                entries.extend(tree.into_iter().map(|(p, e)| (p, e.2)));
+            }
+            crate::protect::refuse_aliases(
+                checkout,
+                &on_disk,
+                tip_entries
+                    .iter()
+                    .map(|(p, e)| (p, e.2))
+                    .chain(entries.iter().map(|(p, perms)| (p, *perms))),
+            )?;
+        }
 
         let mut to_seal: Vec<ProtectedFile> = Vec::new();
         // (path, plaintext) for each sealed path, so its fresh blob id can be
@@ -632,19 +665,13 @@ impl Repo {
             // the workspace file, not the host's. Carry iff the cached id is
             // the prior id (same content AND same recorded seal); a lost or
             // stale cache degrades to a spurious reseal, never incorrectness.
-            let proves =
-                |blob_id: &ObjectId, perms: u8, cache: Option<&crate::cache::ProtectedCache>| {
-                    if perms & scl_core::RANDOMIZED == 0 {
-                        Object::blob(scl_crypto::encrypt_path(&bytes).0).id() == *blob_id
-                    } else {
-                        cache.and_then(|c| c.unchanged(&path, &bytes)) == Some(*blob_id)
-                    }
-                };
+            let proves = |blob_id: &ObjectId, cache: Option<&crate::cache::ProtectedCache>| {
+                crate::cache::proves(cache, &path, &bytes, blob_id)
+            };
             // Decide carry (Some(prior blob id + perms)) vs. seal (None).
             let mut carry: Option<(ObjectId, u8)> = match tip_entries.get(&path) {
                 Some((blob_id, _m, perms))
-                    if perms & scl_core::PROTECTED != 0
-                        && proves(blob_id, *perms, cache.as_deref()) =>
+                    if perms & scl_core::PROTECTED != 0 && proves(blob_id, cache.as_deref()) =>
                 {
                     Some((*blob_id, *perms))
                 }
@@ -673,7 +700,7 @@ impl Repo {
                                 .wrapped
                                 .get(&blob_id)
                                 .is_some_and(|wks| !wks.is_empty())
-                            && proves(&blob_id, perms, cache.as_deref())
+                            && proves(&blob_id, cache.as_deref())
                         {
                             carry = Some((blob_id, perms));
                         }
@@ -704,13 +731,11 @@ impl Repo {
                                     .entry(blob_id)
                                     .or_insert_with(|| prior_wks.clone());
                             }
-                            // Refresh a carried randomized path's cache entry so
+                            // Refresh a carried path's cache entry so
                             // the next commit gets a fast stat hit (optimization
                             // only; the caller persists after the ref moves).
-                            if perms & scl_core::RANDOMIZED != 0 {
-                                if let Some(c) = cache.as_deref_mut() {
-                                    c.record(&path, &bytes, blob_id);
-                                }
+                            if let Some(c) = cache.as_deref_mut() {
+                                c.record(&path, &bytes, blob_id);
                             }
                         }
                         // Prior blob unexpectedly absent (e.g. not a blob) —
@@ -724,6 +749,39 @@ impl Repo {
                 None => {
                     sealed_plaintexts.push((path.clone(), bytes.clone()));
                     to_seal.push((path, bytes, mode, granted, prefix));
+                }
+            }
+        }
+
+        // The checkout holds the plaintext of whatever these trees had at the path.
+        if !to_seal.is_empty() {
+            let mut roots: Vec<ObjectId> = decided_root.into_iter().collect();
+            for id in [tip, merge_head, pick_head].into_iter().flatten() {
+                roots.push(self.snapshot(&id)?.root);
+            }
+            let store_arc = self.vfs.store();
+            let mut store = store_arc.lock().unwrap();
+            for (path, ..) in &to_seal {
+                // What this checkout was last laid from. A push can have replaced
+                // the tip since, so the trees below do not say it all.
+                if let Some(id) = cache.as_deref().and_then(|c| c.recorded(path)) {
+                    if let Ok(Object::Blob(sealed)) = store.get(&id) {
+                        let rule = crate::protect::matching_prefix(&protection, path);
+                        crate::protect::require_bound(&sealed, path, rule)?;
+                    }
+                }
+                for root in &roots {
+                    let found = crate::worktree::tree_entry_at(&mut store, *root, path, partial)?;
+                    let Some((id, _, perms)) = found else {
+                        continue;
+                    };
+                    // A blob this clone lacks was never laid out here either.
+                    if perms & scl_core::PROTECTED != 0 && store.contains(&id) {
+                        if let Object::Blob(sealed) = store.get(&id)? {
+                            let rule = crate::protect::matching_prefix(&protection, path);
+                            crate::protect::require_bound(&sealed, path, rule)?;
+                        }
+                    }
                 }
             }
         }
@@ -1259,6 +1317,7 @@ impl Repo {
         plain: &[(String, Vec<u8>, scl_core::FileMode, u8)],
         other: Option<ObjectId>,
         checkout: &Path,
+        cache: Option<&crate::cache::ProtectedCache>,
     ) -> Result<()> {
         let protected = |perms: &u8| perms & scl_core::PROTECTED != 0;
         let mut bad: Vec<String> = tip_entries
@@ -1268,6 +1327,17 @@ impl Repo {
             })
             .map(|(p, _)| p.clone())
             .collect();
+        // This checkout wrote the file from a sealed one, and a push has replaced
+        // the tip since. Only content the tip already has in plaintext may pass.
+        for (path, bytes, ..) in plain {
+            if cache.is_some_and(|c| c.recorded(path).is_some())
+                && tip_entries.get(path).is_none_or(|(id, _, perms)| {
+                    protected(perms) || *id != Object::blob(bytes.clone()).id()
+                })
+            {
+                bad.push(path.clone());
+            }
+        }
         if let Some(h) = other {
             let root = self.snapshot(&h)?.root;
             // Loaded trees by id, so a flat directory is read once however
@@ -1299,9 +1369,8 @@ impl Repo {
                 }
             }
         }
-        // A rule prefix or protected tip path that `path` could alias, by
-        // ASCII case. Both are indexed once by folded spelling, so each plain
-        // path costs a few lookups and only a match touches the disk.
+        // A protected tip path that `path` could alias, by ASCII case. Indexed
+        // once by folded spelling, so only a match touches the disk.
         let mut aliased: Vec<String> = Vec::new();
         let mut tips: std::collections::HashMap<String, Vec<&str>> = Default::default();
         for (p, (.., perms)) in tip_entries {
@@ -1309,37 +1378,21 @@ impl Repo {
                 tips.entry(p.to_ascii_lowercase()).or_default().push(p);
             }
         }
-        let mut rules: std::collections::HashMap<String, Vec<&str>> = Default::default();
-        for r in &protection.prefixes {
-            let bare = r.prefix.trim_end_matches('/');
-            rules
-                .entry(bare.to_ascii_lowercase())
-                .or_default()
-                .push(bare);
-        }
-        if !rules.is_empty() || !tips.is_empty() {
+        if !tips.is_empty() {
             for (path, ..) in plain {
-                let f = path.to_ascii_lowercase();
-                let by_path = tips
-                    .get(&f)
-                    .is_some_and(|qs| qs.iter().any(|q| same_file(checkout, path, q)));
-                // The path itself and each parent directory, as a rule's bare
-                // form; ASCII folding keeps byte lengths, so the same prefix
-                // cuts the original spelling.
-                let by_rule = !by_path
-                    && f.match_indices('/')
-                        .map(|(i, _)| i)
-                        .chain(std::iter::once(f.len()))
-                        .any(|i| {
-                            rules.get(&f[..i]).is_some_and(|bares| {
-                                bares.iter().any(|b| same_file(checkout, &path[..i], b))
-                            })
-                        });
-                if by_path || by_rule {
+                if tips
+                    .get(&path.to_ascii_lowercase())
+                    .is_some_and(|qs| qs.iter().any(|q| same_file(checkout, path, q)))
+                {
                     aliased.push(path.clone());
                 }
             }
         }
+        aliased.extend(crate::protect::rule_aliases(
+            checkout,
+            plain.iter().map(|f| f.0.as_str()),
+            protection,
+        ));
         if bad.is_empty() && aliased.is_empty() {
             return Ok(());
         }
@@ -1360,15 +1413,11 @@ impl Repo {
             msg += &format!(
                 "protected on a parent but covered by no protection rule: {}; committing would \
                  store plaintext or drop the protection. The rule was removed upstream; {hint}. ",
-                bad.join(", ")
+                scl_core::sanitize_display_line(&bad.join(", "))
             );
         }
         if !aliased.is_empty() {
-            msg += &format!(
-                "differs only in case from a protected path or rule, so a case-insensitive \
-                 checkout would commit its plaintext unsealed: {}; rename it",
-                aliased.join(", ")
-            );
+            msg += &crate::protect::alias_message(&aliased);
         }
         Err(Error::InvalidArgument(msg.trim_end().to_string()))
     }
@@ -1492,17 +1541,7 @@ impl Repo {
                 Some((blob_id, _mode, perms)) if *perms & PROTECTED != 0 => {
                     // Never show protected content; report the change status only.
                     if let Some(bytes) = disk {
-                        let changed = if *perms & scl_core::RANDOMIZED == 0 {
-                            // Convergent (legacy): re-encryption yields an exact
-                            // compare, unchanged from pre-P33.
-                            Object::blob(scl_crypto::encrypt_path(bytes).0).id() != *blob_id
-                        } else {
-                            // Randomized (P33): re-encryption proves nothing; the
-                            // cache is the only public-key-free unchanged proof.
-                            // A miss/disagreement/absent cache reports changed —
-                            // spurious-but-safe, never incorrect.
-                            cache.as_ref().and_then(|c| c.unchanged(path, bytes)) != Some(*blob_id)
-                        };
+                        let changed = !crate::cache::proves(cache.as_ref(), path, bytes, blob_id);
                         if changed {
                             out.push_str(&format!(
                                 "protected file changed: {path} (content not shown)\n"
@@ -2735,8 +2774,8 @@ impl Repo {
     }
 
     /// Re-lay `tip_root` over the tree a stopped merge, pick or rebase left on
-    /// disk (`stopped`), for its abort: no identity, so nothing is decrypted
-    /// and no cache is touched (P33 Task 7 item 7). Deletes only what the
+    /// disk (`stopped`), for its abort: no identity, so nothing is decrypted.
+    /// Records of plain files it writes back go from the cache. Deletes only what the
     /// stop laid and nobody changed, and leaves the rest in the report (#255,
     /// `worktree::materialize_restore`). The caller has already filled the
     /// view (`ensure_view`).
@@ -2751,6 +2790,7 @@ impl Repo {
         // abort discards; an edit of any other file is theirs to keep.
         let mut owned = crate::conflict_plaintext::read(&self.layout)?;
         owned.extend(self.active_conflicts()?);
+        let mut cache = self.open_protected_cache()?;
         let store_arc = self.vfs.store();
         let mut store = store_arc.lock().unwrap();
         // ensure-view-exempt: every caller filled the view before the first removal.
@@ -2762,7 +2802,9 @@ impl Repo {
             protection,
             &self.sparse_spec()?,
             &owned,
+            &mut cache,
         )?;
+        cache.save_best_effort();
         Ok(AbortReport {
             skipped: m.skipped,
             kept: m.kept,
@@ -3256,7 +3298,7 @@ fn stop_write_blocker(
 /// themselves); a path that does not exist is not the same as anything. Off
 /// unix there is no cheap identity, so the answer is a conservative yes.
 #[cfg(unix)]
-fn same_file(root: &Path, a: &str, b: &str) -> bool {
+pub(crate) fn same_file(root: &Path, a: &str, b: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (
         std::fs::symlink_metadata(root.join(a)),
@@ -3268,7 +3310,7 @@ fn same_file(root: &Path, a: &str, b: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-fn same_file(_root: &Path, _a: &str, _b: &str) -> bool {
+pub(crate) fn same_file(_root: &Path, _a: &str, _b: &str) -> bool {
     true
 }
 
@@ -5245,7 +5287,7 @@ mod tests {
         // keeping the `secret/` rule from the protect commit so the next
         // commit routes `secret/x` through the protected split, not `plain`.
         let pt = b"top secret".to_vec();
-        let (cipher, dek) = scl_crypto::encrypt_path_randomized(&pt);
+        let (cipher, dek) = scl_crypto::encrypt_path_bound(&pt, "secret/x", "secret/");
         let randomized_id = Object::blob(cipher.clone()).id();
         let wks = vec![scl_crypto::wrap_dek_for(&dek, &alice_pk)];
 

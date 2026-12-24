@@ -186,7 +186,7 @@ impl Repo {
         root: ObjectId,
         protection: &Protection,
         prefix: &str,
-    ) -> Result<Vec<ObjectId>> {
+    ) -> Result<Vec<(String, ObjectId)>> {
         let store_arc = self.vfs.store();
         let mut store = store_arc.lock().unwrap();
         let entries = worktree::tree_file_entries_with_perms(&mut store, root)?;
@@ -197,7 +197,7 @@ impl Repo {
                     && crate::protect::matching_prefix(protection, path)
                         .is_some_and(|r| r.prefix == prefix)
             })
-            .map(|(_path, (id, _, _))| id)
+            .map(|(path, (id, _, _))| (path, id))
             .collect())
     }
 
@@ -240,7 +240,7 @@ impl Repo {
         let protected_ids = self.protected_blob_ids_under(root, &protection, prefix)?;
         let authorized_id = authorized.public().recipient_id().to_string();
         let new_id = new.recipient_id().to_string();
-        for blob_id in protected_ids {
+        for (path, blob_id) in protected_ids {
             let Some(wks) = protection.wrapped.get(&blob_id) else {
                 continue;
             };
@@ -257,6 +257,20 @@ impl Repo {
                 .find(|w| w.recipient_id == authorized_id)
                 .ok_or_else(|| Error::NotAuthorized(prefix.to_string()))?;
             let dek = scl_crypto::unwrap_dek_with(wk, authorized)?;
+            // Only content sealed for this path may gain a reader through its rule.
+            let cipher = self.vfs.store().lock().unwrap().get(&blob_id)?;
+            let scl_core::Object::Blob(cipher) = cipher else {
+                return Err(Error::CorruptObject(blob_id));
+            };
+            let rule = crate::protect::matching_prefix(&protection, &path);
+            crate::protect::require_bound(&cipher, &path, rule)?;
+            scl_crypto::open_path(&cipher, &dek, &path).map_err(|_| {
+                Error::InvalidArgument(format!(
+                    "{} does not open at its path, so it was moved here or damaged; restore it, \
+                     or remove it with `sc rewrap --drop-unbound`, then grant again",
+                    scl_core::sanitize_display_line(&path)
+                ))
+            })?;
             let new_wk = scl_crypto::wrap_dek_for(&dek, new);
             protection
                 .wrapped
@@ -344,7 +358,7 @@ impl Repo {
 
         let protected_ids = self.protected_blob_ids_under(root, &protection, prefix)?;
         let rid = recipient_id.as_str();
-        for blob_id in protected_ids {
+        for (_, blob_id) in protected_ids {
             if let Some(wks) = protection.wrapped.get_mut(&blob_id) {
                 wks.retain(|w| w.recipient_id != rid);
             }

@@ -687,11 +687,14 @@ fn scenario(fx: Fixture, gated: bool) {
         gated,
         "{cfg}"
     );
-    ok(sc_as(
-        &keyed,
-        Some(&fx.id),
-        &["switch", "hotfix", "--identity", idp],
-    ));
+    // The first use is refused until the version is confirmed with the author.
+    let switch = ["switch", "hotfix", "--identity", idp];
+    let refused = err_text(&sc(&keyed, &switch));
+    assert!(refused.contains("not used it before"), "{refused}");
+    let shown = ok(sc(a, &["branch", "trust", "hotfix"]));
+    let tip = shown.split_whitespace().nth(1).unwrap();
+    ok(sc(&keyed, &["branch", "trust", "hotfix", "--tip", tip]));
+    ok(sc_as(&keyed, Some(&fx.id), &switch));
     assert_eq!(
         std::fs::read_to_string(keyed.join("embargo.txt")).unwrap(),
         "embargoed fix\n"

@@ -1239,18 +1239,6 @@ mod tests {
         assert!(!root.exists(), "test must leave no residue");
     }
 
-    /// The (blob id, perms) at `path` in `snapshot`'s tree.
-    fn protected_entry_at(repo: &Repo, snapshot: ObjectId, path: &str) -> (ObjectId, u8) {
-        let store_arc = repo.vfs().store();
-        let mut store = store_arc.lock().unwrap();
-        let root = store.get_snapshot(&snapshot).unwrap().root;
-        let (id, _mode, perms) = *tree_file_entries_with_perms(&mut store, root)
-            .unwrap()
-            .get(path)
-            .unwrap();
-        (id, perms)
-    }
-
     /// A protected repo with `secret/a.txt` committed as `base\n` on `main`
     /// and a `feature` branch forked from it.
     fn protected_fork(tag: &str) -> (std::path::PathBuf, Repo, scl_crypto::SecretKey) {
@@ -1336,36 +1324,34 @@ mod tests {
     }
 
     #[test]
-    fn resolve_theirs_carries_a_convergent_blob_from_their_side() {
-        let (root, repo, alice_sk) = protected_fork("resolve-theirs-convergent");
+    fn a_conflict_with_an_older_file_refuses_before_anything_changes() {
+        let (root, repo, alice_sk) = protected_fork("conflict-older-file");
         let alice_pk = alice_sk.public();
         std::fs::write(root.join("secret/a.txt"), b"ours\n").unwrap();
-        repo.commit("me", "ours edits secret").unwrap();
+        let ours = repo.commit("me", "ours edits secret").unwrap();
         repo.switch_with_identity("feature", Some(&alice_sk))
             .unwrap();
-        let theirs_tip = commit_convergent_secret(&repo, b"theirs\n", &alice_pk);
-        let (theirs_blob, theirs_perms) = protected_entry_at(&repo, theirs_tip, "secret/a.txt");
-        assert_eq!(theirs_perms & scl_core::RANDOMIZED, 0, "setup: convergent");
+        commit_convergent_secret(&repo, b"theirs\n", &alice_pk);
         repo.switch_with_identity("main", Some(&alice_sk)).unwrap();
 
         let err = repo
             .merge_with_identity("feature", "me", Some(&alice_sk))
             .unwrap_err();
-        assert!(matches!(err, Error::MergeConflicts(1)), "got {err:?}");
-        repo.resolve_path("secret/a.txt", ResolveSide::Theirs, Some(&alice_sk))
-            .unwrap();
-        let merged = repo.commit("me", "take theirs").unwrap();
+        assert!(err.to_string().contains("--allow-unbound"), "{err}");
+        assert!(!repo.merge_in_progress());
+        assert_eq!(repo.head_tip().unwrap(), Some(ours));
+        assert_eq!(std::fs::read(root.join("secret/a.txt")).unwrap(), b"ours\n");
 
-        let (blob, perms) = protected_entry_at(&repo, merged, "secret/a.txt");
-        assert_eq!((blob, perms), (theirs_blob, theirs_perms));
-        // Still decryptable: a fresh checkout of the merge gets their plaintext.
+        // Once their side is checked and sealed again, the merge works as usual.
         repo.switch_with_identity("feature", Some(&alice_sk))
             .unwrap();
+        repo.rewrap_allowing(&alice_sk, &[], &[], false, false, &["secret/".into()])
+            .unwrap();
         repo.switch_with_identity("main", Some(&alice_sk)).unwrap();
-        assert_eq!(
-            std::fs::read(root.join("secret/a.txt")).unwrap(),
-            b"theirs\n"
-        );
+        assert!(matches!(
+            repo.merge_with_identity("feature", "me", Some(&alice_sk)),
+            Err(Error::MergeConflicts(1))
+        ));
 
         drop(repo);
         std::fs::remove_dir_all(&root).unwrap();

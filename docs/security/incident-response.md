@@ -84,7 +84,7 @@ CI secrets exfiltration.
   see class 3.
 - **Outbound** (we shipped it onward): nothing is published to crates.io
   (`publish = false`), so the outbound surface is people building from git plus
-  tagged `0.x` Linux developer preview releases (`v0.1.0`–`v0.14.0`: `sc`,
+  tagged `0.x` Linux developer preview releases (`v0.1.0`–`v0.15.0`: `sc`,
   Tauri `.deb`, and `sc-forge` Docker archives with signed `provenance.json`).
   Disclose prominently (README banner + advisory + affected release notes),
   identify the bad commit range and affected artifact digests/tags, disavow any

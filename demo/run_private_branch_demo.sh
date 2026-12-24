@@ -124,11 +124,25 @@ run_demo() {
   echo "=== [$run_label] 5: MEMBERSHIP — grant bob, then revoke (KEK rotation) ==="
   cd "$origin"
   "$SC" branch grant hotfix --to bob --identity "$work/alice.key" >/dev/null
+  tip=$("$SC" branch trust hotfix | sed -n 's/^current //p')
   "$SC" clone "$origin" "$work/bob-before" >/dev/null
   cd "$work/bob-before"
+  ( "$SC" switch hotfix --identity "$work/bob.key" >/dev/null 2>&1 ) \
+    && fail "a first use must wait until bob confirms the version"
+  "$SC" branch trust hotfix --tip "$tip" >/dev/null   # the id alice read out to bob
   "$SC" switch hotfix --identity "$work/bob.key" >/dev/null
   grep -q "$SENTINEL" "$SENTINEL_PATH" || fail "granted bob must read the fix"
   echo "bob (granted) reads the embargoed fix ✔"
+  cd "$origin"
+  "$SC" switch hotfix --identity "$work/alice.key" >/dev/null
+  echo "second change" > update.txt
+  "$SC" commit -m "more work" --author alice --identity "$work/alice.key" >/dev/null
+  "$SC" switch main --identity "$work/alice.key" >/dev/null
+  cd "$work/bob-before"
+  "$SC" fetch origin >/dev/null 2>&1
+  "$SC" branch update hotfix --identity "$work/bob.key" >/dev/null
+  grep -q "second change" update.txt || fail "bob's clone must take the update"
+  echo "bob's existing clone takes an update without comparing ids again ✔"
   cd "$origin"
   "$SC" branch revoke hotfix --recipient-id "$BOB_ID" --identity "$work/alice.key" | head -1
   "$SC" clone "$origin" "$work/bob-after" >/dev/null

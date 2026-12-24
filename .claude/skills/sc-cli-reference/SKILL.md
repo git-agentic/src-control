@@ -59,6 +59,12 @@ cargo run --bin sc -- branch revoke <name> --recipient-id <id> --identity <key> 
                                              # remaining (zero content plaintext, zero id churn;
                                              # a revoked recipient keeps what they already
                                              # fetched — rotation ≠ erasure)
+cargo run --bin sc -- branch trust <name> [--tip <full id>]   # show or confirm the version this
+                                             # clone trusts, after comparing it with a member
+                                             # (ADR-0079)
+cargo run --bin sc -- branch update <name> [--remote origin] --identity <key>   # after `sc fetch`:
+                                             # take the fetched version if it continues the
+                                             # confirmed one
 cargo run --bin sc -- branch publish <name> --identity <key>   # replay the sealed history as
                                              # PUBLIC commits (messages/authors kept, new ids by
                                              # construction, published commits start unsigned);
@@ -136,7 +142,7 @@ cargo run --bin sc -- secret rotate <name> [--value <new> | --value-stdin] [--to
 cargo run --bin sc -- escrow set <pubkey-or-name>              # break-glass recovery key
                                                                 # (replace-with-one sugar, P17)
 bash demo/run_lifecycle_demo.sh                                # rotation + escrow proof
-cargo run --bin sc -- rewrap [--identity <key>] [--dry-run] [--rotate]   # one-commit bulk reseal of all
+cargo run --bin sc -- rewrap [--identity <key>] [--dry-run] [--rotate] [--allow-unbound <path>] | --drop-unbound <path>   # one-commit bulk reseal of all
                                               # secrets + protected wrap lists to current
                                               # recipient/escrow sets (skip-and-report;
                                               # exits 1 when entries were skipped); also
@@ -267,7 +273,7 @@ cargo run --bin sc -- rebase --abort          # abandon a stopped rebase; restor
                                               # pre-rebase working tree (P19)
 cargo run --bin sc -- amend [-m <msg>]        # rebuild the tip from the working tree, tip's
                                               # own parents kept, message kept unless -m (P19)
-cargo run --bin sc -- undo                    # revert the last operation (again = redo)
+cargo run --bin sc -- undo [--identity <key>]                    # revert the last operation (again = redo)
 cargo run --bin sc -- oplog                   # list recent operations
 bash demo/run_history_demo.sh                 # cherry-pick/rebase/undo round-trip proof
 bash demo/run_protected_merge_demo.sh         # protected merge & replay proof (P15)
@@ -421,7 +427,9 @@ cargo run --bin sc -- serve token rotate <label>   # new secret, same label/scop
 cargo run --bin sc -- serve token remove <label>   # drop a token by label (P29)
 cargo run --bin sc -- serve token list [--json]    # list labels, scopes, expiry (EXPIRED
                                               # flagged), never the raw value (P29)
-                                              # client: SC_HTTP_TOKEN=<raw> sc clone/fetch/push
+                                              # client: SC_HTTP_TOKEN=<raw> plus
+                                              # SC_HTTP_REMOTE=sc+https://host:port, or the
+                                              # token is not sent (ADR-0040)
                                               # sc+http://... presents the bearer on every
                                               # connection once any token is configured (P29)
 cargo run --bin sc -- clone sc+http://host[:port]/repo <dst>   # clone over sc+http:// (P26;

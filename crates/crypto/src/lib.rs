@@ -19,13 +19,14 @@ pub mod signing;
 
 pub use credentials::{ct_eq, generate_token, hash_password, hash_token, verify_password, warm_up};
 pub use envelope::{
-    decrypt_path, encrypt_path, encrypt_path_randomized, encrypt_path_randomized_with_rng, open,
-    revoke, rewrap_for, seal, unwrap_dek_with, wrap_dek_for,
+    bound_rule, encrypt_path, encrypt_path_bound, encrypt_path_randomized, open, open_path, revoke,
+    rewrap_for, seal, unwrap_dek_with, wrap_dek_for, OpenedPath,
 };
 pub use error::{Error, Result};
 pub use key::{generate_keypair, PublicKey, RecipientId, SecretKey};
 pub use private::{
     generate_kek, open_object, seal_object, unwrap_kek_with, wrap_kek_for, BranchIndex, IndexEntry,
+    IndexLink,
 };
 pub use provider::{FileKeyProvider, KeyProvider};
 pub use signing::{

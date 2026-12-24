@@ -28,6 +28,8 @@ const NONCE_LEN: usize = 24;
 /// swapped for one another (or for a P7 path blob, which uses `scl-path-v1`).
 const SEALED_AAD: &[u8] = b"scl-sealed-object-v1";
 const INDEX_AAD: &[u8] = b"scl-branch-index-v1";
+const BOUND_INDEX_AAD: &[u8] = b"scl-branch-index-v2\0";
+const LINK_CONTEXT: &str = "src-control private branch link v1";
 
 /// Generate a fresh branch KEK from the OS CSPRNG.
 pub fn generate_kek() -> Zeroizing<[u8; KEY_LEN]> {
@@ -159,7 +161,84 @@ impl Drop for BranchIndex {
     }
 }
 
+/// Proof that a manifest was made by someone holding the previous branch key.
+/// Kept inside the encrypted index, so only recipients can read it.
+pub struct IndexLink([u8; KEY_LEN]);
+
+impl IndexLink {
+    /// A key to authenticate the step to `kek`, for a manifest with id `core`.
+    fn new(prev_kek: &[u8; KEY_LEN], core: &[u8; 32], kek: &[u8; KEY_LEN]) -> Self {
+        let key = Zeroizing::new(blake3::derive_key(LINK_CONTEXT, prev_kek));
+        let mut mac = blake3::Hasher::new_keyed(&key);
+        mac.update(core).update(kek);
+        IndexLink(*mac.finalize().as_bytes())
+    }
+
+    /// Whether a holder of `prev_kek` made this step.
+    pub fn follows(&self, prev_kek: &[u8; KEY_LEN], core: &[u8; 32], kek: &[u8; KEY_LEN]) -> bool {
+        crate::ct_eq(&self.0, &Self::new(prev_kek, core, kek).0)
+    }
+}
+
 impl BranchIndex {
+    /// Encrypt the index for one manifest. `core` identifies every other field
+    /// of that manifest, so neither the index nor a field can be reused in
+    /// another one. `prev_kek` is the key of the manifest it replaces, and is
+    /// `None` only when there is none or the caller authenticates it otherwise.
+    pub fn seal(
+        &self,
+        kek: &[u8; KEY_LEN],
+        core: &[u8; 32],
+        prev_kek: Option<&[u8; KEY_LEN]>,
+    ) -> Vec<u8> {
+        let link = prev_kek.map_or([0; KEY_LEN], |prev| IndexLink::new(prev, core, kek).0);
+        let body = self.encode();
+        let mut msg = Zeroizing::new(Vec::with_capacity(KEY_LEN + body.len()));
+        msg.extend_from_slice(&link);
+        msg.extend_from_slice(&body);
+        let mut nonce = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let ct = XChaCha20Poly1305::new_from_slice(kek)
+            .expect("32-byte KEK")
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &msg,
+                    aad: &[BOUND_INDEX_AAD, core].concat(),
+                },
+            )
+            .expect("aead encrypt is infallible for valid inputs");
+        [nonce.as_slice(), &ct].concat()
+    }
+
+    /// Open an index written by [`BranchIndex::seal`], or the older form, which
+    /// has no link and can have been moved between manifests.
+    pub fn open(
+        index_ct: &[u8],
+        kek: &[u8; KEY_LEN],
+        core: &[u8; 32],
+    ) -> Result<(BranchIndex, Option<IndexLink>)> {
+        if index_ct.len() < NONCE_LEN {
+            return Err(Error::Decrypt);
+        }
+        let (nonce, ct) = index_ct.split_at(NONCE_LEN);
+        let bound = XChaCha20Poly1305::new_from_slice(kek)
+            .map_err(|_| Error::Decrypt)?
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ct,
+                    aad: &[BOUND_INDEX_AAD, core].concat(),
+                },
+            );
+        let Ok(bound) = bound.map(Zeroizing::new) else {
+            return Ok((BranchIndex::decrypt(index_ct, kek)?, None));
+        };
+        let (link, body) = bound.split_at_checked(KEY_LEN).ok_or(Error::Decrypt)?;
+        let link = IndexLink(link.try_into().expect("split at 32"));
+        Ok((BranchIndex::decode(body)?, Some(link)))
+    }
+
     /// Serialize to the fixed-width index codec (all fields are 32-byte ids or
     /// keys, so no length-prefixing is needed beyond the entry count).
     fn encode(&self) -> Zeroizing<Vec<u8>> {
@@ -329,7 +408,27 @@ mod tests {
         // A sealed object cannot be opened by the path decryptor even with the
         // right DEK: the AAD domains are distinct on purpose.
         let (payload, dek) = seal_object(b"x");
-        assert!(crate::envelope::decrypt_path(&payload, &dek).is_err());
+        assert!(crate::envelope::open_path(&payload, &dek, "p").is_err());
+    }
+
+    #[test]
+    fn a_sealed_index_belongs_to_one_manifest_and_one_predecessor() {
+        let [old, new, core, other] = [1u8, 2, 3, 4].map(|b| [b; 32]);
+        let index = BranchIndex::default();
+        let ct = index.seal(&new, &core, Some(&old));
+        let (_, link) = BranchIndex::open(&ct, &new, &core).unwrap();
+        let link = link.unwrap();
+        assert!(link.follows(&old, &core, &new));
+        assert!(!link.follows(&new, &core, &new));
+        assert!(!link.follows(&old, &other, &new));
+        assert!(!link.follows(&old, &core, &other));
+        assert!(BranchIndex::open(&ct, &new, &other).is_err());
+        assert!(BranchIndex::open(&ct, &old, &core).is_err());
+        let first = index.seal(&new, &core, None);
+        let (_, none) = BranchIndex::open(&first, &new, &core).unwrap();
+        assert!(!none.unwrap().follows(&old, &core, &new));
+        let legacy = index.encrypt(&new);
+        assert!(BranchIndex::open(&legacy, &new, &core).unwrap().1.is_none());
     }
 
     #[test]

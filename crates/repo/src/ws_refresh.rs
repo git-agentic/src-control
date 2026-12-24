@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use scl_core::{FileMode, Object, ObjectId, Protection, Store, PROTECTED, RANDOMIZED};
+use scl_core::{FileMode, Object, ObjectId, Protection, Store, PROTECTED};
 
 use crate::cache::ProtectedCache;
 use crate::error::{Error, Result};
@@ -140,12 +140,13 @@ fn plain_of(
     perms: u8,
     protection: &Protection,
     identity: Option<&scl_crypto::SecretKey>,
+    path: &str,
 ) -> Option<scl_crypto::Zeroizing<Vec<u8>>> {
     if perms & PROTECTED == 0 {
         return None;
     }
     match store.get(blob) {
-        Ok(Object::Blob(bytes)) => decrypt_protected(&bytes, blob, protection, identity),
+        Ok(Object::Blob(bytes)) => decrypt_protected(&bytes, blob, protection, identity, path),
         _ => None,
     }
 }
@@ -179,11 +180,7 @@ fn holds(
     if let Some(pt) = plain {
         return bytes[..] == *pt;
     }
-    if perms & RANDOMIZED != 0 {
-        cache.unchanged(p, &bytes) == Some(blob)
-    } else {
-        Object::blob(scl_crypto::encrypt_path(&bytes).0).id() == blob
-    }
+    crate::cache::proves(Some(cache), p, &bytes, &blob)
 }
 
 /// The disk state of path `p` against the candidate's record of it (`prior`) and,
@@ -253,7 +250,7 @@ fn hidden_additions(
         // A protected rule file is what the checkout holds decrypted.
         let text =
             if perms & PROTECTED != 0 {
-                match decrypt_protected(&stored, rules, prot, identity) {
+                match decrypt_protected(&stored, rules, prot, identity, ".scignore") {
                     Some(pt) => pt.to_vec(),
                     None => return Err(Error::InvalidArgument(
                         ".scignore is protected and this key cannot read it, so refresh cannot \
@@ -372,7 +369,7 @@ fn plan_checkout(
                 continue;
             }
         }
-        let prior_plain = plain_of(store, blob, *perms, cand_protection, identity);
+        let prior_plain = plain_of(store, blob, *perms, cand_protection, identity, p);
         check_prior(
             &full,
             p,
@@ -413,7 +410,7 @@ fn plan_checkout(
         // The result's plaintext, when this key opens it.
         let target_plain = if protected {
             match store.get(blob)? {
-                Object::Blob(bytes) => decrypt_protected(&bytes, blob, protection, identity),
+                Object::Blob(bytes) => decrypt_protected(&bytes, blob, protection, identity, p),
                 _ => continue,
             }
         } else {
@@ -435,7 +432,7 @@ fn plan_checkout(
         {
             // Verified by plaintext: make sure the cache says so too, or the
             // next diff would read this untouched file as an edit.
-            if let (Some(pt), true) = (&target_plain, perms & RANDOMIZED != 0) {
+            if let Some(pt) = &target_plain {
                 cache.record(p, &pt[..], *blob);
             }
             continue;
@@ -481,7 +478,7 @@ fn plan_checkout(
             }
         } else {
             let prior_plain =
-                prior.and_then(|(b, pp)| plain_of(store, &b, pp, cand_protection, identity));
+                prior.and_then(|(b, pp)| plain_of(store, &b, pp, cand_protection, identity, p));
             check_prior(
                 &full,
                 p,
@@ -521,7 +518,7 @@ fn apply_plan(
         if under_symlink(&job.dir, p) {
             return Err(changed_since_read(p));
         }
-        let prior_plain = plain_of(store, blob, *perms, &job.cand_protection, identity);
+        let prior_plain = plain_of(store, blob, *perms, &job.cand_protection, identity, p);
         check_prior(
             &full,
             p,
@@ -552,7 +549,7 @@ fn apply_plan(
         }
         let pt = if protected {
             Some(
-                decrypt_protected(&bytes, blob, &job.protection, identity).ok_or_else(|| {
+                decrypt_protected(&bytes, blob, &job.protection, identity, p).ok_or_else(|| {
                     Error::InvalidArgument(format!("{p}: the key stopped opening it mid-refresh"))
                 })?,
             )
@@ -560,7 +557,7 @@ fn apply_plan(
             None
         };
         let prior_plain =
-            prior.and_then(|(b, pp)| plain_of(store, &b, pp, &job.cand_protection, identity));
+            prior.and_then(|(b, pp)| plain_of(store, &b, pp, &job.cand_protection, identity, p));
         check_prior(
             &full,
             p,
@@ -578,12 +575,10 @@ fn apply_plan(
         if let Some(pt) = pt {
             scl_core::fsutil::atomic_write_durable(&full, &pt[..])?;
             apply_file_mode(&full, *mode)?;
-            if perms & RANDOMIZED != 0 {
-                // Saved at once: a kill before the end of this workspace must
-                // still leave the record that tells this write from an edit.
-                job.cache.record(p, &pt[..], *blob);
-                job.cache.save_best_effort();
-            }
+            // Saved at once: a kill before the end of this workspace must
+            // still leave the record that tells this write from an edit.
+            job.cache.record(p, &pt[..], *blob);
+            job.cache.save_best_effort();
         } else {
             scl_core::fsutil::atomic_write_durable(&full, &bytes[..])?;
             apply_file_mode(&full, *mode)?;
@@ -734,7 +729,8 @@ impl Repo {
         let manifest = self
             .manifest_at(&to)?
             .ok_or_else(|| Error::NotPrivateBranch(branch.into()))?;
-        let target = self.open_private(branch, to, manifest, identity)?;
+        // The tip was verified just above, or when an earlier run recorded it.
+        let target = self.open_vouched(branch, to, manifest, identity)?;
         let from = session.base_snapshot;
         let name = session.name.as_deref();
         let live = self.idle_live(name, &session)?;

@@ -34,6 +34,10 @@ dependency; constant-time compare is std-implementable — no TLS, no new crate)
    on a miss. Tokens are `sct-<hex>` (256-bit random), stored as
    `{label, hash = BLAKE3(raw), scope = ro|rw}`; the raw token is printed once and never
    persisted. The client presents it via `SC_HTTP_TOKEN` (the `SC_SSH`/`SC_GIT` pattern).
+   Since v0.15 it is sent only to the server named in `SC_HTTP_REMOTE`, for example
+   `sc+https://git.example.com:8730`. Scheme, host and port must match, so a URL in a
+   repository's configuration cannot choose who receives the token. One command can
+   authenticate to one server this way.
 3. **Read-only enforcement.** `--read-only`, or a matched `ro`-scope token, sets a
    per-connection `read_only` flag threaded into `wire::serve_with_policy`, which rejects
    the three mutating verbs (`PutObject`/`PutPack`/`UpdateRef`) **before any store write**

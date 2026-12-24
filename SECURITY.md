@@ -2,7 +2,7 @@
 
 ## ⚠️ Pre-1.0, pre-audit — do not trust production secrets to it yet
 
-src-control is a **pre-1.0 (`0.14.0`)** system whose cryptography has **not had an
+src-control is a **pre-1.0 (`0.15.0`)** system whose cryptography has **not had an
 independent security audit**. It implements real cryptographic features —
 committed-secret envelope encryption, encrypted protected paths, private
 branches, Ed25519 signed provenance, and in-binary TLS — but they are MVP
@@ -61,14 +61,14 @@ it are consolidated in [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md). In brief:
 
 ## Supported Versions
 
-The project is pre-1.0. Tagged `0.x` developer previews (`v0.1.0`–`v0.14.0`)
+The project is pre-1.0. Tagged `0.x` developer previews (`v0.1.0`–`v0.15.0`)
 are cut from `main`, but only `main` (and the next preview cut from it)
 receives security fixes — older `0.x` tags do not receive backports.
 
 | Version | Supported          |
 | ------- | ------------------ |
 | `main`  | :white_check_mark: |
-| `0.x` tags (up to `v0.14.0`) | :x: (no backports; upgrade to latest / `main`) |
+| `0.x` tags (up to `v0.15.0`) | :x: (no backports; upgrade to latest / `main`) |
 
 ## Reporting a Vulnerability
 
@@ -129,5 +129,7 @@ response](docs/security/vulnerability-response.md) · [incident
 response](docs/security/incident-response.md) · [data handling &
 retention](docs/security/data-handling.md) · [third-party
 inventory](docs/security/third-party-inventory.md) · [opsec
-baseline](docs/security/opsec-baseline.md). The access inventory lives at
+baseline](docs/security/opsec-baseline.md) · [cryptographic
+specification](docs/security/crypto-spec.md) · [independent audit
+scope](docs/security/audit-scope.md). The access inventory lives at
 [`docs/agents/ACCESS.md`](docs/agents/ACCESS.md).

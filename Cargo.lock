@@ -1584,7 +1584,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1767,7 +1767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2166,7 +2166,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3899,9 +3899,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libdbus-sys"
@@ -4067,9 +4067,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.2"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d65c71f1ce40ab09135ce117d742b9f8a19ff91a41a8b57ed50bc2de59c427"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "wasi",
@@ -5085,7 +5085,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5208,7 +5208,7 @@ dependencies = [
 
 [[package]]
 name = "scl-cli"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5225,7 +5225,7 @@ dependencies = [
 
 [[package]]
 name = "scl-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blake3",
  "hex",
@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "scl-crypto"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -5256,7 +5256,7 @@ dependencies = [
 
 [[package]]
 name = "scl-desktop"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "scl-core",
  "scl-crypto",
@@ -5270,7 +5270,7 @@ dependencies = [
 
 [[package]]
 name = "scl-forge"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5292,7 +5292,7 @@ dependencies = [
 
 [[package]]
 name = "scl-gitio"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "gix",
@@ -5302,7 +5302,7 @@ dependencies = [
 
 [[package]]
 name = "scl-objio"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -5314,7 +5314,7 @@ dependencies = [
 
 [[package]]
 name = "scl-repo"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blake3",
  "hex",
@@ -5333,7 +5333,7 @@ dependencies = [
 
 [[package]]
 name = "scl-tlsio"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "hex",
  "rcgen",
@@ -5346,7 +5346,7 @@ dependencies = [
 
 [[package]]
 name = "scl-vfs"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "scl-core",
  "thiserror 2.0.21",
@@ -6165,7 +6165,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6274,9 +6274,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -6285,7 +6285,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -6888,7 +6888,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7230,7 +7230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

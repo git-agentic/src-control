@@ -57,7 +57,7 @@ struct WalView {
     /// branch -> tip, after replaying the parent chain oldest-first.
     refs: BTreeMap<String, ObjectId>,
     /// object id -> (pack hash, offset, length), from every on-chain pack's idx.
-    index: BTreeMap<ObjectId, (String, u64, u64)>,
+    index: BTreeMap<ObjectId, (std::sync::Arc<str>, u64, u64)>,
     /// Every on-chain pack hash in chain order (checkpoint fold first, then
     /// the tail) — retained so a checkpoint fold (`maybe_fold_checkpoint`)
     /// is a pure copy: it never needs to re-walk the log or re-derive the
@@ -169,6 +169,30 @@ enum Leaf {
 /// against `get_object`/`get_pack`.
 fn capped(what: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
     capped_to(what, bytes, scl_core::DEFAULT_MAX_OBJECT_SIZE)
+}
+
+/// All pack indexes of one remote together, about 11 million objects. Each index
+/// is capped on its own, but a hostile remote can name many. Someone who knows
+/// the remote is that large raises it with `SC_MAX_INDEX_BYTES`.
+const MAX_INDEX_BYTES: usize = 512 << 20;
+
+fn max_index_bytes() -> Result<usize> {
+    match std::env::var("SC_MAX_INDEX_BYTES") {
+        Ok(v) => v.parse().map_err(|_| {
+            Error::InvalidArgument("SC_MAX_INDEX_BYTES must be a number of bytes".into())
+        }),
+        Err(_) => Ok(MAX_INDEX_BYTES),
+    }
+}
+
+fn index_budget(left: usize, next: usize) -> Result<usize> {
+    left.checked_sub(next).ok_or_else(|| {
+        Error::Wal(
+            "pack indexes of this remote are too large to load; if it really holds more than \
+             about 11 million objects, raise SC_MAX_INDEX_BYTES (default 536870912)"
+                .into(),
+        )
+    })
 }
 
 fn capped_to(what: &str, bytes: Vec<u8>, max: usize) -> Result<Vec<u8>> {
@@ -628,15 +652,18 @@ impl BucketTransport {
         // packs + tail packs), fetching each idx exactly as today.
         let mut index = BTreeMap::new();
         let mut pack_sizes = BTreeMap::new();
+        let mut left = max_index_bytes()?;
         for hash in &packs {
             let Fetched::New { bytes, .. } = self.bucket.get(&idx_key(hash), None)? else {
                 return Err(self.gone(format!("pack {hash} on chain but idx absent")));
             };
             let bytes = capped("pack idx", bytes)?;
+            left = index_budget(left, bytes.len())?;
             let entries = parse_index(&bytes)?;
             pack_sizes.insert(hash.clone(), declared_pack_len(&entries));
+            let pack: std::sync::Arc<str> = hash.as_str().into();
             for IndexEntry { id, offset, length } in entries {
-                index.insert(id, (hash.clone(), offset, length));
+                index.insert(id, (pack.clone(), offset, length));
             }
         }
         // Packs a compaction retired will never be asked about again.
@@ -677,11 +704,11 @@ impl BucketTransport {
                 .ok_or(Error::CorruptObject(*id))?
         };
         let mut cache = self.pack_cache.borrow_mut();
-        if cache.as_ref().map(|(h, _)| h.as_str()) != Some(hash.as_str()) {
+        if cache.as_ref().map(|(h, _)| h.as_str()) != Some(&*hash) {
             let Fetched::New { bytes, .. } = self.bucket.get(&pack_key(&hash), None)? else {
                 return Err(self.gone(format!("pack {hash} on chain but body absent")));
             };
-            *cache = Some((hash.clone(), bytes));
+            *cache = Some((hash.to_string(), bytes));
         }
         let (_, pack) = cache.as_ref().unwrap();
         Ok(read_object_at_bounded(pack, offset, id, scl_core::max_object_size())?.encode())
@@ -1422,6 +1449,14 @@ mod tests {
         let over = vec![0u8; scl_core::DEFAULT_MAX_OBJECT_SIZE + 1];
         let err = capped("idx", over).unwrap_err();
         assert!(format!("{err}").contains("metadata limit"), "got {err}");
+    }
+
+    #[test]
+    fn pack_indexes_share_one_memory_budget() {
+        let half = MAX_INDEX_BYTES / 2;
+        let left = index_budget(MAX_INDEX_BYTES, half).unwrap();
+        assert_eq!(index_budget(left, half).unwrap(), 0);
+        assert!(index_budget(left, half + 1).is_err());
     }
 
     #[test]

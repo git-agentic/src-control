@@ -18,13 +18,7 @@ enum Purpose<'a> {
 
 /// Keep every name on its own diff header line and distinct from any other.
 fn shown(path: &str) -> String {
-    path.chars()
-        .map(|c| match c {
-            '\\' => "\\\\".to_owned(),
-            c if c.is_control() => c.escape_unicode().to_string(),
-            c => c.to_string(),
-        })
-        .collect()
+    scl_core::sanitize_display_line(&path.replace('\\', "\\\\")).into_owned()
 }
 
 struct PullTree {
@@ -101,17 +95,20 @@ impl Repo {
         )?;
         // Never reuse source keys or infer trusted public keys from wrap labels.
         let kek = scl_crypto::generate_kek();
-        Ok(store.put(Object::Manifest(BranchManifest {
+        let manifest = BranchManifest {
             base: target.manifest.base,
             prev: Some(target.manifest_id),
-            anchors: target.manifest.anchors,
+            anchors: target.manifest.anchors.clone(),
             closure: index.entries.values().map(|e| e.sealed).collect(),
-            index_ct: index.encrypt(&kek),
+            index_ct: Vec::new(),
             kek_wraps: readers
                 .iter()
                 .map(|pk| scl_crypto::wrap_kek_for(&kek, pk))
                 .collect(),
-        }))?)
+        };
+        let manifest =
+            crate::private_trust::seal_manifest(manifest, &index, &kek, Some(&target.kek));
+        Ok(store.put(Object::Manifest(manifest))?)
     }
 
     fn private_pull_tree(
@@ -142,7 +139,8 @@ impl Repo {
                     "private pull recipients must match trusted readers".into(),
                 ));
             }
-            self.open_private(label, id, m, Some(sk))
+            // The pull journal or forge history vouches for both tips.
+            self.open_vouched(label, id, m, Some(sk))
         };
         let target = open("target", target)?;
         let source = open("source", source)?;
@@ -337,7 +335,7 @@ mod tests {
                 .private_pull_merge(source, target, None, sk, readers)
                 .unwrap();
             let m = repo.manifest_at(&merged).unwrap().unwrap();
-            let ctx = repo.open_private("merged", merged, m, Some(sk)).unwrap();
+            let ctx = repo.open_vouched("merged", merged, m, Some(sk)).unwrap();
             let root = repo.agent_snapshot(&ctx).unwrap().root;
             let arc = repo.vfs().store();
             let mut store = arc.lock().unwrap();
@@ -364,7 +362,7 @@ mod tests {
                 .unwrap();
             let m = repo.manifest_at(&merged).unwrap().unwrap();
             assert_eq!(m.prev, Some(target));
-            let ctx = repo.open_private("merged", merged, m, Some(sk)).unwrap();
+            let ctx = repo.open_vouched("merged", merged, m, Some(sk)).unwrap();
             let before = repo.open_private_branch("target", Some(sk)).unwrap();
             assert_ne!(ctx.kek.as_slice(), before.kek.as_slice());
             let snap = repo.agent_snapshot(&ctx).unwrap();
@@ -399,7 +397,12 @@ mod tests {
     #[test]
     fn private_pull_names_cannot_forge_a_diff_header() {
         assert_eq!(shown("dir/a b.txt"), "dir/a b.txt");
-        assert_eq!(shown("a\nnew 1 \\n\t"), "a\\u{a}new 1 \\\\n\\u{9}");
+        assert_eq!(shown("a\nnew 1 \\n\t"), "a\\x0anew 1 \\\\n\\x09");
+        // Nor hide part of a name or show it in another order.
+        assert_eq!(
+            shown("a\u{202e}txt.\u{200b}rs"),
+            "a\\u{202e}txt.\\u{200b}rs"
+        );
     }
 
     #[test]

@@ -560,7 +560,7 @@ pub fn list_collaborators(ctx: &mut Ctx) -> Resp {
         Ok((rows, total)) => {
             let items = rows
                 .iter()
-                .map(|(u, _)| user_json(&ctx.app.base, u))
+                .map(|(u, _)| crate::api::met_user_json(ctx, u))
                 .collect();
             let path = format!("/repos/{}/{}/collaborators", a.repo.owner, a.repo.name);
             paged(ctx, &path, total, page, limit, items)
@@ -644,7 +644,7 @@ pub fn collaborator_permission(ctx: &mut Ctx) -> Resp {
             Err(e) => return ctx.app.internal(&e),
         }
     };
-    let mut u = user_json(&ctx.app.base, &target);
+    let mut u = crate::api::met_user_json(ctx, &target);
     u["active"] = json!(false); // recorded
     Resp::json(
         200,

@@ -83,7 +83,7 @@ struct ServeArgs {
     /// Wall-clock limit of one git transport, seconds.
     #[arg(long, default_value_t = 1800)]
     git_timeout: u64,
-    /// Seconds a git transport may wait on a stalled client.
+    /// Seconds a git transport, or any unread response, may wait on a stalled client.
     #[arg(long, default_value_t = 120)]
     git_idle_timeout: u64,
     /// Largest push, bytes (also git's `receive.maxInputSize`).
@@ -467,6 +467,7 @@ fn run_serve(a: ServeArgs) -> Result<()> {
     let limits = Limits {
         max_body: a.max_body_bytes,
         max_connections: a.max_connections,
+        write_timeout: Duration::from_secs(a.git_idle_timeout),
         ..Limits::default()
     };
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -6,7 +6,7 @@ in-memory clones. This document covers the architecture as built — the two
 founding wedges, the full collaborative VCS, the self-hosted `sc-forge` server,
 isolated agent execution, and encrypted private pull requests built through
 Phase 59 (`v0.14.0`). The rationale behind each major decision is recorded as an
-ADR in [`docs/adr/`](docs/adr/) (0001–0077), and a compact per-phase appendix
+ADR in [`docs/adr/`](docs/adr/) (0001–0079), and a compact per-phase appendix
 closes this doc.
 
 ## Thesis and MVP scope

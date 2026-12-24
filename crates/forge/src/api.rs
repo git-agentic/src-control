@@ -259,6 +259,27 @@ pub fn not_implemented(ctx: &mut Ctx) -> Resp {
     error(&ctx.app.base, 501, "not implemented yet")
 }
 
+/// Whether the profile of `u` is closed to the caller.
+fn hidden(ctx: &Ctx, u: &User) -> bool {
+    let me = &ctx.who.user;
+    u.visibility == "private" && u.id != me.id && !me.is_admin
+}
+
+/// The user object for a caller who met `u` as a collaborator or commit author. A
+/// private user keeps only the id and login. They still resolve, because clients
+/// depend on that. Owners, pull requests, reviews and comments show the profile
+/// of a user who chose to act in the repository.
+pub(crate) fn met_user_json(ctx: &Ctx, u: &User) -> Value {
+    if !hidden(ctx, u) {
+        return user_json(&ctx.app.base, u);
+    }
+    let mut j = nested_user_json(&ctx.app.base, u, true);
+    for field in ["full_name", "location", "website", "description"] {
+        j[field] = json!("");
+    }
+    j
+}
+
 /// `GET /user`: the authenticated caller.
 pub fn current_user(ctx: &mut Ctx) -> Resp {
     Resp::json(200, &user_json(&ctx.app.base, &ctx.who.user))
@@ -269,8 +290,7 @@ pub fn get_user(ctx: &mut Ctx) -> Resp {
     let name = ctx.param("u").to_string();
     match store::find_by_login(ctx.conn, &name) {
         Ok(Some(u)) => {
-            let me = &ctx.who.user;
-            if u.visibility == "private" && u.id != me.id && !me.is_admin {
+            if hidden(ctx, &u) {
                 return no_such_user(ctx, &name);
             }
             Resp::json(200, &user_json(&ctx.app.base, &u))
@@ -314,8 +334,7 @@ pub fn org_permissions(ctx: &mut Ctx) -> Resp {
     };
     // A hidden subject answers like a missing one, before the organization is
     // resolved, so the two cannot be told apart.
-    let me = &ctx.who.user;
-    if subject.visibility == "private" && subject.id != me.id && !me.is_admin {
+    if hidden(ctx, &subject) {
         return no_such_user(ctx, &uname);
     }
     let org = match store::find_by_login(ctx.conn, &oname) {
