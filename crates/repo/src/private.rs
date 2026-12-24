@@ -24,6 +24,7 @@ use scl_core::{
 use scl_crypto::{BranchIndex, IndexEntry, PublicKey, RecipientId, SecretKey};
 
 use crate::error::{Error, Result};
+use crate::private_trust::seal_manifest;
 use crate::refs;
 use crate::repo::Repo;
 use crate::worktree::{self, Diff};
@@ -48,6 +49,25 @@ impl PrivateCtx {
             .inner_tip
             .ok_or_else(|| Error::BadRef("private branch manifest has no inner tip".into()))
     }
+}
+
+pub(crate) fn open_unverified(
+    label: &str,
+    manifest_id: ObjectId,
+    manifest: BranchManifest,
+    identity: Option<&SecretKey>,
+) -> Result<(PrivateCtx, Option<scl_crypto::IndexLink>)> {
+    let no_access = || Error::PrivateNoAccess(label.to_string());
+    let (kek, index, link) =
+        crate::private_trust::open_manifest(&manifest, identity.ok_or_else(no_access)?)?
+            .ok_or_else(no_access)?;
+    let ctx = PrivateCtx {
+        manifest_id,
+        manifest,
+        kek,
+        index,
+    };
+    Ok((ctx, link))
 }
 
 impl Repo {
@@ -80,7 +100,7 @@ impl Repo {
     pub fn can_open_private(&self, name: &str, identity: Option<&SecretKey>) -> Result<bool> {
         match self.branch_manifest(name)? {
             None => Ok(false),
-            Some((mid, manifest)) => match self.open_private(name, mid, manifest, identity) {
+            Some((mid, manifest)) => match self.open_vouched(name, mid, manifest, identity) {
                 Ok(_) => Ok(true),
                 Err(Error::PrivateNoAccess(_)) => Ok(false),
                 Err(e) => Err(e),
@@ -116,25 +136,22 @@ impl Repo {
         manifest: BranchManifest,
         identity: Option<&SecretKey>,
     ) -> Result<PrivateCtx> {
-        let sk = identity.ok_or_else(|| Error::PrivateNoAccess(branch.to_string()))?;
-        let my_id = sk.public().recipient_id();
-        // Try the caller's own wrap first (cheap exact match), then every
-        // wrap (a rewrapped manifest may carry stale recipient-id labels).
-        let mut wraps: Vec<&WrappedKey> = manifest.kek_wraps.iter().collect();
-        wraps.sort_by_key(|w| w.recipient_id != my_id.as_str());
-        for wk in wraps {
-            if let Ok(kek) = scl_crypto::unwrap_kek_with(wk, sk) {
-                let index = BranchIndex::decrypt(&manifest.index_ct, &kek)
-                    .map_err(|_| Error::BadRef("private branch index failed to decrypt".into()))?;
-                return Ok(PrivateCtx {
-                    manifest_id,
-                    manifest,
-                    kek,
-                    index,
-                });
-            }
-        }
-        Err(Error::PrivateNoAccess(branch.to_string()))
+        let (ctx, link) = open_unverified(branch, manifest_id, manifest, identity)?;
+        let sk = identity.expect("opened private branch");
+        self.verify_private_tip(branch, &ctx, link, sk)?;
+        Ok(ctx)
+    }
+
+    /// Open a manifest that something else vouches for: a signed pull or agent
+    /// event, or a version this clone recorded when it was current.
+    pub(crate) fn open_vouched(
+        &self,
+        label: &str,
+        manifest_id: ObjectId,
+        manifest: BranchManifest,
+        identity: Option<&SecretKey>,
+    ) -> Result<PrivateCtx> {
+        Ok(open_unverified(label, manifest_id, manifest, identity)?.0)
     }
 
     /// Resolve + authorize a private branch by name in one step.
@@ -355,12 +372,13 @@ impl Repo {
             prev: None,
             anchors: Vec::new(),
             closure: Vec::new(),
-            index_ct: index.encrypt(&kek),
+            index_ct: Vec::new(),
             kek_wraps,
         };
+        let manifest = seal_manifest(manifest, &index, &kek, None);
         let store_arc = self.vfs.store();
         let mid = store_arc.lock().unwrap().put(Object::Manifest(manifest))?;
-        refs::write_branch_tip(&self.layout, name, &mid)?;
+        self.write_private_tip(name, &mid)?;
         let head = refs::current_branch(&self.layout)?;
         crate::oplog::record(
             &self.layout,
@@ -509,6 +527,33 @@ impl Repo {
             &[],
         )?;
         Ok(skipped)
+    }
+
+    /// Lay out `to` over a clean checkout of `from` on the branch at HEAD.
+    pub(crate) fn lay_private_update(
+        &self,
+        from: &PrivateCtx,
+        to: &PrivateCtx,
+        identity: &SecretKey,
+    ) -> Result<Vec<String>> {
+        let store_arc = self.vfs.store();
+        let mut store = store_arc.lock().unwrap();
+        let old = self.get_inner_snapshot(&mut store, from, &from.inner_tip()?)?;
+        let old_paths = self
+            .inner_tree_files(&mut store, from, old.root)?
+            .into_keys()
+            .collect();
+        let new = self.get_inner_snapshot(&mut store, to, &to.inner_tip()?)?;
+        self.materialize_private(
+            "restore",
+            &mut store,
+            to,
+            new.root,
+            &old_paths,
+            &new.protection,
+            identity,
+            None,
+        )
     }
 
     /// Working-tree status against a private HEAD. Requires a recipient
@@ -737,6 +782,13 @@ impl Repo {
         };
 
         let prior = self.inner_tree_files(&mut store, &ctx, prev_snap.root)?;
+        // The checkout holds plaintext for these, so a rule must still cover them.
+        crate::protect::require_rules(&protection, &prior)?;
+        if let Some(mh) = merge_head {
+            let theirs = store.get_snapshot(&mh)?.root;
+            let theirs = worktree::tree_file_entries_with_perms(&mut store, theirs)?;
+            crate::protect::require_rules(&protection, &theirs)?;
+        }
         let mut tracked: BTreeSet<String> = prior.keys().cloned().collect();
         // A path the merge decided is part of the outcome, so an ignore rule
         // on the private side must not hide the stop's write of it (as
@@ -786,33 +838,80 @@ impl Repo {
         let mut entries: BTreeMap<String, (ObjectId, FileMode, u8)> = BTreeMap::new();
         let mut new_blobs: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
         let disk_paths: BTreeSet<String> = files.iter().map(|(p, _, _)| p.clone()).collect();
+        // On a merge completion the checkout can hold plaintext from the other
+        // side or from the merge's outcome, not only from the prior tip.
+        let theirs = match merge_head {
+            Some(mh) => {
+                let root = store.get_snapshot(&mh)?.root;
+                worktree::tree_file_entries_with_perms(&mut store, root)?
+            }
+            None => BTreeMap::new(),
+        };
+        let aliased = crate::protect::rule_aliases(
+            &self.layout.root,
+            files
+                .iter()
+                .map(|f| f.0.as_str())
+                .filter(|p| crate::protect::matching_prefix(&protection, p).is_none()),
+            &protection,
+        );
+        if !aliased.is_empty() {
+            return Err(Error::InvalidArgument(crate::protect::alias_message(
+                &aliased,
+            )));
+        }
+        crate::protect::refuse_aliases(
+            &self.layout.root,
+            &disk_paths.iter().map(String::as_str).collect(),
+            prior
+                .iter()
+                .chain(decided.iter().flatten())
+                .chain(&theirs)
+                .map(|(p, e)| (p, e.2)),
+        )?;
         for (path, bytes, mode) in files {
             let prior_e = prior.get(&path);
-            match prior_e {
-                Some((pid, pmode, perms)) if *perms & PROTECTED != 0 => {
-                    // Carried path-ciphertext: unchanged iff plaintext matches.
-                    let ct = self.inner_blob(&mut store, &ctx, pid)?;
-                    let same = crate::protect::decrypt_with(&ct, pid, &[&protection], sk, &path)
-                        .map(|pt| pt.as_slice() == bytes.as_slice())
-                        .unwrap_or(false);
-                    if same {
-                        entries.insert(path, (*pid, *pmode, *perms));
-                    } else {
-                        // Edited: it becomes a plain inner blob; publish will
-                        // re-seal it under the path rule.
-                        let id = Object::blob(bytes.clone()).id();
-                        new_blobs.entry(id).or_insert(bytes);
-                        entries.insert(path, (id, mode, 0));
-                    }
-                }
-                _ => {
-                    let id = Object::blob(bytes.clone()).id();
-                    if prior_e.map(|(pid, _, _)| *pid) != Some(id) {
-                        new_blobs.entry(id).or_insert(bytes);
-                    }
-                    entries.insert(path, (id, mode, 0));
+            let mut sealed: Vec<(ObjectId, FileMode, u8)> = Vec::new();
+            for e in [
+                prior_e,
+                decided.as_ref().and_then(|d| d.get(&path)),
+                theirs.get(&path),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if e.2 & PROTECTED != 0 && !sealed.iter().any(|s| s.0 == e.0) {
+                    sealed.push(*e);
                 }
             }
+            // Carried path-ciphertext: unchanged iff plaintext matches.
+            let mut carry = None;
+            let mut sources = Vec::new();
+            for e in sealed {
+                let ct = self.inner_blob(&mut store, &ctx, &e.0)?;
+                if crate::protect::decrypt_with(&ct, &e.0, &[&protection], sk, &path)
+                    .is_ok_and(|pt| pt.as_slice() == bytes.as_slice())
+                {
+                    carry = Some(e);
+                    break;
+                }
+                sources.push(ct);
+            }
+            if let Some(e) = carry {
+                entries.insert(path, e);
+                continue;
+            }
+            // Edited: it becomes a plain inner blob; publish will re-seal it
+            // under the path rule.
+            for ct in &sources {
+                let rule = crate::protect::matching_prefix(&protection, &path);
+                crate::protect::require_bound(ct, &path, rule)?;
+            }
+            let id = Object::blob(bytes.clone()).id();
+            if prior_e.map(|(pid, _, _)| *pid) != Some(id) {
+                new_blobs.entry(id).or_insert(bytes);
+            }
+            entries.insert(path, (id, mode, 0));
         }
         // Carry paths that are expected-absent: outside sparse, or PROTECTED
         // and skipped on disk (never silently drop protected content). On a
@@ -869,9 +968,10 @@ impl Repo {
             prev: Some(ctx.manifest_id),
             anchors,
             closure: index.entries.values().map(|e| e.sealed).collect(),
-            index_ct: index.encrypt(&ctx.kek),
+            index_ct: Vec::new(),
             kek_wraps: ctx.manifest.kek_wraps.clone(),
         };
+        let new_manifest = seal_manifest(new_manifest, &index, &ctx.kek, Some(&ctx.kek));
         let new_mid = store.put(Object::Manifest(new_manifest))?;
         drop(store);
         // The sidecars were left out of the sealed tree; remove them before
@@ -880,7 +980,7 @@ impl Repo {
         if !sidecars.is_empty() {
             self.remove_conflict_sidecars_unless(&mut |p| committed_paths.contains(p))?;
         }
-        refs::write_branch_tip(&self.layout, &branch, &new_mid)?;
+        self.write_private_tip(&branch, &new_mid)?;
         crate::merge_state::clear(&self.layout)?;
         let label = if merge_head.is_some() {
             "commit (merge)"
@@ -1323,9 +1423,10 @@ impl Repo {
             prev: Some(ctx.manifest_id),
             anchors: ctx.manifest.anchors.clone(),
             closure: ctx.manifest.closure.clone(),
-            index_ct: ctx.manifest.index_ct.clone(),
+            index_ct: Vec::new(),
             kek_wraps,
         };
+        let manifest = seal_manifest(manifest, &ctx.index, &ctx.kek, Some(&ctx.kek));
         self.replace_manifest(name, &ctx, manifest, &format!("branch grant {name}"))
     }
 
@@ -1388,9 +1489,10 @@ impl Repo {
             prev: Some(ctx.manifest_id),
             anchors: ctx.manifest.anchors.clone(),
             closure: ctx.manifest.closure.clone(),
-            index_ct: ctx.index.encrypt(&new_kek),
+            index_ct: Vec::new(),
             kek_wraps,
         };
+        let manifest = seal_manifest(manifest, &ctx.index, &new_kek, Some(&ctx.kek));
         // Drop the local approval before the ref moves (see `Repo::revoke`).
         self.forget_recipient(&crate::accepted::branch_scope(name), revoked)?;
         self.replace_manifest(name, &ctx, manifest, &format!("branch revoke {name}"))
@@ -1405,7 +1507,7 @@ impl Repo {
     ) -> Result<ObjectId> {
         let store_arc = self.vfs.store();
         let new_mid = store_arc.lock().unwrap().put(Object::Manifest(manifest))?;
-        refs::write_branch_tip(&self.layout, name, &new_mid)?;
+        self.write_private_tip(name, &new_mid)?;
         let head = refs::current_branch(&self.layout)?;
         crate::oplog::record(
             &self.layout,
@@ -1492,9 +1594,10 @@ impl Repo {
                 prev: Some(ctx.manifest_id),
                 anchors,
                 closure: ctx.manifest.closure.clone(),
-                index_ct: index.encrypt(&ctx.kek),
+                index_ct: Vec::new(),
                 kek_wraps: ctx.manifest.kek_wraps.clone(),
             };
+            let new_manifest = seal_manifest(new_manifest, &index, &ctx.kek, Some(&ctx.kek));
             let new_mid = store.put(Object::Manifest(new_manifest.clone()))?;
             let old_paths: BTreeSet<String> = self
                 .inner_tree_files(&mut store, &ctx, ours_snap.root)?
@@ -1517,7 +1620,7 @@ impl Repo {
                 None,
             )?;
             drop(store);
-            refs::write_branch_tip(&self.layout, &head, &new_mid)?;
+            self.write_private_tip(&head, &new_mid)?;
             crate::oplog::record(
                 &self.layout,
                 &format!("merge {branch} (ff)"),
@@ -1773,9 +1876,10 @@ impl Repo {
             prev: Some(ctx.manifest_id),
             anchors,
             closure: index.entries.values().map(|e| e.sealed).collect(),
-            index_ct: index.encrypt(&ctx.kek),
+            index_ct: Vec::new(),
             kek_wraps: ctx.manifest.kek_wraps.clone(),
         };
+        let new_manifest = seal_manifest(new_manifest, &index, &ctx.kek, Some(&ctx.kek));
         let new_mid = store.put(Object::Manifest(new_manifest.clone()))?;
         // Re-lay the working tree from the merged inner tip.
         let old_paths: BTreeSet<String> = self
@@ -1805,7 +1909,7 @@ impl Repo {
             None,
         )?;
         drop(store);
-        refs::write_branch_tip(&self.layout, &head, &new_mid)?;
+        self.write_private_tip(&head, &new_mid)?;
         crate::oplog::record(
             &self.layout,
             &format!("merge {branch}"),
@@ -1891,6 +1995,7 @@ impl Repo {
         if !ctx.index.entries.contains_key(&inner_tip) {
             drop(store);
             refs::write_branch_tip(&self.layout, name, &inner_tip)?;
+            self.set_private_tip(name, None)?;
             let head = refs::current_branch(&self.layout)?;
             crate::oplog::record(
                 &self.layout,
@@ -1934,6 +2039,13 @@ impl Repo {
         for inner_id in &order {
             let snap = self.get_inner_snapshot(&mut store, &ctx, inner_id)?;
             let files = self.inner_tree_files(&mut store, &ctx, snap.root)?;
+            // Catches commits made before `commit_private` checked this itself.
+            crate::protect::require_rules(&snap.protection, &files)?;
+            for parent in &snap.parents {
+                let root = self.get_inner_snapshot(&mut store, &ctx, parent)?.root;
+                let before = self.inner_tree_files(&mut store, &ctx, root)?;
+                crate::protect::require_rules(&snap.protection, &before)?;
+            }
             let mut plain: Vec<(String, Vec<u8>, FileMode)> = Vec::new();
             let mut to_encrypt: Vec<crate::protect::SealInput> = Vec::new();
             let mut published: BTreeMap<String, (ObjectId, FileMode, u8)> = BTreeMap::new();
@@ -2025,8 +2137,9 @@ impl Repo {
         }
         drop(store);
         refs::write_branch_tip(&self.layout, name, &published_tip)?;
+        self.set_private_tip(name, None)?;
         // Cache records so protected files read clean immediately (best-effort).
-        if !tip_cache_records.is_empty() {
+        if !tip_cache_records.is_empty() && refs::current_branch(&self.layout)? == name {
             if let Ok(mut cache) = self.open_protected_cache() {
                 for (path, plaintext, bid) in &tip_cache_records {
                     cache.record(path, plaintext, *bid);
@@ -2466,7 +2579,7 @@ mod tests {
     }
 
     #[test]
-    fn grant_is_wrap_only_and_revoke_rotates_the_kek() {
+    fn grant_keeps_content_and_revoke_rotates_the_kek() {
         let (root, repo, (alice_sk, alice_pk), (bob_sk, bob_pk)) = setup("members");
         repo.branch_private("fix", &alice_sk, &[], &[]).unwrap();
         repo.switch_with_identity("fix", Some(&alice_sk)).unwrap();
@@ -2474,13 +2587,12 @@ mod tests {
         repo.commit_private("alice", "c1", Some(&alice_sk)).unwrap();
         let (_, before) = repo.branch_manifest("fix").unwrap().unwrap();
 
-        // Grant: bob can open; closure and index bytes are untouched.
+        // Grant: bob can open; no sealed object changes.
         assert!(!repo.can_open_private("fix", Some(&bob_sk)).unwrap());
         repo.branch_grant("fix", &alice_sk, &bob_pk).unwrap();
         assert!(repo.can_open_private("fix", Some(&bob_sk)).unwrap());
         let (_, after_grant) = repo.branch_manifest("fix").unwrap().unwrap();
         assert_eq!(after_grant.closure, before.closure);
-        assert_eq!(after_grant.index_ct, before.index_ct, "grant is wrap-only");
 
         // Revoke bob: fresh KEK, index re-encrypted, object ids untouched.
         repo.branch_revoke(
@@ -2750,6 +2862,7 @@ mod tests {
             }
         }
         crate::refs::write_branch_tip(peer.layout(), "fix", &mid).unwrap();
+        peer.trust_private_branch("fix", mid, "origin").unwrap();
         // Leave HEAD on the unborn default (like a fresh clone) so the switch
         // is a genuine cross-branch materialize, not a same-branch no-op that
         // would dirty-check an unmaterialized tree.
@@ -2801,6 +2914,129 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Undoing a switch would leave private files under a public HEAD.
+    #[test]
+    fn undo_of_a_switch_never_leaves_private_files_on_a_public_branch() {
+        let (root, repo, (sk, _), _) = setup("undo-switch");
+        repo.branch_private("fix", &sk, &[], &[]).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        write(&root, "private.txt", "quiet words\n");
+        repo.commit_private("a", "private", Some(&sk)).unwrap();
+        repo.switch_with_identity("main", Some(&sk)).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        let err = repo.undo().unwrap_err().to_string();
+        assert!(err.contains("sc switch main"), "{err}");
+        assert_eq!(refs::current_branch(repo.layout()).unwrap(), "fix");
+        // With the key it really goes back, and again.
+        for on_main in [true, false, true] {
+            repo.undo_with_identity(Some(&sk)).unwrap();
+            let head = refs::current_branch(repo.layout()).unwrap();
+            assert_eq!(head == "main", on_main);
+            assert_ne!(root.join("private.txt").exists(), on_main);
+        }
+        assert!(
+            repo.undo().is_err(),
+            "nor back onto the private one without it"
+        );
+        write(&root, "other", "x");
+        repo.commit("a", "ordinary").unwrap();
+        assert_opaque(&repo, b"quiet words");
+        repo.undo().unwrap();
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A stop can leave HEAD or a ref ahead of the log. Undo must neither walk away
+    /// from a private checkout nor refuse to finish what it started.
+    #[test]
+    fn undo_copes_with_an_operation_that_stopped_before_its_record() {
+        let (root, repo, (sk, _), _) = setup("undo-stop");
+        repo.branch_private("fix", &sk, &[], &[]).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        write(&root, "private.txt", "quiet words\n");
+        repo.commit_private("a", "private", Some(&sk)).unwrap();
+        repo.switch_with_identity("main", Some(&sk)).unwrap();
+        repo.branch("other").unwrap();
+        repo.switch("other").unwrap();
+        // The switch onto the private branch happened, its record did not.
+        let log = std::fs::read(repo.layout().oplog_path()).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        std::fs::write(repo.layout().oplog_path(), log).unwrap();
+        assert!(repo
+            .undo()
+            .unwrap_err()
+            .to_string()
+            .contains("sc switch main"));
+        assert_eq!(refs::current_branch(repo.layout()).unwrap(), "fix");
+        repo.undo_with_identity(Some(&sk)).unwrap();
+        assert_eq!(refs::current_branch(repo.layout()).unwrap(), "main");
+        assert!(!root.join("private.txt").exists());
+
+        // An undo moved the files and the ref, its record is missing.
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        write(&root, "private.txt", "second\n");
+        repo.commit_private("a", "second", Some(&sk)).unwrap();
+        let newer = repo.branch_manifest("fix").unwrap().unwrap().0;
+        let log = std::fs::read(repo.layout().oplog_path()).unwrap();
+        repo.undo_with_identity(Some(&sk)).unwrap();
+        let older = repo.branch_manifest("fix").unwrap().unwrap().0;
+        std::fs::write(repo.layout().oplog_path(), log).unwrap();
+        repo.undo_with_identity(Some(&sk)).unwrap();
+        assert_eq!(repo.branch_manifest("fix").unwrap().unwrap().0, older);
+        repo.undo_with_identity(Some(&sk)).unwrap();
+        assert_eq!(repo.branch_manifest("fix").unwrap().unwrap().0, newer);
+        assert_eq!(repo.trusted_private_tip("fix").unwrap(), Some(newer));
+        assert_eq!(
+            std::fs::read(root.join("private.txt")).unwrap(),
+            b"second\n"
+        );
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A merge that stopped and was completed brings in protected files. Undoing it
+    /// takes them off the disk, so the next commit cannot take them for new ones.
+    #[test]
+    fn undo_of_a_completed_merge_clears_what_it_brought_in() {
+        let (root, repo, (sk, pk), (bob_sk, bob_pk)) = setup("undo-merge");
+        repo.branch_private("fix", &sk, &[bob_pk], &[]).unwrap();
+        repo.protect("team/", &[pk], None).unwrap();
+        write(&root, "team/new", "quiet words\n");
+        write(&root, "readme.txt", "theirs\n");
+        repo.commit("t", "main").unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        write(&root, "readme.txt", "ours\n");
+        repo.commit_private("a", "fix", Some(&sk)).unwrap();
+        let before = repo.branch_manifest("fix").unwrap().unwrap().0;
+        assert!(repo.merge_into_private("main", "a", Some(&sk)).is_err());
+        write(&root, "readme.txt", "both\n");
+        repo.commit_private("a", "merged", Some(&sk)).unwrap();
+        assert!(matches!(repo.undo(), Err(Error::PrivateNoAccess(_))));
+        write(&root, "readme.txt", "edited\n");
+        assert!(
+            repo.undo_with_identity(Some(&sk)).is_err(),
+            "never over an edit"
+        );
+        write(&root, "readme.txt", "both\n");
+        repo.undo_with_identity(Some(&sk)).unwrap();
+        assert_eq!(repo.branch_manifest("fix").unwrap().unwrap().0, before);
+        assert!(!root.join("team/new").exists());
+        assert_eq!(std::fs::read(root.join("readme.txt")).unwrap(), b"ours\n");
+        write(&root, "note", "x");
+        repo.commit_private("a", "wip", Some(&sk)).unwrap();
+        let ctx = repo.open_private_branch("fix", Some(&bob_sk)).unwrap();
+        let arc = repo.vfs().store();
+        let mut store = arc.lock().unwrap();
+        let snap = repo
+            .get_inner_snapshot(&mut store, &ctx, &ctx.inner_tip().unwrap())
+            .unwrap();
+        let files = repo.inner_tree_files(&mut store, &ctx, snap.root).unwrap();
+        assert!(files.contains_key("note") && !files.contains_key("team/new"));
+        drop(store);
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn undo_restores_the_previous_manifest() {
         let (root, repo, (alice_sk, _), _bob) = setup("undo");
@@ -2812,7 +3048,8 @@ mod tests {
         write(&root, "fix.txt", "v2\n");
         repo.commit_private("alice", "c2", Some(&alice_sk)).unwrap();
 
-        repo.undo().unwrap();
+        repo.undo_with_identity(Some(&alice_sk)).unwrap();
+        assert_eq!(std::fs::read(root.join("fix.txt")).unwrap(), b"v1\n");
         let (mid_after, _) = repo.branch_manifest("fix").unwrap().unwrap();
         assert_eq!(mid_after, mid1, "undo restores the prior manifest");
         // The branch still opens and reads correctly.
@@ -2856,7 +3093,8 @@ mod tests {
         // Full clone: the private ref travels (ciphertext + manifest).
         let full_dst = tmp_root("clonefilter-full");
         let full = Repo::clone_to(&root, &full_dst).unwrap();
-        assert!(full.branch_manifest("fix").unwrap().is_some());
+        let (tip, _) = full.branch_manifest("fix").unwrap().unwrap();
+        full.trust_private_branch("fix", tip, "origin").unwrap();
         full.switch_with_identity("fix", Some(&alice_sk)).unwrap();
         assert_eq!(
             std::fs::read_to_string(full_dst.join("src/private.rs")).unwrap(),
@@ -3092,6 +3330,107 @@ mod tests {
         assert!(perms & PROTECTED != 0, "published entry stays protected");
 
         drop(store);
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A planted older file that arrives through a stopped merge keeps its own
+    /// seal through the commit and the publish, and an edit of it refuses.
+    #[test]
+    fn a_stopped_merge_into_a_private_branch_never_reseals_a_planted_file() {
+        for edit in [false, true] {
+            let (root, repo, (sk, pk), (bob_sk, bob_pk)) = setup("planted-merge");
+            repo.protect("team/", &[pk.clone(), bob_pk], None).unwrap();
+            write(&root, "team/y", "ours\n");
+            let base = repo.commit("tester", "team file").unwrap();
+            repo.branch_private("fix", &sk, &[], &[]).unwrap();
+
+            // On main: the planted file, and a change that will conflict.
+            let snap = repo.snapshot(&base).unwrap();
+            let (old, dek) = scl_crypto::encrypt_path_randomized(b"PLANTED\n");
+            let planted = Object::blob(old.clone()).id();
+            let mut protection = snap.protection.clone();
+            protection
+                .wrapped
+                .insert(planted, vec![scl_crypto::wrap_dek_for(&dek, &pk)]);
+            let mut files: Vec<_> = {
+                let arc = repo.vfs().store();
+                let mut store = arc.lock().unwrap();
+                worktree::tree_file_entries_with_perms(&mut store, snap.root)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(p, (id, mode, perms))| match store.get(&id).unwrap() {
+                        Object::Blob(b) => (p, b.to_vec(), mode, perms),
+                        _ => unreachable!(),
+                    })
+                    .collect()
+            };
+            for f in &mut files {
+                if f.0 == "readme.txt" {
+                    f.1 = b"theirs\n".to_vec();
+                }
+            }
+            files.push(("team/moved".into(), old, FileMode::FILE, PROTECTED));
+            let tree = repo.vfs().write_tree_with_perms(&files).unwrap();
+            let tip = repo
+                .build_snapshot(tree, vec![base], snap.secrets, protection, "t", "plant")
+                .unwrap();
+            refs::write_branch_tip(repo.layout(), "evil", &tip).unwrap();
+
+            repo.switch_with_identity("fix", Some(&sk)).unwrap();
+            write(&root, "readme.txt", "private\n");
+            repo.commit_private("a", "private", Some(&sk)).unwrap();
+            assert!(matches!(
+                repo.merge_into_private("evil", "a", Some(&sk)),
+                Err(Error::MergeConflicts(1))
+            ));
+            write(&root, "readme.txt", "resolved\n");
+            if edit {
+                write(&root, "team/moved", "edited\n");
+            }
+            let done = repo.commit_private("a", "merge", Some(&sk));
+            if edit {
+                let err = done.unwrap_err().to_string();
+                assert!(err.contains("--allow-unbound team/moved"), "{err}");
+            } else {
+                done.unwrap();
+                let (tip, _) = repo.branch_publish("fix", &sk).unwrap();
+                let snap = repo.snapshot(&tip).unwrap();
+                let arc = repo.vfs().store();
+                let mut store = arc.lock().unwrap();
+                let files = worktree::tree_file_entries_with_perms(&mut store, snap.root).unwrap();
+                assert_eq!(
+                    files["team/moved"].0, planted,
+                    "its own seal, not a new one"
+                );
+                assert!(!snap.protection.wrapped[&planted]
+                    .iter()
+                    .any(|w| scl_crypto::unwrap_dek_with(w, &bob_sk).is_ok()));
+            }
+            drop(repo);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Neither a commit nor a publish may turn a protected file whose rule is
+    /// gone into an ordinary one.
+    #[test]
+    fn a_private_branch_keeps_protected_files_that_lost_their_rule() {
+        let (root, repo, (sk, pk), _) = setup("lostrule");
+        repo.protect("vault/", &[pk], None).unwrap();
+        write(&root, "vault/key.pem", "PEM-V1\n");
+        let base = repo.commit("tester", "add protected").unwrap();
+        let snap = repo.snapshot(&base).unwrap();
+        let mut bare = snap.protection.clone();
+        bare.prefixes.clear();
+        repo.commit_snapshot(snap.root, vec![base], snap.secrets, bare, "t", "no rule")
+            .unwrap();
+        repo.branch_private("fix", &sk, &[], &[]).unwrap();
+        repo.switch_with_identity("fix", Some(&sk)).unwrap();
+        write(&root, "vault/key.pem", "PEM-V2\n");
+        let err = repo.commit_private("a", "edit", Some(&sk)).unwrap_err();
+        assert!(err.to_string().contains("vault/key.pem"), "{err}");
+        assert_opaque(&repo, b"PEM-V2");
         drop(repo);
         std::fs::remove_dir_all(&root).unwrap();
     }

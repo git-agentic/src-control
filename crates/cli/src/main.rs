@@ -674,9 +674,23 @@ enum Cmd {
         /// Changes ciphertext ids (and the root tree); history is untouched.
         #[arg(long)]
         rotate: bool,
+        /// Seal this file or directory again for everyone on its rule, although it
+        /// comes from an older release or from a narrower rule that is gone. Check
+        /// first that they may all read it (repeatable).
+        #[arg(long, value_name = "PATH")]
+        allow_unbound: Vec<String>,
+        /// Only remove this protected file, which does not belong where it is: it
+        /// comes from an older release or a rule that is gone (repeatable).
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["dry_run", "rotate", "allow_unbound"])]
+        drop_unbound: Vec<String>,
     },
     /// Revert the last operation (run again to redo).
-    Undo,
+    Undo {
+        /// Identity file. Used only to restore a private checkout, or for a switch
+        /// onto or off a private branch.
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
     /// List recent operations, newest first.
     Oplog,
     /// Sign a ref's tip snapshot with your identity's signing key.
@@ -1154,6 +1168,32 @@ enum BranchOp {
         #[arg(long)]
         identity: Option<PathBuf>,
     },
+    /// Bring a private branch up to the version last fetched, if it provably
+    /// continues the one this clone uses. Run `sc fetch` first.
+    Update {
+        /// The private branch.
+        name: String,
+        /// The remote to update from.
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        /// A recipient identity (required).
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    /// Show which version of a private branch this clone trusts, or accept the
+    /// current one after comparing its full id with a member.
+    Trust {
+        /// The private branch.
+        name: String,
+        /// The full version id a member confirmed. It may be the current version
+        /// here or the one last fetched, which this clone then moves to. For that,
+        /// switch to another branch first.
+        #[arg(long)]
+        tip: Option<String>,
+        /// The remote the fetched version came from.
+        #[arg(long, default_value = "origin")]
+        remote: String,
+    },
     /// Replay the private branch's history as plaintext public commits
     /// (messages/authors/timestamps preserved, new snapshot ids by
     /// construction) and move the branch ref to the published tip. The
@@ -1598,8 +1638,18 @@ fn real_main() -> Result<()> {
             identity,
             dry_run,
             rotate,
-        } => run_rewrap(identity, dry_run, rotate),
-        Cmd::Undo => run_undo(),
+            allow_unbound,
+            drop_unbound,
+        } => {
+            if drop_unbound.is_empty() {
+                return run_rewrap(identity, dry_run, rotate, &allow_unbound);
+            }
+            let id = open_repo()?.drop_unbound(&load_identity(identity)?, &drop_unbound)?;
+            println!("removed {} file(s): {}", drop_unbound.len(), id.short());
+            println!("note: history still holds them, and their readers keep access there");
+            Ok(())
+        }
+        Cmd::Undo { identity } => run_undo(identity),
         Cmd::Oplog => run_oplog(),
         Cmd::Sign { r#ref, identity } => run_sign(&r#ref, identity),
         Cmd::Verify { r#ref, require } => run_verify(r#ref, require),
@@ -3133,6 +3183,14 @@ fn run_branch(
             recipient_id,
             identity,
         }) => run_branch_revoke(&name, &recipient_id, identity),
+        Some(BranchOp::Update {
+            name,
+            remote,
+            identity,
+        }) => run_branch_update(&name, &remote, identity),
+        Some(BranchOp::Trust { name, tip, remote }) => {
+            run_branch_trust(&name, tip.as_deref(), &remote)
+        }
         Some(BranchOp::Publish { name, identity }) => run_branch_publish(&name, identity),
         Some(BranchOp::List { json, identity }) => run_branch_list(json, identity),
         None => {
@@ -3233,6 +3291,53 @@ fn run_branch_revoke(name: &str, recipient_id: &str, identity: Option<PathBuf>) 
     Ok(())
 }
 
+fn run_branch_update(name: &str, remote: &str, identity: Option<PathBuf>) -> Result<()> {
+    let repo = open_repo()?;
+    match repo.update_private_branch(name, remote, &load_identity(identity)?) {
+        Ok((id, skipped)) => {
+            println!("updated {name} to {}", id.short());
+            for path in skipped {
+                println!(
+                    "skipped {} (no access)",
+                    scl_core::sanitize_display_line(&path)
+                );
+            }
+            Ok(())
+        }
+        Err(scl_repo::Error::UpToDate) => {
+            println!("{name} is up to date with {remote}/{name}");
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn run_branch_trust(name: &str, tip: Option<&str>, remote: &str) -> Result<()> {
+    let repo = open_repo()?;
+    if let Some(tip) = tip {
+        let tip = tip
+            .parse()
+            .map_err(|_| anyhow::anyhow!("expected a full version id"))?;
+        repo.trust_private_branch(name, tip, remote)?;
+    }
+    let (current, _) = repo
+        .branch_manifest(name)?
+        .ok_or_else(|| anyhow::anyhow!("{name} is not private"))?;
+    let trusted = repo.trusted_private_tip(name)?;
+    println!("current {}", current.to_hex());
+    println!(
+        "trusted {}",
+        trusted.map_or("none".into(), |id| id.to_hex())
+    );
+    if trusted.is_none() {
+        eprintln!(
+            "note: the current id came from the remote and proves nothing by itself; confirm it \
+             with a member over another channel"
+        );
+    }
+    Ok(())
+}
+
 fn run_branch_publish(name: &str, identity: Option<PathBuf>) -> Result<()> {
     let repo = open_repo()?;
     let sk = load_identity(identity)?;
@@ -3284,8 +3389,9 @@ fn run_branch_list(json: bool, identity: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn run_undo() -> Result<()> {
-    let outcome = open_repo()?.undo()?;
+fn run_undo(identity: Option<PathBuf>) -> Result<()> {
+    let sk = resolve_identity_opt(identity)?;
+    let outcome = open_repo()?.undo_with_identity(sk.as_ref())?;
     println!("undid: {}", outcome.desc);
     for path in &outcome.skipped {
         eprintln!("skipped (no key): {path}");
@@ -5484,7 +5590,12 @@ fn run_gc(prune_expire: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_rewrap(identity: Option<PathBuf>, dry_run: bool, rotate: bool) -> Result<()> {
+fn run_rewrap(
+    identity: Option<PathBuf>,
+    dry_run: bool,
+    rotate: bool,
+    allow_unbound: &[String],
+) -> Result<()> {
     let repo = open_repo()?;
     let sk = load_identity(identity)?;
     let recipients_path = repo.layout().dot_sc.join("recipients.toml");
@@ -5505,7 +5616,7 @@ fn run_rewrap(identity: Option<PathBuf>, dry_run: bool, rotate: bool) -> Result<
         known.push(me);
     }
 
-    let report = repo.rewrap_with(&sk, &escrows, &known, dry_run, rotate)?;
+    let report = repo.rewrap_allowing(&sk, &escrows, &known, dry_run, rotate, allow_unbound)?;
     let verb = if dry_run { "would rewrap" } else { "rewrapped" };
     println!(
         "{verb} {} secret(s), {} protected blob(s)",
@@ -5519,7 +5630,7 @@ fn run_rewrap(identity: Option<PathBuf>, dry_run: bool, rotate: bool) -> Result<
             "re-sealed"
         };
         println!(
-            "{reseal_verb} {} convergent blob(s) → randomized",
+            "{reseal_verb} {} protected blob(s) for their current path and rule",
             report.blobs_resealed
         );
     }

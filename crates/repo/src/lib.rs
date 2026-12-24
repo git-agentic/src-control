@@ -43,6 +43,7 @@ mod private_abort;
 mod private_pull;
 #[cfg(test)]
 mod private_sparse;
+mod private_trust;
 mod private_ws;
 pub mod promisor;
 pub mod protect;

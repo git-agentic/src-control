@@ -346,6 +346,17 @@ impl Repo {
     /// display, plus the protected paths skipped by the re-materialize (see
     /// the struct docs).
     pub fn undo(&self) -> Result<UndoOutcome> {
+        self.undo_with_identity(None)
+    }
+
+    /// [`Repo::undo`] that can also restore a private checkout, which only a reader
+    /// can lay out. Without the key such an undo refuses: moving the refs alone
+    /// would leave private or protected files under the wrong branch or version,
+    /// and the next commit would take them for new ones.
+    pub fn undo_with_identity(
+        &self,
+        identity: Option<&scl_crypto::SecretKey>,
+    ) -> Result<UndoOutcome> {
         let rec = last(&self.layout)?.ok_or(Error::NothingToUndo)?;
 
         if crate::merge_state::in_progress(&self.layout) {
@@ -356,6 +367,96 @@ impl Repo {
         }
         if crate::rebase_state::in_progress(&self.layout) {
             return Err(Error::RebaseInProgress);
+        }
+
+        let head = refs::current_branch(&self.layout)?;
+        let private = |name: &str| -> Result<bool> {
+            Ok(match refs::read_branch_tip(&self.layout, name)? {
+                Some(id) => self.manifest_at(&id)?.is_some(),
+                None => false,
+            })
+        };
+        // HEAD can be on a branch the record does not name, if a switch stopped
+        // before it was recorded.
+        if rec.head_before != rec.head_after
+            && (private(&rec.head_before)? || private(&rec.head_after)? || private(&head)?)
+        {
+            if !rec.refs.is_empty() {
+                return Err(Error::InvalidArgument(format!(
+                    "undo cannot take back {:?} with a private branch involved; run `sc switch {} \
+                     --identity <key>` instead",
+                    rec.desc, rec.head_before
+                )));
+            }
+            if identity.is_none() {
+                return Err(Error::InvalidArgument(format!(
+                    "undo needs a reader's key to restore the checkout of a private branch; run \
+                     `sc switch {} --identity <key>` instead, or use a new clone without the key",
+                    rec.head_before
+                )));
+            }
+            // A switch back is the undo, and it records itself.
+            let skipped = self.switch_with_identity(&rec.head_before, identity)?;
+            return Ok(UndoOutcome {
+                desc: rec.desc,
+                skipped,
+            });
+        }
+
+        // Going back across a key change would seal new work under a key that a
+        // revoked reader still holds (ADR-0079).
+        for (name, before, after) in &rec.refs {
+            let now = refs::read_branch_tip(&self.layout, name)?;
+            let manifest = |id: Option<ObjectId>| match id {
+                Some(id) => self.manifest_at(&id),
+                None => Ok(None),
+            };
+            let (current, old) = (manifest(now)?, manifest(*before)?);
+            // At `before` already: an earlier run stopped before it was recorded.
+            if (current.is_some() || old.is_some()) && now != *after && now != *before {
+                return Err(Error::InvalidArgument(format!(
+                    "{name} changed after the operation to undo, so undo could bring back a \
+                     replaced key"
+                )));
+            }
+            let (Some(current), Some(old)) = (current, old) else {
+                continue;
+            };
+            // Both versions are this clone's own, so equal wraps mean an equal key.
+            let same_key = current
+                .kek_wraps
+                .iter()
+                .any(|w| old.kek_wraps.iter().any(|o| o.wrapped_dek == w.wrapped_dek));
+            let (Some(now), Some(before)) = (now, *before) else {
+                continue;
+            };
+            let forward =
+                crate::merge::is_ancestor(&mut self.vfs().store().lock().unwrap(), now, before)?;
+            if !same_key && !forward {
+                return Err(Error::InvalidArgument(format!(
+                    "undo would put {name} back on a key that was replaced; use \
+                     `sc branch grant` to give a reader access again"
+                )));
+            }
+        }
+
+        // The checked-out private branch goes back to its older version on disk too.
+        let mut private_checkout = None;
+        if let Some((_, Some(before), _)) = rec.refs.iter().find(|r| r.0 == head) {
+            if let (true, Some(old)) = (private(&head)?, self.manifest_at(before)?) {
+                let from = self.open_private_branch(&head, identity)?;
+                // This clone recorded that version when it was current.
+                let to = self.open_vouched(&head, *before, old, identity)?;
+                let dirty = self.status_private(identity)?;
+                if !dirty.modified.is_empty() || !dirty.deleted.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "working tree has uncommitted changes; commit before undo. If an earlier \
+                         undo was interrupted, commit this state, then undo that commit"
+                            .into(),
+                    ));
+                }
+                private_checkout = identity.map(|sk| (from, to, sk));
+            }
         }
 
         // The branch that will be current once HEAD is restored.
@@ -371,13 +472,8 @@ impl Repo {
         };
         let mut rematerialize = rec.head_before != rec.head_after || moves_current_tip;
 
-        // Private branches (P34): undo carries no identity, and a manifest
-        // tip cannot be decoded (let alone materialized) without one. When
-        // the current tip or the restored tip is a branch manifest, restore
-        // the refs but skip the dirty check + rematerialize — the working
-        // tree goes stale until `sc switch <branch> --identity` re-lays it,
-        // which the CLI surfaces. Never touches the worktree, so nothing can
-        // be clobbered.
+        // A public re-layout cannot read a private version. The checked-out private
+        // branch is laid out separately, and publishing one changes no file.
         let cur_tip = refs::read_branch_tip(&self.layout, &refs::current_branch(&self.layout)?)?;
         let tip_is_manifest = |t: Option<ObjectId>| -> Result<bool> {
             Ok(match t {
@@ -438,10 +534,31 @@ impl Repo {
             None
         };
 
+        let private_skipped = match &private_checkout {
+            Some((from, to, sk)) => self.lay_private_update(from, to, sk)?,
+            None => Vec::new(),
+        };
+
         // Restore: ref writes first, inverse oplog record last (crash safety
         // — a crash between the two leaves the refs already-restored state
         // recoverable by re-running undo, never a torn write).
         for (name, before, _after) in &rec.refs {
+            let tip = match before {
+                Some(id) if self.manifest_at(id)?.is_some() => Some(*id),
+                _ => None,
+            };
+            // A stop between the two writes must leave a trusted version that leads
+            // to the ref: the older one first going back, the ref first on a redo.
+            let now = refs::read_branch_tip(&self.layout, name)?;
+            let redo = match (now, tip) {
+                (Some(now), Some(tip)) => {
+                    crate::merge::is_ancestor(&mut self.vfs().store().lock().unwrap(), now, tip)?
+                }
+                _ => false,
+            };
+            if !redo {
+                self.set_private_tip(name, tip)?;
+            }
             match before {
                 Some(id) => refs::write_branch_tip(&self.layout, name, id)?,
                 None => match std::fs::remove_file(self.layout.ref_path(name)) {
@@ -449,6 +566,9 @@ impl Repo {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 },
+            }
+            if redo {
+                self.set_private_tip(name, tip)?;
             }
         }
         if rec.head_before != rec.head_after {
@@ -458,7 +578,9 @@ impl Repo {
         let skipped = if let Some((target_root, protection)) = restore {
             let store_arc = self.vfs().store();
             let mut store = store_arc.lock().unwrap();
-            worktree::materialize(
+            let mut cache = self.open_protected_cache()?;
+            // ensure-view-exempt: the view was filled above, before any ref moved.
+            let skipped = worktree::materialize(
                 &self.layout,
                 &mut store,
                 target_root,
@@ -466,10 +588,12 @@ impl Repo {
                 &protection,
                 None,
                 &self.sparse_spec()?,
-                None,
-            )?
+                Some(&mut cache),
+            )?;
+            cache.save_best_effort();
+            skipped
         } else {
-            Vec::new()
+            private_skipped
         };
 
         // Log the inverse: swapped head, and every ref's before/after swapped.

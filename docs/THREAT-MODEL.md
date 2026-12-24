@@ -4,7 +4,7 @@ This document consolidates, in one place, the **deliberate security boundaries**
 of src-control's cryptographic features — the things it does *not* defend against
 by design. They are drawn from the per-phase ADRs (linked below); this page
 exists so a newcomer evaluating whether to trust real data to the system does not
-have to read 77 ADRs to find the caveats.
+have to read every ADR to find the caveats.
 
 > **Status: pre-1.0, not independently audited.** These are MVP implementations
 > reviewed by the project's own process only. Do not commit production secrets to
@@ -106,8 +106,9 @@ too, not just the src-control-side metadata.
   never seals a *fresh* DEK again. But a recipient who already held a wrap can
   still decrypt the ciphertext sealed *before* the revoke — cryptographic cutover
   is rotation, not revoke: `sc rewrap --rotate` on the live tip re-seals every
-  protected blob under a fresh key (ADR-0051), whereas a plain `sc rewrap` only
-  replaces wrap lists and leaves the key a revoked holder already has. History
+  protected blob under a fresh key (ADR-0051), whereas a plain `sc rewrap` of a
+  current file only replaces wrap lists and leaves the key a revoked holder
+  already has. History
   keeps the old wraps and ciphertext regardless.
 - **A dropped rule cannot turn a recipient's commit into a plaintext leak:**
   protection rules are repository data, so a writer can hand-build a tip that
@@ -125,7 +126,10 @@ too, not just the src-control-side metadata.
   objects or mint the cache key. The hint is to restore the rule with
   `sc protect`, or, while a merge, pick or rebase is stopped, to abort it,
   restore the rule and retry. Case aliases of the other parent's protected
-  paths are not checked.
+  paths are not checked. `sc commit` and `sc branch publish` on a private branch
+  refuse a protected entry without a rule too. Restore the rule on the public
+  branch and merge it in. Tree objects must list unique names in order, so a
+  lookup and a walk always agree.
 - **A seal wraps only to recipients you accepted (ADR-0059):** protection rules,
   secret wrap lists and private-branch KEK wrap labels are repository data, so a
   writer with no key could add a rule (or a narrower one under your prefix)
@@ -166,10 +170,16 @@ too, not just the src-control-side metadata.
   affected seal lists the pairs and refuses; CI provisions the file from trusted
   configuration. **Residual:** any writer can still make your seals refuse by
   adding keys (denial of service); history already sealed to a writer's key
-  stays readable; binaries from before ADR-0059 do not enforce it; protected
-  ciphertext is not bound to its path, so a file relocated under an accepted
-  prefix can gain recipients through that prefix's rewrap (a format change,
-  deferred). A spurious reseal of unchanged content (a lost cache) is a seal and
+  stays readable; binaries from before ADR-0059 do not enforce it. Sealed files
+  are bound to their path (ADR-0078), so a relocated file does not open and gains
+  no readers. Files sealed by older releases still open wherever a
+  writer puts them, and a writer can drop a narrower rule so that a file falls
+  under a wider one. Commit, merge and grant refuse to seal such content again
+  until you restore the rule, accept it with `sc rewrap --allow-unbound` or remove
+  it with `--drop-unbound`. **Not covered:** a new or renamed file has no earlier
+  seal, so after a writer drops a rule it goes to the readers of the rule that
+  remains, or into plaintext if none does. Check the tip with `sc verify --require`
+  and the rules with `sc protect --list` before adding files. A spurious reseal of unchanged content (a lost cache) is a seal and
   refuses like any other. A revoke made in another clone does not remove this
   clone's acceptance: if Alice revokes Mallory, Bob's clone still accepts her, and
   a later re-grant at a higher epoch is sealed to without a prompt (recording the
@@ -253,8 +263,10 @@ too, not just the src-control-side metadata.
 - **A KEK wrap label is repository data:** `sc branch revoke` rewraps the fresh
   KEK only to keys accepted for `branch:<name>` in this clone (ADR-0059, see
   Protected paths); `sc branch grant` and the creator's key accept themselves.
-  The KEK generation is not pinned, so `sc undo` can restore a pre-revoke
-  manifest and reuse a retired KEK (deferred).
+  `sc undo` refuses to cross a key change (ADR-0079).
+- **Edits to protected files are readable by every branch reader until publish.**
+  A private commit seals an edited protected file under the branch key only. The
+  path's own rule applies again when the branch is published.
 - **Escrow holders can read pre-publish:** the branch KEK is wrapped to the
   configured escrow set at creation (and re-wrapped on every membership
   change), so break-glass holders can open an embargoed branch — the standing
@@ -266,12 +278,16 @@ too, not just the src-control-side metadata.
   Publish re-runs the P5 secret scanner over all decrypted content **before**
   writing any public object, so a secret committed under seal cannot sail into
   plaintext history at release.
-- **A writer without a key can roll a private branch back (tracked
-  follow-on).** The server only checks that a pushed manifest chains to the
-  current one through `prev`, so a keyless writer can push a manifest that
-  reuses an older manifest's index and key wraps under a new `prev`. The index
-  AAD does not bind `prev`, so recipients decrypt it as the branch's content at
-  that older point. Binding `prev` into the AAD closes it.
+- **Every version proves its author held the previous branch key (ADR-0079).** A
+  client checks each step back to the version it verified last, before it checks
+  out, shows or seals anything. Pulls and agent proposals rely on the signatures
+  inside them instead. A writer without the key, and a reader revoked before that
+  version, cannot add one that passes. A clone's first use of a branch stops until you confirm the
+  full id with `sc branch trust`, because a host can show it an old or invented
+  branch. **Residual:** a clone that has not taken a revoke yet
+  still accepts a version from the revoked reader, if they can push. Remove their
+  push access and give members the new id. The confirmation is only as good as where the id came
+  from. Ask a member, not the repository or its host. Anyone who can push can still block a branch by pushing a version that fails the check.
 - **Does NOT defend:** a malicious *recipient* (any key-holder can read,
   commit, grant, or publish); the git bridge carries private branches **not at
   all** (export/push refuse unconditionally — `--include-encrypted` does not
@@ -1515,8 +1531,10 @@ Threat-model pass #2 for the read endpoints. Tests are in `crates/forge/tests/e2
 - **Resource use.** Every read is a bounded child process (output cap, runner gate, 503 when busy) under the
   repository read lock; capped commands get 120 s, the rest the runner's own timeout. The git runner's permit ends
   with the process, so memory held *after* it is bounded separately: at most 4 archives exist at once server-wide
-  (`ArchiveSlot`; a fifth is 503), each held until its body has been written, up to 128 MiB of tar plus its gzip
-  while it is built (`archive_slots_are_limited_and_come_back_when_dropped`). Listings, recursive trees and diffs are
+  (`ArchiveSlot`; a fifth is 503), each held until the client has taken nearly all of it, up to 128 MiB of tar plus its
+  gzip while it is built. Any response a client takes nothing of for `--git-idle-timeout` ends with its connection
+  (`an_unread_archive_keeps_its_slot_and_ends_at_the_write_deadline`). A client that keeps taking a little is not cut
+  off. Listings, recursive trees and diffs are
   parsed in memory up to their 64 MiB output cap each, bounded only by `--max-connections`; a directory listing reads
   at most 100 symlink targets of at most 4 KiB. A single request can still run up to about 100 sequential `git log`
   calls while holding the repository read lock, so a delete or default-branch change can wait behind it.

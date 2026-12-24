@@ -336,16 +336,22 @@ pub(crate) fn refuse_if_any(pairs: Vec<Unaccepted>) -> Result<()> {
     }
 }
 
-/// Scope text goes through a line-oriented file and a path prefix can hold any
-/// byte but NUL, so escape the three characters the format uses.
-fn esc(s: &str) -> String {
+/// Scopes and paths go through line-oriented files and can hold any byte but NUL,
+/// so escape the characters those formats use.
+pub(crate) fn esc(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
 }
 
-fn unesc(s: &str) -> String {
+/// One path per line.
+pub(crate) fn esc_lines(paths: &[String]) -> String {
+    let lines: Vec<String> = paths.iter().map(|p| esc(p)).collect();
+    lines.join("\n")
+}
+
+pub(crate) fn unesc(s: &str) -> String {
     s.replace("%0D", "\r")
         .replace("%0A", "\n")
         .replace("%09", "\t")
@@ -811,11 +817,17 @@ mod tests {
             .unwrap();
         let atk_id = id_of(&atk);
         let (mid, mut m) = v.branch_manifest("emb").unwrap().unwrap();
+        let before = m.clone();
         m.kek_wraps.push(WrappedKey {
             recipient_id: atk_id.clone(),
             wrapped_dek: vec![0; 48],
         });
         m.prev = Some(mid);
+        // A member can still name someone this clone never accepted.
+        let (kek, index, _) = crate::private_trust::open_manifest(&before, &vsk)
+            .unwrap()
+            .unwrap();
+        let m = crate::private_trust::seal_manifest(m, &index, &kek, Some(&kek));
         let planted = {
             let store_arc = v.vfs().store();
             let id = store_arc.lock().unwrap().put(Object::Manifest(m)).unwrap();

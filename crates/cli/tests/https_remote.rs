@@ -233,6 +233,7 @@ fn https_clone_push_fetch_round_trip_with_signed_chunked_blob() {
         &["clone", &url, clone_dir.to_str().unwrap()],
         &[
             ("SC_HTTP_TOKEN", token.as_str()),
+            ("SC_HTTP_REMOTE", url.as_str()),
             ("SC_HTTPS_KNOWN_HOSTS", kh.to_str().unwrap()),
             ("SC_PACK_CHUNK", "4096"),
         ],
@@ -259,6 +260,7 @@ fn https_clone_push_fetch_round_trip_with_signed_chunked_blob() {
         &["push", "origin"],
         &[
             ("SC_HTTP_TOKEN", token.as_str()),
+            ("SC_HTTP_REMOTE", url.as_str()),
             ("SC_HTTPS_KNOWN_HOSTS", kh.to_str().unwrap()),
         ],
     );
@@ -279,6 +281,7 @@ fn https_clone_push_fetch_round_trip_with_signed_chunked_blob() {
         &["clone", &url, clone2.to_str().unwrap()],
         &[
             ("SC_HTTP_TOKEN", token.as_str()),
+            ("SC_HTTP_REMOTE", url.as_str()),
             ("SC_HTTPS_KNOWN_HOSTS", kh.to_str().unwrap()),
         ],
     )
@@ -311,6 +314,7 @@ fn https_clone_push_fetch_round_trip_with_signed_chunked_blob() {
         &["clone", &url2, clone3.to_str().unwrap()],
         &[
             ("SC_HTTP_TOKEN", token.as_str()),
+            ("SC_HTTP_REMOTE", url.as_str()),
             (
                 "SC_HTTPS_KNOWN_HOSTS",
                 mismatch_kh(&w, &addr2, &fpr).to_str().unwrap(),

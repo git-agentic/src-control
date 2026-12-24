@@ -14,8 +14,8 @@ use crate::repo::Repo;
 pub struct RewrapReport {
     pub secrets_rewrapped: Vec<String>,
     pub blobs_rewrapped: usize,
-    /// Convergent (pre-P33) protected blobs eagerly re-sealed randomized
-    /// (fresh DEK + nonce, new ciphertext id) during this run (P33 Task 10).
+    /// Protected blobs sealed by an older release or under another rule
+    /// (ADR-0078), re-sealed under a fresh DEK and id.
     pub blobs_resealed: usize,
     /// Already-randomized protected blobs re-sealed under a fresh DEK because
     /// the run asked to rotate (`rewrap_with` / `sc rewrap --rotate`).
@@ -32,10 +32,11 @@ impl Repo {
     /// at the tip, as ONE commit and ONE oplog record. Entries `identity`
     /// cannot open are skipped and reported. Still-convergent (pre-P33)
     /// protected blobs are eagerly upgraded while we're here: decrypted with
-    /// the unwrapped DEK, re-sealed randomized (`encrypt_path_randomized`),
+    /// the unwrapped DEK, re-sealed for their path (`encrypt_path_bound`),
     /// and the tree entry retargeted to the new ciphertext id with the
     /// `RANDOMIZED` perms bit — so the root tree changes exactly when an
-    /// upgrade happened. Once every entry is randomized the run is
+    /// upgrade happened. Randomized blobs from before path binding are upgraded
+    /// the same way (ADR-0078). Once every entry is bound the run is
     /// policy/registry-only again and the root tree id is untouched (the P17
     /// property). Cuts the LIVE TIP only — history keeps old wraps, old
     /// convergent ciphertext, and old secret objects (content addressing;
@@ -64,6 +65,137 @@ impl Repo {
         known_keys: &[PublicKey],
         dry_run: bool,
         rotate: bool,
+    ) -> Result<RewrapReport> {
+        self.rewrap_allowing(identity, escrows, known_keys, dry_run, rotate, &[])
+    }
+
+    /// Remove protected files that do not belong where they are: sealed by an
+    /// older release, or under a narrower rule that is gone. A commit cannot do
+    /// this, since it takes an absent protected file for one it may not read. The
+    /// checked-out copy goes too, or the next commit would seal it here.
+    pub fn drop_unbound(&self, identity: &SecretKey, paths: &[String]) -> Result<ObjectId> {
+        self.refuse_on_private("sc rewrap --drop-unbound")?;
+        self.refuse_on_partial("sc rewrap --drop-unbound")?;
+        self.guard_states()?;
+        let tip = self.head_tip()?.ok_or(Error::Unborn)?;
+        let snap = self.snapshot(&tip)?;
+        let mut protection = snap.protection;
+        let mut files = Vec::new();
+        let mut copies = Vec::new();
+        {
+            let arc = self.store_arc();
+            let mut store = arc.lock().unwrap();
+            let mut entries = crate::worktree::tree_file_entries_with_perms(&mut store, snap.root)?;
+            for path in paths {
+                let shown = scl_core::sanitize_display_line(path);
+                let Some((id, _, perms)) = entries.remove(path) else {
+                    return Err(Error::InvalidArgument(format!(
+                        "no file {shown} at the tip"
+                    )));
+                };
+                let Object::Blob(sealed) = store.get(&id)? else {
+                    return Err(Error::CorruptObject(id));
+                };
+                let rule = crate::protect::matching_prefix(&protection, path);
+                // A reader can also tell a file that was sealed for another path.
+                let foreign = || {
+                    let deks: Vec<_> = protection
+                        .wrapped
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|w| scl_crypto::unwrap_dek_with(w, identity).ok())
+                        .collect();
+                    !deks.is_empty()
+                        && deks
+                            .iter()
+                            .all(|dek| scl_crypto::open_path(&sealed, dek, path).is_err())
+                };
+                if perms & scl_core::PROTECTED == 0
+                    || (crate::protect::bound_problem(&sealed, path, rule).is_none() && !foreign())
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "{shown} belongs where it is, so it is not removed this way"
+                    )));
+                }
+                let full = crate::worktree::safe_join(&self.layout().root, path)?;
+                match std::fs::symlink_metadata(&full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                    Ok(meta) => {
+                        let plain = crate::worktree::decrypt_protected(
+                            &sealed,
+                            &id,
+                            &protection,
+                            Some(identity),
+                            path,
+                        );
+                        if crate::worktree::under_symlink(&self.layout().root, path)
+                            || !meta.is_file()
+                            || plain.is_none_or(|p| {
+                                std::fs::read(&full).ok().as_deref() != Some(&p[..])
+                            })
+                        {
+                            return Err(Error::InvalidArgument(format!(
+                                "{shown} on disk is not the checked-out copy; move it away first"
+                            )));
+                        }
+                        copies.push(full);
+                    }
+                }
+                if !entries.values().any(|e| e.0 == id) {
+                    protection.wrapped.remove(&id);
+                }
+            }
+            for (path, (id, mode, perms)) in entries {
+                let Object::Blob(bytes) = store.get(&id)? else {
+                    return Err(Error::CorruptObject(id));
+                };
+                files.push((path, bytes.to_vec(), mode, perms));
+            }
+        }
+        let root = self.vfs.write_tree_with_perms(&files)?;
+        // Before the ref moves: an absent protected file is carried, but a copy
+        // left behind would be sealed again.
+        for copy in copies {
+            std::fs::remove_file(copy)?;
+        }
+        // A new file at the path must not be judged by the one removed.
+        let mut cache = self.open_protected_cache()?;
+        for path in paths {
+            cache.forget(path);
+        }
+        cache.save_best_effort();
+        let head = crate::refs::current_branch(self.layout())?;
+        let id = self.commit_snapshot(
+            root,
+            vec![tip],
+            snap.secrets,
+            protection,
+            "system",
+            &format!("remove {} protected file(s)", paths.len()),
+        )?;
+        crate::oplog::record(
+            self.layout(),
+            "rewrap --drop-unbound",
+            &head,
+            &head,
+            &[(head.clone(), Some(tip), Some(id))],
+        )?;
+        Ok(id)
+    }
+
+    /// [`Repo::rewrap_with`] where `allow` names files or directories sealed before
+    /// path binding that the caller checked. A writer without keys can have moved
+    /// such a file, so it is otherwise skipped (ADR-0078).
+    pub fn rewrap_allowing(
+        &self,
+        identity: &SecretKey,
+        escrows: &[PublicKey],
+        known_keys: &[PublicKey],
+        dry_run: bool,
+        rotate: bool,
+        allow: &[String],
     ) -> Result<RewrapReport> {
         self.refuse_on_private("sc rewrap")?;
         self.refuse_on_partial("sc rewrap")?;
@@ -300,35 +432,53 @@ impl Repo {
                     .expect("loaded above")
                     .unaccepted(&scope, &target_pks))
             };
-            if convergent || rotate {
-                // Convergent (pre-P33): eager upgrade. Randomized with
-                // `rotate`: a genuine cutover to a fresh DEK. Either way:
-                // decrypt with the DEK we just unwrapped, re-seal randomized,
-                // retarget the tree entry + wraps to the fresh ciphertext id.
-                let cipher = {
-                    let arc = self.store_arc();
-                    let obj = arc.lock().unwrap().get(blob_id)?;
-                    match obj {
-                        Object::Blob(b) => b.to_vec(),
-                        _ => {
-                            skipped
-                                .push((format!("path {path}"), "tree entry is not a blob".into()));
-                            continue;
-                        }
-                    }
-                };
-                let pt = match scl_crypto::decrypt_path(&cipher, &dek) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        // Corruption-shaped, not an authorization failure
-                        // (the wrap itself opened): named, not fatal.
-                        skipped.push((
-                            format!("path {path}"),
-                            format!("ciphertext failed to open: {e}"),
-                        ));
+            let cipher = {
+                let arc = self.store_arc();
+                let obj = arc.lock().unwrap().get(blob_id)?;
+                match obj {
+                    Object::Blob(b) => b,
+                    _ => {
+                        skipped.push((format!("path {path}"), "tree entry is not a blob".into()));
                         continue;
                     }
-                };
+                }
+            };
+            let opened = match scl_crypto::open_path(&cipher, &dek, path) {
+                Ok(o) => o,
+                Err(e) => {
+                    // Corruption-shaped, not an authorization failure
+                    // (the wrap itself opened): named, not fatal.
+                    skipped.push((
+                        format!("path {path}"),
+                        format!("ciphertext failed to open: {e}"),
+                    ));
+                    continue;
+                }
+            };
+            // Sealing it here vouches for its place, now and for readers added later.
+            // Neither the tree nor the wrap labels prove that it belongs here.
+            let allowed = allow
+                .iter()
+                .any(|p| crate::protect::path_under_prefix(path, p));
+            let problem = crate::protect::bound_problem(&cipher, path, Some(rule));
+            if let Some(why) = problem.filter(|_| !allowed) {
+                skipped.push((
+                    format!("path {path}"),
+                    format!(
+                        "{why}; if everyone on its rule may read it, run again with --allow-unbound \
+                         and its path or directory, or remove it with --drop-unbound and its path"
+                    ),
+                ));
+                continue;
+            }
+            let current =
+                opened.bound && scl_crypto::bound_rule(&cipher) == Some(rule.prefix.as_str());
+            if convergent || rotate || !current {
+                // Sealed by an older version: eager upgrade. Current with
+                // `rotate`: a genuine cutover to a fresh DEK. Either way
+                // re-seal and retarget the tree entry and wraps to the fresh
+                // ciphertext id.
+                let pt = opened.bytes;
                 let pending = unaccepted(&mut accepted)?;
                 if !pending.is_empty() {
                     skipped.push((
@@ -338,14 +488,14 @@ impl Repo {
                     continue;
                 }
                 if dry_run {
-                    if convergent {
+                    if convergent || !current {
                         blobs_resealed += 1;
                     } else {
                         blobs_rotated += 1;
                     }
                     continue;
                 }
-                let (new_cipher, new_dek) = scl_crypto::encrypt_path_randomized(&pt);
+                let (new_cipher, new_dek) = scl_crypto::encrypt_path_bound(&pt, path, &rule.prefix);
                 let new_id = {
                     let arc = self.store_arc();
                     let i = arc.lock().unwrap().put(Object::blob(new_cipher))?;
@@ -373,7 +523,7 @@ impl Repo {
                     // at the next commit, never incorrectness.
                     c.record(path, &pt, new_id);
                 }
-                if convergent {
+                if convergent || !current {
                     blobs_resealed += 1;
                 } else {
                     blobs_rotated += 1;
@@ -872,7 +1022,10 @@ mod tests {
                 _ => panic!("tree entry is not a blob"),
             }
         };
-        scl_crypto::decrypt_path(&cipher, &dek).unwrap().to_vec()
+        scl_crypto::open_path(&cipher, &dek, path)
+            .unwrap()
+            .bytes
+            .to_vec()
     }
 
     #[test]
@@ -891,12 +1044,16 @@ mod tests {
         let known = [alice_pk.clone()];
 
         // Dry-run counts the upgrade without mutating anything.
-        let dry = repo.rewrap(&alice_sk, &[], &known, true).unwrap();
+        let dry = repo
+            .rewrap_allowing(&alice_sk, &[], &known, true, false, &["secret/".into()])
+            .unwrap();
         assert_eq!(dry.blobs_resealed, 1, "dry-run still REPORTS the upgrade");
         assert!(dry.commit.is_none());
         assert_eq!(repo.head_tip().unwrap().unwrap(), tip0, "tip must not move");
 
-        let r1 = repo.rewrap(&alice_sk, &[], &known, false).unwrap();
+        let r1 = repo
+            .rewrap_allowing(&alice_sk, &[], &known, false, false, &["secret/".into()])
+            .unwrap();
         assert_eq!(r1.blobs_resealed, 1);
         assert!(r1.skipped.is_empty());
         let tip1 = repo.head_tip().unwrap().unwrap();
@@ -914,7 +1071,9 @@ mod tests {
         assert!(!snap1.protection.wrapped.contains_key(&old_id));
         assert!(snap1.protection.wrapped.contains_key(&id1));
 
-        let r2 = repo.rewrap(&alice_sk, &[], &known, false).unwrap();
+        let r2 = repo
+            .rewrap_allowing(&alice_sk, &[], &known, false, false, &["secret/".into()])
+            .unwrap();
         assert_eq!(r2.blobs_resealed, 0, "second rewrap is policy-only again");
         if r2.commit.is_some() {
             let tip2 = repo.head_tip().unwrap().unwrap();
@@ -959,7 +1118,9 @@ mod tests {
         assert_eq!(old_a, old_b, "fixture must share ONE convergent blob id");
 
         let known = [alice_pk.clone()];
-        let report = repo.rewrap(&alice_sk, &[], &known, false).unwrap();
+        let report = repo
+            .rewrap_allowing(&alice_sk, &[], &known, false, false, &["secret/".into()])
+            .unwrap();
         assert!(report.skipped.is_empty(), "got {:?}", report.skipped);
         assert_eq!(report.blobs_resealed, 2, "both paths re-sealed");
 
@@ -1020,7 +1181,9 @@ mod tests {
         let tip0 = repo.head_tip().unwrap().unwrap();
         let known = [alice_pk.clone()];
 
-        let r = repo.rewrap(&alice_sk, &[], &known, false).unwrap();
+        let r = repo
+            .rewrap_allowing(&alice_sk, &[], &known, false, false, &["secret/".into()])
+            .unwrap();
         assert_eq!(r.blobs_resealed, 1);
         // Post-reseal, the cache keeps the untouched on-disk plaintext quiet.
         let s = repo.status().unwrap();
@@ -1060,7 +1223,9 @@ mod tests {
             ],
         );
         let known = [alice_pk.clone()];
-        let report = repo.rewrap(&alice_sk, &[], &known, false).unwrap();
+        let report = repo
+            .rewrap_allowing(&alice_sk, &[], &known, false, false, &["secret/".into()])
+            .unwrap();
         assert_eq!(report.blobs_resealed, 1, "the openable blob still upgrades");
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].0.contains("secret/bad"));
@@ -1160,7 +1325,7 @@ mod tests {
                     other => panic!("not a blob: {other:?}"),
                 }
             };
-            scl_crypto::decrypt_path(&cipher, &bob_dek).is_ok()
+            scl_crypto::open_path(&cipher, &bob_dek, "secret/db.txt").is_ok()
         };
         repo.revoke("secret/", &bob_pk.recipient_id()).unwrap();
 

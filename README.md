@@ -63,7 +63,7 @@ back to Git commits, and reaches hosted Git (e.g. GitHub) through a spawned
 system-git mirror bridge.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design,
-[docs/adr/](docs/adr/) for the architecture decision records (0001–0077) behind
+[docs/adr/](docs/adr/) for the architecture decision records behind
 every phase, and [CLAUDE.md](CLAUDE.md) for project conventions and the
 per-phase capability map. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
 development workflow. Before changing binaries, check the
@@ -229,6 +229,6 @@ trust bundles, offline native storage compaction, and encrypted private pull
 requests with checks, approval thresholds and dedicated check workers.
 
 The [roadmap](ROADMAP.md) tracks implementation through Phase 59 (`v0.14.0`,
-ADR-0077), including the Linux developer preview series (`v0.1.0`–`v0.14.0`).
+ADR-0077), including the Linux developer preview series (`v0.1.0`–`v0.15.0`).
 Track CLI artifacts, packaged desktop builds and hosted recovery independently
 in the [release audit](https://github.com/git-agentic/src-control/issues/417).

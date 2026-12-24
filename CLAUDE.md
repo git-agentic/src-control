@@ -354,7 +354,8 @@ transport-adjacent. The rest, imperatively:
 - **`.sc/local-key` and the per-checkout protected caches
   (`.sc/protected-cache`, `<ws session root>/cache-<i>`) are never committed and never
   transferred.** Cache saves are best-effort and ordered after ref moves; a
-  cache failure may cause a spurious re-seal but never incorrectness. The key
+  cache failure may cause a spurious re-seal but never wrong content. A lost
+  record also removes the check on where a checked-out file came from (ADR-0078). The key
   is owner-only on unix (`0600`) and Windows (single-ACE protected DACL, from the first byte;
   `crates/core/src/winacl.rs` behind `scl_core::owner_only`, the one creation primitive); other
   targets, or a failed Windows ACL call, keep default permissions and warn once (#214). The
@@ -387,7 +388,7 @@ transport-adjacent. The rest, imperatively:
   `sc gc` on a repo this build has signed in or ingested into: it roots only the
   legacy file and sweeps the signatures v2 lists (ADR-0038).
 - **The oplog is local-only** (like a reflog) — it never travels over
-  fetch/push/clone. `sc undo` twice = redo; undoing the initial commit is
+  fetch/push/clone. `sc undo` twice = redo (with a private branch checked out it needs `--identity`); undoing the initial commit is
   refused.
 - **Local branch names are flat** — the ref grammar reserves `name/branch` for
   remote-tracking refs. (Private branches obey the same grammar — the demo
@@ -515,6 +516,9 @@ transport-adjacent. The rest, imperatively:
   or abort the in-progress op first. A push into a repo with a stopped op is
   refused for that repo's checked-out branch (other branches still accept it).
 - **Native forge (P50)** uses `sc+forge::`, scoped REST and the existing WAL. Keep all decryption and recipient decisions on clients. See [ADR-0068](docs/adr/0068-native-forge.md).
+- **Private-branch versions are verified (ADR-0079).** Build every manifest with `private_trust::seal_manifest`, move a private ref with `write_private_tip`, and open one with `open_private`. Use `open_vouched` only when a signature or local record covers the version.
+- **`SC_HTTP_TOKEN` goes only to the server in `SC_HTTP_REMOTE` (ADR-0040).** Never let repository configuration choose a token's destination.
+- **Protected files are bound to their path (ADR-0078).** Pass the real repository path to every seal and open. Call `protect::require_bound` before sealing again what came from a sealed file. A dropped rule still redirects new files.
 - **Review teams (P57, P59)** extend the signed policy. Omit absent fields and members so single reviewer journals keep their encoding. Workers only run checks. See [ADR-0075](docs/adr/0075-review-thresholds.md) and [ADR-0077](docs/adr/0077-check-workers.md).
 - **Desktop pulls (P58)** render a report piped from the CLI. Keep the renderer keyless and without write commands. See [ADR-0076](docs/adr/0076-desktop-private-pulls.md).
 - **Private checks (P56)** bind reviewer execution to the exact squash. Publish pending before running and verify the checked root before merge. See [ADR-0074](docs/adr/0074-private-checks.md).
@@ -577,8 +581,11 @@ transport-adjacent. The rest, imperatively:
   (see above); (7) signed native forge manifests (`SCWT`, P52), rotated `v2 `
   publisher pins (P53, v0.10.0+), trust bundles (P54, v0.11.0+), private pulls
   (P55, v0.12.0+), encrypted checks (P56, v0.13.0+), and multi-reviewer/worker
-  policies (P57/P59, v0.14.0+) fail closed on older clients — upgrade every user
-  of a repo, serve home, forge, or bucket directory together.
+  policies (P57/P59, v0.14.0+) fail closed on older clients; (8) files
+  and private-branch versions sealed since v0.15 do not open in older clients, and a
+  private-branch commit from v0.14 or older carries no version proof, so upgraded
+  clones refuse the branch until `sc branch trust` (ADR-0078, ADR-0079) — upgrade
+  every user of a repo, serve home, forge, or bucket directory together.
 - **A `sc work`/`ws` session is the only sanctioned ephemeral+persistent mix:**
   failed public harvests keep their checkouts for retry through the normal
   scanner and commit path. See [workspace recovery](docs/UPGRADES.md#recovery).

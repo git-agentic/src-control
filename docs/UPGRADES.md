@@ -1,9 +1,41 @@
 # Upgrading an sc repository
 
 Only [`main` receives security fixes](../SECURITY.md#supported-versions); tagged
-`0.x` developer previews (`v0.1.0`–`v0.14.0`) carry no long-term backport or
+`0.x` developer previews (`v0.1.0`–`v0.15.0`) carry no long-term backport or
 in-place downgrade guarantee. Always upgrade all writers, servers, and peers
 together with writers stopped, and take a consistent backup before upgrading.
+
+## Sealed content in v0.15
+
+v0.15.0 changes how protected files and private branches are
+sealed. Older clients cannot read what it writes. Upgrade every reader, then
+
+1. run `sc rewrap --identity <key>` on each public branch with protected paths.
+   Check every file it skips, then name it or its directory with
+   `--allow-unbound <path>`, or remove it with `--drop-unbound <path>`. Until
+   then, commits and merges that change those files refuse
+2. compare the full id of each private branch with a member and run
+   `sc branch trust <name> --tip <id>` once in every clone, now and for each new
+   clone. After that, `sc fetch` and `sc branch update <name>` bring in changes.
+   Leave the private branch before upgrading, so that a clone that is behind can
+   move to the confirmed version
+
+Before you commit in a checkout where an older release ran `sc undo` on or after a
+private branch, look at `sc status`. Private files can be left there as new files.
+Move them away. Finish or abort a stopped merge, pick or rebase with the older
+release first. A protected file whose name holds `%25`, `%09`, `%0A` or `%0D` reads
+as changed until it is committed once.
+
+A Git import from an older release can hold a directory where two names that are
+not UTF-8 became the same one. It no longer opens. Rename one of the files in Git
+and import into a new repository.
+
+Set `SC_HTTP_REMOTE` wherever you set `SC_HTTP_TOKEN`, to the scheme, host and
+port of the server the token is for. Without it the token is not sent.
+
+Servers and forges need no change for this. See
+[ADR-0078](adr/0078-path-bound-files.md) and
+[ADR-0079](adr/0079-verified-private-branches.md).
 
 ## Native forge & `sc-forge` version boundaries
 

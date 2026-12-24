@@ -50,7 +50,7 @@ pub fn read_pick_head(layout: &Layout) -> Result<Option<ObjectId>> {
 /// The conflicted paths recorded for an in-progress cherry-pick.
 pub fn read_conflicts(layout: &Layout) -> Result<Vec<String>> {
     match std::fs::read_to_string(pick_conflicts_path(layout)) {
-        Ok(text) => Ok(text.lines().map(|l| l.to_string()).collect()),
+        Ok(text) => Ok(text.lines().map(crate::accepted::unesc).collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -101,7 +101,7 @@ pub fn write(
 ) -> Result<()> {
     atomic_write(
         &pick_conflicts_path(layout),
-        (conflicts.join("\n") + "\n").as_bytes(),
+        (crate::accepted::esc_lines(conflicts) + "\n").as_bytes(),
     )?;
     match decided_root {
         Some(root) => atomic_write(
@@ -136,7 +136,7 @@ pub fn set_conflicts(layout: &Layout, paths: &[String]) -> Result<()> {
     let text = if paths.is_empty() {
         String::new()
     } else {
-        format!("{}\n", paths.join("\n"))
+        format!("{}\n", crate::accepted::esc_lines(paths))
     };
     atomic_write(&pick_conflicts_path(layout), text.as_bytes())
 }

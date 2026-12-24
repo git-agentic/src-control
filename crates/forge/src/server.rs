@@ -12,10 +12,15 @@ use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -35,6 +40,8 @@ pub struct Limits {
     /// a close the server received (a dead host, a dropped NAT entry, and on macOS loopback in
     /// tests, #316) is then noticed by the probes instead of only at the transport idle timeout.
     pub tcp_keepalive: Duration,
+    /// Time a client may take nothing of a response that is waiting for it.
+    pub write_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -45,6 +52,7 @@ impl Default for Limits {
             header_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(30),
             tcp_keepalive: Duration::from_secs(15),
+            write_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -250,8 +258,10 @@ impl hyper::body::Body for Held {
         std::pin::Pin::new(&mut self.inner).poll_frame(cx)
     }
 
+    // Never true, or hyper drops the body and `_hold` once the bytes are queued,
+    // before the client has read them.
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        false
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -314,6 +324,86 @@ pub fn validate_public_url(input: &str) -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
+/// A connection that fails when a write waits longer than `limit` for the client.
+/// hyper has no such deadline, so a client that stops reading would hold the
+/// response and its connection slot forever.
+struct WriteDeadline {
+    stream: TcpStream,
+    limit: Duration,
+    waiting: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl WriteDeadline {
+    fn new(stream: TcpStream, limit: Duration) -> Self {
+        WriteDeadline {
+            stream,
+            limit,
+            waiting: None,
+        }
+    }
+
+    fn check(
+        &mut self,
+        cx: &mut Context<'_>,
+        wrote: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if wrote.is_ready() {
+            self.waiting = None;
+            return wrote;
+        }
+        let limit = self.limit;
+        let timer = self
+            .waiting
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        timer
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for WriteDeadline {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteDeadline {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let wrote = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.check(cx, wrote)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let wrote = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.check(cx, wrote)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// Serve until `shutdown` resolves, then wait up to `drain` for in-flight
 /// connections. A connection beyond `max_connections` is closed at accept.
 pub async fn serve(
@@ -344,12 +434,13 @@ pub async fn serve(
                 }
                 let (app, limits) = (app.clone(), limits.clone());
                 let header_timeout = limits.header_timeout;
+                let write_timeout = limits.write_timeout;
                 let mut stop = stop_rx.clone();
                 conns.spawn(async move {
                     let svc = service_fn(move |req| handle(app.clone(), limits.clone(), peer.ip(), req));
                     let mut http = hyper::server::conn::http1::Builder::new();
                     http.timer(TokioTimer::new()).header_read_timeout(header_timeout);
-                    let conn = http.serve_connection(TokioIo::new(stream), svc);
+                    let conn = http.serve_connection(TokioIo::new(WriteDeadline::new(stream, write_timeout)), svc);
                     tokio::pin!(conn);
                     tokio::select! {
                         _ = conn.as_mut() => {}

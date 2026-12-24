@@ -14,7 +14,7 @@ currently live in two root files — treat them as the glossary/context source:
   pointer to it. The full per-phase narrative log is archived at
   `docs/archive/claude-md-phase-log-2026-07.md`.
 - **`ARCHITECTURE.md`** at the repo root — the full design and rationale.
-- **`docs/adr/`** — 77 ADRs (0001…0077) recording every significant decision;
+- **`docs/adr/`** — 79 ADRs (0001…0079) recording every significant decision;
   read the ADRs that touch the area you're about to work in. All decisions live
   in the one root `docs/adr/`.
 - **`CONTEXT.md`** at the repo root — does not exist today. If `/domain-modeling`

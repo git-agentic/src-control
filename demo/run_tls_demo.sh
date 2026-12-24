@@ -136,6 +136,7 @@ run_demo() {
   echo "server: listening on 127.0.0.1:$PORT (pid $SERVER_PID), banner matches $FPR ✔"
 
   URL="sc+https://127.0.0.1:$PORT/"
+  export SC_HTTP_REMOTE="$URL"
   KH="$W/known_hosts"
 
   SC_HTTP_TOKEN="$TOKEN" SC_HTTPS_KNOWN_HOSTS="$KH" SC_PACK_CHUNK=4096 \

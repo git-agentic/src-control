@@ -3,7 +3,7 @@
 //! (`read_locked`), resolves client revisions with `gitobj::resolve` (never as git syntax) and
 //! answers a busy runner 503.
 
-use crate::api::{page_params, paged_sorted, paged_with, pct_encode, user_json};
+use crate::api::{page_params, paged_sorted, paged_with, pct_encode};
 use crate::b64;
 use crate::gitobj::{self, Peel, RefKind, RefRow, Resolved, TreeEntry};
 use crate::gitproc::GitError;
@@ -126,7 +126,7 @@ impl<'a> Users<'a> {
         let v = match store::login_by_email(ctx.conn, email).map_err(|e| ctx.app.internal(&e))? {
             Some(login) => {
                 match store::find_by_login(ctx.conn, &login).map_err(|e| ctx.app.internal(&e))? {
-                    Some(u) => user_json(&ctx.app.base, &u),
+                    Some(u) => crate::api::met_user_json(ctx, &u),
                     None => Value::Null,
                 }
             }

@@ -19,9 +19,10 @@ pub fn sanitize_display_line(s: &str) -> Cow<'_, str> {
 }
 
 /// Invisible characters that change how the surrounding text is laid out or read: bidi controls,
-/// zero-width characters and the byte-order mark.
+/// zero-width characters, line and paragraph separators, fillers, tags and the byte-order mark.
 fn invisible_format(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}')
 }
 
 fn escape(s: &str, one_line: bool) -> Cow<'_, str> {
@@ -66,6 +67,10 @@ mod tests {
         let out = sanitize_display_line(s);
         assert_eq!(out, "msg\\x0a    signature: good\\x0d\\x09x\\u{202e}y");
         assert_eq!(sanitize_display("a\u{2066}b"), "a\\u{2066}b");
+        assert_eq!(
+            sanitize_display("a\u{2028}b\u{3164}"),
+            "a\\u{2028}b\\u{3164}"
+        );
     }
 
     #[test]

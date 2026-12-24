@@ -271,6 +271,11 @@ pub(crate) fn merge_path(
         wrapped_carry,
     } = acc;
     let prots = *prots;
+    // The merged policy unites both sides' rules; a rule only the base has is gone.
+    let rule = prots[..2]
+        .iter()
+        .filter_map(|p| protect::matching_prefix(p, &path))
+        .max_by_key(|r| r.prefix.len());
     let (bm, om, tm) = (b.map(|e| e.1), o.map(|e| e.1), t.map(|e| e.1));
 
     if ![b, o, t].iter().flatten().any(|e| e.2 & PROTECTED != 0) {
@@ -417,10 +422,11 @@ pub(crate) fn merge_path(
             // Decrypted inputs stay in `Zeroizing` until the final output
             // copy; `bb` never leaves it — the base plaintext is only read
             // for diff3 and is wiped when it drops.
-            let ob = plain_input(store, oe, &prots, identity, &path)?;
-            let tb = plain_input(store, te, &prots, identity, &path)?;
+            let ob = plain_input(store, oe, &prots, identity, &path, Some(rule))?;
+            let tb = plain_input(store, te, &prots, identity, &path, Some(rule))?;
             let bb = match b {
-                Some(be) => plain_input(store, be, &prots, identity, &path)?,
+                // Only read for the comparison, never part of the output.
+                Some(be) => plain_input(store, be, &prots, identity, &path, None)?,
                 None => scl_crypto::Zeroizing::new(Vec::new()),
             };
             match (std::str::from_utf8(&ob), std::str::from_utf8(&tb)) {
@@ -460,7 +466,7 @@ pub(crate) fn merge_path(
         (Some(oe), None) | (None, Some(oe)) => {
             conflicts.push(path.clone());
             let perms = oe.2 & PROTECTED;
-            let bytes = plain_input(store, oe, &prots, identity, &path)?;
+            let bytes = plain_input(store, oe, &prots, identity, &path, Some(rule))?;
             files.push(MergedFile {
                 path,
                 mode: oe.1,
@@ -561,6 +567,7 @@ fn plain_input(
     prots: &[&Protection],
     identity: Option<&scl_crypto::SecretKey>,
     path: &str,
+    resealed_under: Option<Option<&scl_core::ProtectPrefix>>,
 ) -> Result<scl_crypto::Zeroizing<Vec<u8>>> {
     // The identity requirement is checked before the blob is read, so a lazy
     // partial clone refuses a keyless merge of a protected path without first
@@ -574,6 +581,9 @@ fn plain_input(
     let Some(sk) = sk else {
         return Ok(scl_crypto::Zeroizing::new(bytes));
     };
+    if let Some(rule) = resealed_under {
+        protect::require_bound(&bytes, path, rule)?;
+    }
     protect::decrypt_with(&bytes, &entry.0, prots, sk, path)
 }
 
@@ -893,6 +903,22 @@ mod tests {
         cipher
     }
 
+    /// A current seal for `path`, which a content merge may seal again.
+    fn enc_bound(
+        prot: &mut Protection,
+        pk: &scl_crypto::PublicKey,
+        path: &str,
+        content: &[u8],
+    ) -> Vec<u8> {
+        let (cipher, dek) = scl_crypto::encrypt_path_bound(content, path, path);
+        let id = Object::blob(cipher.clone()).id();
+        prot.wrapped
+            .entry(id)
+            .or_default()
+            .push(scl_crypto::wrap_dek_for(&dek, pk));
+        cipher
+    }
+
     /// Randomized twin of `enc_file` (P33): seals via `encrypt_path_randomized`,
     /// so identical plaintext yields a fresh ciphertext/id on every call.
     fn enc_file_rand(prot: &mut Protection, pk: &scl_crypto::PublicKey, content: &[u8]) -> Vec<u8> {
@@ -997,9 +1023,9 @@ mod tests {
             Protection::default(),
             Protection::default(),
         );
-        let cb = enc_file(&mut bp, pk, base_c);
-        let co = enc_file(&mut op, pk, ours_c);
-        let ct = enc_file(&mut tp, pk, theirs_c);
+        let cb = enc_bound(&mut bp, pk, "secret/a.txt", base_c);
+        let co = enc_bound(&mut op, pk, "secret/a.txt", ours_c);
+        let ct = enc_bound(&mut tp, pk, "secret/a.txt", theirs_c);
         let base = tree_with_perms(&repo, &[("secret/a.txt", cb, PROTECTED)]);
         let ours = tree_with_perms(&repo, &[("secret/a.txt", co, PROTECTED)]);
         let theirs = tree_with_perms(&repo, &[("secret/a.txt", ct, PROTECTED)]);
@@ -1069,9 +1095,9 @@ mod tests {
             Protection::default(),
             Protection::default(),
         );
-        let cb = enc_file_rand(&mut bp, &alice_pk, b"v1\n");
-        let co = enc_file_rand(&mut op, &alice_pk, b"v2\n");
-        let ct = enc_file_rand(&mut tp, &alice_pk, b"v2\n");
+        let cb = enc_bound(&mut bp, &alice_pk, "secret/a.txt", b"v1\n");
+        let co = enc_bound(&mut op, &alice_pk, "secret/a.txt", b"v2\n");
+        let ct = enc_bound(&mut tp, &alice_pk, "secret/a.txt", b"v2\n");
         assert_ne!(
             co, ct,
             "independent randomized seals of identical plaintext differ"
@@ -1386,8 +1412,8 @@ mod tests {
         let mut bp = Protection::default();
         let mut op = Protection::default();
         let tp = Protection::default();
-        let cb = enc_file(&mut bp, &alice_pk, b"v1\n");
-        let co = enc_file(&mut op, &alice_pk, b"v2\n");
+        let cb = enc_bound(&mut bp, &alice_pk, "secret/f", b"v1\n");
+        let co = enc_bound(&mut op, &alice_pk, "secret/f", b"v2\n");
         let base = tree_with_perms(
             &repo,
             &[
@@ -1491,7 +1517,7 @@ mod tests {
         let (alice_sk, alice_pk) = scl_crypto::generate_keypair();
         let op = Protection::default();
         let mut tp = Protection::default();
-        let ct = enc_file(&mut tp, &alice_pk, b"hello\n");
+        let ct = enc_bound(&mut tp, &alice_pk, "x.txt", b"hello\n");
         let ours = tree_with_perms(&repo, &[("x.txt", b"hello\n".to_vec(), 0)]);
         let theirs = tree_with_perms(&repo, &[("x.txt", ct, PROTECTED)]);
         let arc = repo.store();

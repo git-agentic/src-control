@@ -302,3 +302,9 @@ claim below is checked against the shipped code, not the plan.
    from every prior phase. Combined with the 0600-from-first-byte local key and
    the keyed-PRF tag, this is why the cache is pure optimization — its worst
    failure mode is a spurious re-seal, never a lost edit or a leaked oracle.
+
+## Addendum: the cache also records provenance
+
+[ADR-0078](0078-path-bound-files.md) uses the cache entry to tell which sealed blob
+a checked-out file came from. A stale entry can now refuse a commit. A lost one
+removes that check. Neither carries wrong content.
