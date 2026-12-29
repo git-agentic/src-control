@@ -159,6 +159,54 @@ fn cleanup(root: &std::path::Path) {
 }
 
 #[test]
+fn clone_and_incremental_fetch_read_each_output_pack_once() {
+    let root = bucket_root("pack-order");
+    let history = history("pack-order", 8);
+    let mut writer =
+        BucketTransport::from_bucket(Box::new(DirBucket::open(&root).unwrap())).unwrap();
+    for (tip, objects) in &history {
+        push(&mut writer, *tip, objects).unwrap();
+    }
+    let (tip, all) = history.last().unwrap();
+    for held in [0, 3] {
+        let (bucket, calls) = Counting::over(&root);
+        let reader = BucketTransport::from_bucket(Box::new(bucket)).unwrap();
+        let have = history[..held].last();
+        let haves = have.map(|(id, _)| *id);
+        let mut out = Vec::new();
+        reader
+            .get_pack(&[*tip], haves.as_slice(), None, &mut out)
+            .unwrap();
+        let mut got: Vec<_> = scl_core::pack::parse_pack(&out)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let expected: Vec<_> = all
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !have.is_some_and(|(_, objs)| objs.iter().any(|(old, _)| old == id)))
+            .collect();
+        got.sort();
+        assert_eq!(got, expected);
+
+        // One pack per commit. Cold walks read held + all, the leaf scan
+        // reads all, and the writer should read only the remaining packs.
+        let gets = calls
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("get:") && c.ends_with(".pack"))
+            .count();
+        let n = history.len();
+        assert_eq!(gets, held + n + n + (n - held), "held={held}");
+    }
+    drop(writer);
+    cleanup(&root);
+}
+
+#[test]
 fn push_manifest_reads_are_independent_of_object_count() {
     let root = bucket_root("inventory");
     let src = root.join("src");
