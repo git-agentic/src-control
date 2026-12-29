@@ -32,8 +32,12 @@ too_many_arguments = "allow"    # deliberate: commit/snapshot-assembly fns
 lto = true
 
 # Argon2 is deliberately slow; unoptimised it makes every password test take
-# seconds. Optimise the hashing crates only, the rest keeps debug info.
+# seconds.
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
+opt-level = 3
+
+# Private review workflows repeatedly verify signatures in debug CLI builds.
+[profile.dev.package.curve25519-dalek]
 opt-level = 3
