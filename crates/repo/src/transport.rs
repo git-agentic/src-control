@@ -420,7 +420,6 @@ impl LocalTransport {
         haves: &[ObjectId],
         filter: Option<&crate::promisor::PackFilter>,
     ) -> Result<TempPackGuard> {
-        use std::collections::BTreeSet;
         let mut store = self.store.borrow_mut();
         // Reachable-from-wants minus reachable-from-haves, computed on this
         // (the remote) store. `haves` the remote doesn't have are skipped.
@@ -433,12 +432,12 @@ impl LocalTransport {
             crate::reachable::filter_manifest_wants(&mut *store, wants, promisor_filter.is_some())?;
         // Computed before the want walk so a size limit never measures a blob
         // the receiver already holds (a fetch measures only what is new).
-        let mut have_set: BTreeSet<ObjectId> = BTreeSet::new();
-        for h in haves {
-            if store.contains(h) {
-                have_set.extend(crate::reachable::reachable_objects(&mut *store, &[*h])?);
-            }
-        }
+        // Walk shared ancestry once, even when many branches point into it.
+        let mut held = haves.to_vec();
+        held.sort_unstable();
+        held.dedup();
+        held.retain(|id| store.contains(id));
+        let have_set = crate::reachable::reachable_objects(&mut *store, &held)?;
         let mut want_set = match &promisor_filter {
             Some(pf) => {
                 crate::reachable::reachable_objects_limited(
@@ -1366,6 +1365,54 @@ mod tests {
             Object::blob(b"remote-packed".to_vec()).encode()
         );
         std::fs::remove_dir_all(&layout.root).unwrap();
+    }
+
+    #[test]
+    fn get_pack_subtracts_overlapping_public_and_private_haves() {
+        let layout = tmp_remote("joint-haves");
+        let t = LocalTransport::open(&layout.root).unwrap();
+        let base = put_commit(&t, "base", None);
+        let public = put_commit(&t, "public", Some(base));
+        let next = put_commit(&t, "next", Some(public));
+        let sealed = Object::Sealed(scl_core::SealedObj {
+            payload: std::sync::Arc::from(&b"sealed"[..]),
+        });
+        let manifest = |prev| {
+            Object::Manifest(scl_core::BranchManifest {
+                base,
+                prev,
+                anchors: vec![],
+                closure: vec![sealed.id()],
+                index_ct: vec![1],
+                kek_wraps: vec![],
+            })
+        };
+        let old = manifest(None);
+        let new = manifest(Some(old.id()));
+        for obj in [&sealed, &old, &new] {
+            t.put_object(&obj.id(), &obj.encode()).unwrap();
+        }
+
+        let haves = [public, ObjectId::of(b"unknown"), old.id(), public, base];
+        let fetch = |filter| {
+            let mut out = Vec::new();
+            t.get_pack(&[next, new.id()], &haves, filter, &mut out)
+                .unwrap();
+            scl_core::pack::parse_pack(&out)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        let mut expected = [next, new.id()];
+        expected.sort();
+        assert_eq!(fetch(None), expected);
+        let filter = crate::promisor::PackFilter::new(&[], Some(1));
+        assert_eq!(fetch(filter.as_ref()), [next]);
+
+        drop(t);
+        std::fs::remove_dir_all(&layout.root).unwrap();
+        assert!(!layout.root.exists());
     }
 
     #[test]
