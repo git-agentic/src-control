@@ -500,6 +500,7 @@ impl HttpTransport {
         // Socket options are shared by every clone of the stream, so these
         // bound the TLS handshake and both halves below; `ctl` lifts them
         // once the opening is done.
+        let _ = stream.set_nodelay(true);
         let ctl = stream
             .try_clone()
             .map_err(|e| Error::ConnectionLost(format!("sc+http socket clone: {e}")))?;
@@ -1312,6 +1313,7 @@ fn handle_http_connection(
     store: Option<&str>,
     opening_timeout: Duration,
 ) -> Result<()> {
+    let _ = stream.set_nodelay(true);
     let deadline = Instant::now() + opening_timeout;
     let (mut reader, mut writer) = match tls {
         None => {
