@@ -133,8 +133,22 @@ references to them answer 404 instead of naming a new pull request (works while 
 sc-forge admin repo set-pull-floor --data-dir /data --owner <org> --name <repo> --floor <highest old number>
 ```
 
-Schema 6 added `pull_floor`. This build upgrades to schema 7 for repository events.
+Schema 6 added `pull_floor` and schema 7 added repository events. This build upgrades to schema 8 for
+`block_on_outdated_branch`.
 Take a stopped backup before upgrading. An older binary refuses the upgraded directory.
+
+### Land only what was checked
+
+Status checks run on a pull request's head commit. By default, as in Gitea, a merge combines that head with
+whatever the base branch holds by then, so two pull requests that each pass can land a combination no check
+ever saw. To refuse that, PATCH the branch's rule
+(`/api/v1/repos/<org>/<name>/branch_protections/<branch>`) with `{"block_on_outdated_branch": true}`, next to
+the required checks.
+
+A pull request whose head does not contain the current base then answers 405, "The head branch is behind the
+base branch". Merge the base into the head, push, let the checks pass on the new commit and merge again. The
+landed tree is then the head's tree. The cost is one more check run for every pull request that another merge
+overtakes. The setting is off unless you turn it on, and administrators are not exempt.
 
 ## Native collaboration
 
@@ -743,7 +757,7 @@ schema and recovered state before admitting writes. Startup rewrites hooks and m
 the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
 Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
 
-### Schema 6 to 7 rehearsal
+### Schema 6 to 8 rehearsal
 
 Build the old forge from `b1034de701849f54eb49c054d4450e8d5a36fbde`
 and the new forge from the candidate revision in separate source exports.
@@ -751,12 +765,12 @@ Run the following against the actual binaries on a disposable Linux host
 where /dev/shm is a separate filesystem.
 
 ```sh
-python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema7 /dev/shm
+python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema8 /dev/shm
 ```
 
 The rehearsal verifies an empty initial journal, persists a new status event
 across restore and restart, checks Git reads and writes, requires the old
-binary to refuse schema 7 and restores the stopped schema 6 backup.
+binary to refuse schema 8 and restores the stopped schema 6 backup.
 
 ### Historical schema 5 to 6 rehearsal (#408, 2026-12-14)
 

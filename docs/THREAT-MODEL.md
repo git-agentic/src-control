@@ -1646,10 +1646,14 @@ SIGKILL during merges, restarted and checked), and the `bypass_matrix_*` tests i
   API branch delete never do; a new branch cut from the protected one is allowed; a pull request merge into it works under both
   settings and is the only way in when pushes are off. Receive-pack, the contents API and the branch API go through the
   same `policy` functions on rules read from SQLite; the merge deliberately does not (it ignores `enable_push`) and reads the same rules
-  only for the required status contexts.
+  only for the required status contexts and `block_on_outdated_branch`.
 - **Required checks gate the merge, not a push** (recorded, W#8). They are read for the head commit under the write gate
   immediately before the intent is written; a status posted by a repository writer for that commit counts (statuses are not
   attestations). There is no administrator override. A rule that requires checks but lists none refuses every merge.
+- **By default a passing head can land an unchecked tree.** The merge combines the head with the base of that moment.
+  `block_on_outdated_branch` refuses a head that does not contain the base, so the landed tree is the head's
+  (`an_outdated_head_cannot_land_a_tree_that_was_never_checked`). An ancestry check that errors refuses. It does not make
+  statuses attestations.
 - **A merge cannot publish a stale decision.** Rule changes, PR changes and merges serialize on the gate and every merge round
   re-reads the PR, rules, both tips and the statuses. The head is `verify`d inside the same ref transaction that moves the base,
   so "the head I checked is the head I merged" is atomic; a head that moved answers 409 and is never substituted.

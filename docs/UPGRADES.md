@@ -47,8 +47,9 @@ raises the sandbox revision, `--proofs` runs each check once more.
 
 ## Native forge & `sc-forge` version boundaries
 
-- **`sc-forge` database schema (currently schema 7):** schema 6 added
-  `pull_floor` and schema 7 added `repo_events` for `/sc/events`. Older
+- **`sc-forge` database schema (currently schema 8):** schema 6 added
+  `pull_floor`, schema 7 added `repo_events` for `/sc/events` and schema 8
+  added the `block_on_outdated_branch` protection setting. Older
   `sc-forge` binaries refuse an upgraded data directory. See
   [Forge operations — Upgrades](FORGE-OPERATIONS.md#upgrades) and
   [Compose backup and upgrade](FORGE-OPERATIONS.md#compose-backup-and-upgrade).

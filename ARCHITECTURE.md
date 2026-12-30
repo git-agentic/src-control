@@ -113,7 +113,7 @@ src-control/
 │   │             and MCP stdio server (`sc --help`; annotated reference in the
 │   │             `sc-cli-reference` skill)
 │   └── forge/    `sc-forge` binary (Unix only) — Gitea-compatible bare Git forge over
-│                 smart HTTP, bundled SQLite (schema 7), embedded browser dashboard,
+│                 smart HTTP, bundled SQLite (schema 8), embedded browser dashboard,
 │                 resumable `/sc/events` + `/sc/reviews`, and `/sc/native/` WAL storage
 ├── apps/desktop/ Tauri v2 top-level adapter (`scl-desktop`) + bundled React/TypeScript
 │                 renderer; keyless read-only repository browser (`Inspection::query`)
@@ -1501,7 +1501,7 @@ Git repositories over smart HTTP (`git http-backend` CGI with strict path
 allowlists and process supervision), a recorded Gitea-compatible REST API subset
 under `/api/v1` (users, orgs, tokens, repos, collaborators, contents, branches,
 branch protections, commit statuses, pulls, reviews, comments, protected merges,
-maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 7).
+maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 8).
 Ordinary Git branches carry no native `.sc/` encryption; `sc-forge` accepts
 `refs/sc/*` for P39 carriers and keeps native WAL storage separate in P50.
 

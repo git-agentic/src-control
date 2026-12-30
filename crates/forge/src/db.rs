@@ -194,6 +194,8 @@ const MIGRATIONS: &[&str] = &[
     // ones start above `pull_floor` (set by `sc-forge admin repo set-pull-floor`).
     "ALTER TABLE repos ADD COLUMN pull_floor INTEGER NOT NULL DEFAULT 0;",
     include_str!("events.sql"),
+    // 8: a merge can require a head that already contains the base branch.
+    "ALTER TABLE branch_protections ADD COLUMN block_on_outdated_branch INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Every table the current schema creates; `/healthz` probes each, so a missing or unreadable one

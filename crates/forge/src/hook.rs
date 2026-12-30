@@ -292,6 +292,7 @@ mod tests {
             enable_push: push,
             enable_status_check: false,
             contexts: None,
+            block_on_outdated_branch: false,
         }])
     }
 
@@ -318,6 +319,7 @@ mod tests {
             enable_push: true,
             enable_status_check: false,
             contexts: None,
+            block_on_outdated_branch: false,
         }]);
         let out = one(&main, l(Z, "refs/heads/main"), true);
         assert!(out[0].contains("default branch"), "{out:?}");
