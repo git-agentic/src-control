@@ -377,6 +377,13 @@ impl Object {
 
     /// The content address of this object.
     pub fn id(&self) -> ObjectId {
+        if let Object::Blob(bytes) = self {
+            // Hash the canonical tag and shared payload without allocating a second blob.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&[TAG_BLOB]);
+            hasher.update(bytes);
+            return ObjectId::from_bytes(*hasher.finalize().as_bytes());
+        }
         ObjectId::of(&self.encode())
     }
 
@@ -842,7 +849,9 @@ mod tests {
     fn blob_id_of_reader_matches_the_blob_id() {
         for bytes in [vec![], b"hello".to_vec(), vec![7_u8; 200_000]] {
             let streamed = Object::blob_id_of_reader(&bytes[..]).unwrap();
-            assert_eq!(streamed, Object::blob(bytes).id());
+            let blob = Object::blob(bytes);
+            assert_eq!(blob.id(), ObjectId::of(&blob.encode()));
+            assert_eq!(streamed, blob.id());
         }
     }
 
