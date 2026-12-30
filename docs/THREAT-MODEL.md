@@ -1054,7 +1054,8 @@ The bucket model above applies unchanged, with the Git repository as the bucket 
   plaintext is written outside the view (the sparse boundary of ADR-0034).
 - **[Disposable checks](adr/0062-isolated-agent-execution.md) &
   [agent orchestration](adr/0063-agent-orchestration.md)** copy a workspace
-  into Linux Docker without host mounts or external networking. Trust the daemon,
+  into Linux Docker without external networking or mounting a host
+  workspace or credential. Trust the daemon,
   shared kernel and pinned image. All checkout content including untracked files
   and decrypted paths can reach the agent. Its signed output can disclose inputs.
   Keep identities outside the workspace and protect receipts. Signing proves

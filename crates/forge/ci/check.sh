@@ -67,7 +67,7 @@ export tmp output_limit head_cmd timeout_cmd
 report pending
 state=error
 if git --no-replace-objects archive --format=tar "$sha" |
-    "$timeout_cmd" -k 10s 600s docker run --pull=never --rm -i --cidfile "$tmp/cid" \
+    "$timeout_cmd" -k 10s 600s docker run --pull=never --init --rm -i --cidfile "$tmp/cid" \
         --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --log-driver=none \
         --user 65534:65534 --memory 1g --cpus 1 --pids-limit 128 \

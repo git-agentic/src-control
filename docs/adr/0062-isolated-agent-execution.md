@@ -21,13 +21,15 @@ sc ws abandon --session check
 ```
 
 Use a v2 identity outside the workspace. Obtain the expected `scl-sig-` key
-independently. For private branches use the [private fork](0044-per-branch-access-control.md)
-with an explicit recipient. Start with a clean, dedicated workspace. All its
-files, including untracked files and any previously decrypted content, are
-inputs except directories and files named `.sc` or `.git`. Check the contents
-before launch. The runner reserves the workspace while copying, then releases
-it. It streams a USTAR archive (64 MiB maximum, normalized ownership and
-timestamps) into memory-backed storage. No host paths are mounted.
+independently. For private branches use the [private
+fork](0044-per-branch-access-control.md) with an explicit recipient. Start
+with a clean, dedicated workspace. All its files, including untracked files
+and any previously decrypted content, are inputs except directories and files
+named `.sc` or `.git`. Check the contents before launch. The runner reserves
+the workspace while copying, then releases it. It streams a USTAR archive (64
+MiB maximum, normalized ownership and timestamps) into memory-backed storage.
+No workspace or credential is mounted from the host. Docker adds only its own
+init binary and generated files such as `/etc/hostname`.
 
 Repeat `--secret NAME` before `--` to grant individual secrets. The child
 gets NUL-terminated `NAME=value` records on descriptor 3 and EOF when there
@@ -36,16 +38,19 @@ Private grants require the pinned source tip and current authorization.
 Revocation cannot recall input already copied. Never put secrets in arguments.
 The agent can disclose any input through its output.
 
-The image must provide /bin/sleep, /bin/sh, cat, mkdir and /bin/tar, declare no
-volumes and contain no credentials. PID 1 sleeps as root for the deadline
-(300 seconds by default, maximum 600). The agent runs as UID/GID 65534.
-The root filesystem is read-only. Docker disables external networking, drops
-capabilities, prevents privilege escalation and limits the container to one
-CPU, 512 MiB RAM, zero swap, 64 tasks and a 256 MiB /work tmpfs. Docker
-removes the container when the timer exits even if the CLI dies. A CLI crash
-during the initial copy may require [workspace recovery](../UPGRADES.md).
-The daemon, host kernel, runtime image and operator are trusted. Use a
-dedicated disposable worker when a shared kernel is inappropriate.
+The image must provide /bin/sleep, /bin/sh, cat, mkdir and /bin/tar, declare
+no volumes and contain no credentials. PID 1 is Docker's init, which reaps
+orphans. A root timer holds the deadline (300 seconds by default, maximum
+600). When it ends it kills every other process before PID 1 exits, so a job
+that keeps spawning cannot delay the end. That needs `CAP_KILL` for root. The
+agent runs as UID/GID 65534. The root filesystem is read-only. Docker disables
+external networking, drops all other capabilities, gives the agent none,
+prevents privilege escalation and limits the container to one CPU, 512 MiB
+RAM, zero swap, 64 tasks and a 256 MiB /work tmpfs. Docker removes the
+container when the timer exits even if the CLI dies. A CLI crash during the
+initial copy may require [workspace recovery](../UPGRADES.md). The daemon,
+host kernel, runtime image and operator are trusted. Use a dedicated
+disposable worker when a shared kernel is inappropriate.
 
 ## Evidence
 
@@ -64,3 +69,27 @@ succeeded. Check the signed exit status separately.
 
 Linux CI exercises a real container, including secret selection, receipt
 tampering, output limits, timeout and parent death.
+
+## Addendum: container sizes
+
+The original limits cannot compile and test a real project. `--profile large`
+gives a job 4 CPUs, 16 GiB RAM, zero swap, 4096 tasks and a 12 GiB `/work`
+tmpfs, which counts against the RAM. It also lets programs in `/work` run.
+Docker mounts a tmpfs `noexec` by default, so the standard size refuses
+compiled test programs. Every other restriction is unchanged: no network,
+read-only root, memory-only storage and the 600 second maximum. The host
+needs at least four CPUs. Docker does not reserve the memory, so leave enough
+free for the jobs you run at once.
+
+The sizes are fixed rather than adjustable, so the receipt can name one and a
+reviewer knows what it means. The signature covers the name. Receipts for the
+standard size omit it and keep their earlier encoding. An older `sc` refuses
+to parse a receipt with the field, so upgrade verifiers first. `sc agent` and
+encrypted checks for private pulls always use the standard size, because their
+signed plans and policies have no field for it.
+
+Prebuilt dependencies belong in the image. Copy them into `/work` before
+building, since the root filesystem is read-only, and make them readable by
+UID 65534. Bake in no compiled output from the project itself. The archive
+sets every file time to 1970, so a build tool that compares times could take
+changed source for already built.

@@ -288,6 +288,7 @@ fn run_check(
         signing,
         &spec.image,
         spec.seconds,
+        sandbox::Profile::Standard,
         &spec.command,
         &[],
         None,
