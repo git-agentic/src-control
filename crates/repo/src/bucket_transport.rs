@@ -1137,9 +1137,19 @@ impl Transport for BucketTransport {
             want_set.union(&have_set).copied().collect();
         let leaf_ids = self.leaf_ids_for(&snaps)?;
         let mut ids: Vec<ObjectId> = want_set.difference(&have_set).copied().collect();
-        ids.extend(leaf_ids.into_iter().filter(|id| !have_set.contains(id)));
-        ids.sort();
-        ids.dedup();
+        if leaf_ids.is_empty() {
+            // The set difference is already unique. Group reads for the one-pack cache.
+            if let Some(view) = self.view.borrow().as_ref() {
+                ids.sort_by_cached_key(|id| {
+                    view.index.get(id).map(|(hash, offset, _)| (hash, *offset))
+                });
+            }
+        } else {
+            // Keep the existing ID order for signatures, transcripts and signed drops.
+            ids.extend(leaf_ids.into_iter().filter(|id| !have_set.contains(id)));
+            ids.sort();
+            ids.dedup();
+        }
         let mut writer = PackWriter::new(out, ids.len() as u32)?;
         for id in &ids {
             let bytes = self.object_bytes(id)?;
@@ -2982,8 +2992,18 @@ mod tests {
         crate::transcripts::tests::trust_signer(&a, &identity);
         a.drop_transcript(&tid.to_hex(), Some(&identity)).unwrap();
         std::fs::write(base.join("a/f2"), b"two").unwrap();
-        a.commit("t", "c2").unwrap();
+        let tip = a.commit("t", "c2").unwrap();
         a.push("origin").unwrap();
+
+        // With signatures, a transcript and a signed drop, preserve ID order
+        // for the whole transfer, including leaves attached to a held tip.
+        let remote = BucketTransport::open(&url).unwrap();
+        for haves in [&[][..], &[snap][..]] {
+            let mut out = Vec::new();
+            remote.get_pack(&[tip], haves, None, &mut out).unwrap();
+            let objects = scl_core::pack::parse_pack(&out).unwrap();
+            assert!(objects.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
 
         // B does not trust the signer: the tombstone is inert, transcript stays.
         b.fetch("origin").unwrap();
