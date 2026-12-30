@@ -437,8 +437,8 @@ fn scan_encrypted(
 /// `seen_snaps` (the exported DAG). Not a reachability walk — a signature is
 /// referenced by no tree/parent, so this scans every object the store can
 /// resolve (`Store::all_ids`, loose + packed) and filters by kind + snapshot
-/// membership. `crates/gitio` has no dependency on `crates/repo` (the
-/// dependency rule is `repo -> gitio`, not the reverse) and so cannot read
+/// membership. Neither `crates/gitio` nor `crates/repo` may depend on the
+/// other (only `cli` links both), so this cannot read
 /// the repo-side `.sc/signatures` index directly — this is the CAS-only
 /// substitute, giving the same answer because every indexed signature is
 /// also a store object with a `snapshot` field naming what it covers.
@@ -461,8 +461,7 @@ fn count_signatures(
 /// `seen_snaps` (the exported DAG). Same non-reachability, CAS-only scan as
 /// `count_signatures` — a `Transcript` is likewise referenced by no
 /// tree/parent, and `gitio` cannot read the repo-side `.sc/transcripts`
-/// index directly (the dependency rule is `repo -> gitio`, not the
-/// reverse).
+/// index directly (neither crate may depend on the other).
 fn count_transcripts(
     store: &mut Store,
     seen_snaps: &std::collections::HashSet<ObjectId>,

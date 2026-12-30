@@ -297,8 +297,8 @@ fn run_check(
     receipt.check(&signing.public().to_key_string())?;
     Ok(bucket_transport::CheckOutput {
         archive: scl_core::ObjectId::of(&archive),
-        exit: receipt.execution.exit,
-        output: hex::decode(receipt.execution.output_hex)?,
+        exit: receipt.execution().exit,
+        output: hex::decode(&receipt.execution().output_hex)?,
     })
 }
 

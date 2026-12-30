@@ -58,6 +58,8 @@ Git-agnostic. **`forge` (the `sc-forge` Git forge, P38, unix-only) is a third to
 and may link only `{crypto, core}`** — never `repo`, `vfs` or `gitio` (hosted
 repositories keep Git and opaque native WAL data separate). Forge HTTP, SQLite and process supervision stay confined
 to it, and password hashing and token generation live in `crypto`.
+`crates/cli/tests/architecture.rs` enforces these edges and owners. Change it only
+together with this section.
 
 ## Core invariants (do not break)
 

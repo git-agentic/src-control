@@ -109,10 +109,20 @@ pub(crate) struct Execution {
     pub output_hex: String,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A receipt whose signature was made here or checked against a trusted key. It cannot be
+/// parsed directly, so code that holds one never acts on an unverified result.
+#[derive(Serialize)]
 pub(crate) struct Receipt {
-    pub execution: Execution,
+    execution: Execution,
+    signer: String,
+    signature: String,
+}
+
+/// A receipt as read from a file or bundle. [`Unverified::verify`] is the only way to its content.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Unverified {
+    execution: Execution,
     signer: String,
     signature: String,
 }
@@ -121,19 +131,17 @@ fn digest(execution: &Execution) -> Result<ObjectId> {
     Ok(ObjectId::of(&serde_json::to_vec(execution)?))
 }
 
-/// Parse and validate a receipt only after enforcing its encoded byte limit.
-pub(crate) fn parse_receipt(bytes: &[u8]) -> Result<Receipt> {
+/// Parse a receipt only after enforcing its encoded byte limit.
+pub(crate) fn parse_receipt(bytes: &[u8]) -> Result<Unverified> {
     ensure!(
         bytes.len() <= MAX_RECEIPT_BYTES,
         "receipt exceeds the {MAX_RECEIPT_BYTES}-byte limit"
     );
-    let receipt: Receipt = serde_json::from_slice(bytes)?;
-    receipt.validate_fields()?;
-    Ok(receipt)
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Read a receipt without allowing a file to exceed the shared parser limit.
-pub(crate) fn read_receipt(path: &Path) -> Result<Receipt> {
+pub(crate) fn read_receipt(path: &Path) -> Result<Unverified> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take((MAX_RECEIPT_BYTES + 1) as u64)
@@ -176,13 +184,29 @@ fn validate_serialized_size(receipt: &Receipt) -> Result<()> {
 }
 
 pub(crate) fn verify(path: &Path, trusted: &str) -> Result<()> {
-    let receipt = read_receipt(path)?;
-    receipt.check(trusted)?;
+    let receipt = read_receipt(path)?.verify(trusted)?;
     println!("verified execution, exit {}", receipt.execution.exit);
     Ok(())
 }
 
+impl Unverified {
+    /// Check the field limits, the signer and the signature.
+    pub fn verify(self, trusted: &str) -> Result<Receipt> {
+        let receipt = Receipt {
+            execution: self.execution,
+            signer: self.signer,
+            signature: self.signature,
+        };
+        receipt.check(trusted)?;
+        Ok(receipt)
+    }
+}
+
 impl Receipt {
+    pub fn execution(&self) -> &Execution {
+        &self.execution
+    }
+
     pub fn check(&self, trusted: &str) -> Result<()> {
         self.validate_fields()?;
         let key = scl_crypto::SigPublicKey::from_key_string(trusted)?;
@@ -447,8 +471,7 @@ impl Job<'_> {
         if !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
-        let receipt = read_receipt(path).ok()?;
-        receipt.check(signer).ok()?;
+        let receipt = read_receipt(path).ok()?.verify(signer).ok()?;
         let e = &receipt.execution;
         (e.exit == 0
             && e.batch.is_none()
@@ -718,7 +741,7 @@ mod tests {
         assert!(bytes.contains(r#""profile":"large""#));
         parse_receipt(bytes.as_bytes())
             .unwrap()
-            .check(&trusted)
+            .verify(&trusted)
             .unwrap();
         assert!(parse_receipt(bytes.replace("large", "huge").as_bytes()).is_err());
         receipt.execution.profile = Profile::Standard;
@@ -812,10 +835,10 @@ mod tests {
         let trusted = signing.public().to_key_string();
         let receipt = signed_receipt(receipt().execution, signing).unwrap();
         let bytes = serde_json::to_vec(&receipt).unwrap();
-        let mut parsed = parse_receipt(&bytes).unwrap();
-        parsed.check(&trusted).unwrap();
-        parsed.execution.exit = 1;
-        assert!(parsed.check(&trusted).is_err());
+        parse_receipt(&bytes).unwrap().verify(&trusted).unwrap();
+        let mut edited = parse_receipt(&bytes).unwrap();
+        edited.execution.exit = 1;
+        assert!(edited.verify(&trusted).is_err());
     }
 
     #[test]
@@ -829,7 +852,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("scl-receipt-limit-{}", std::process::id()));
         let file = TestFile(path);
         std::fs::write(&file.0, &bytes).unwrap();
-        read_receipt(&file.0).unwrap().check(&trusted).unwrap();
+        read_receipt(&file.0).unwrap().verify(&trusted).unwrap();
         bytes.push(b' ');
         std::fs::write(&file.0, bytes).unwrap();
         let error = read_receipt(&file.0).err().unwrap();
@@ -868,6 +891,6 @@ mod tests {
         let receipt = signed_receipt(execution, signing).unwrap();
         let bytes = serde_json::to_vec(&receipt).unwrap();
         assert!(bytes.len() <= MAX_RECEIPT_BYTES);
-        parse_receipt(&bytes).unwrap().check(&trusted).unwrap();
+        parse_receipt(&bytes).unwrap().verify(&trusted).unwrap();
     }
 }
