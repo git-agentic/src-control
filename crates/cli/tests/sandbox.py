@@ -87,6 +87,36 @@ with tempfile.TemporaryDirectory() as tmp:
     assert json.loads(raw)["execution"]["profile"] == "large"
     receipt.write_text(raw)
     sc("verify-execution", receipt, "--signer", signer)
+    # The random line tells a reused result from a new run.
+    proofs = Path(tmp) / "proofs"
+    draw = "cat payload; head -c 16 /dev/urandom | od -An -tx1"
+    prove = [*box, "--proofs", proofs, "--", "sh", "-c", draw]
+    first = sc(*prove)
+    assert sc(*prove) == first
+    assert sc(*box, "--", "sh", "-c", draw) != first
+    [kept] = proofs.iterdir()
+    assert kept.stat().st_mode & 0o077 == 0
+    payload = repo / ".sc/ws/1/payload"
+    os.utime(payload, (0, 0))
+    assert sc(*prove) == first
+    # Same size and time, different content.
+    payload.write_text("bass")
+    os.utime(payload, (0, 0))
+    changed = sc(*prove)
+    assert changed != first and len(list(proofs.iterdir())) == 2
+    payload.write_text("base")
+    assert sc(*prove) == first
+    kept.write_text(changed)
+    assert sc(*prove) not in (first, changed), "a misplaced receipt must not be reused"
+    kept.unlink()
+    os.mkfifo(kept)
+    assert sc(*prove) != first, "a planted pipe must not block the lookup"
+    sc(*box, "--proofs", repo / "proofs", "--", "true", expected=1)
+    (repo / "proofs").rmdir()
+    fails = [*box, "--proofs", proofs, "--", "sh", "-c", "exit 9"]
+    sc(*fails, expected=9)
+    assert len(list(proofs.iterdir())) == 2, "only a pass is kept"
+    sc(*box, "--proofs", proofs, "--secret", "FIRST", "--", "true", expected=2)
     raw = sc(*box, "--", "sh", "-c", 'test -z "$(cat <&3)" && exit 7', expected=7)
     assert "profile" not in json.loads(raw)["execution"]
     assert json.loads(raw)["execution"]["exit"] == 7

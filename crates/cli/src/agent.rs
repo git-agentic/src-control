@@ -217,6 +217,7 @@ impl Batch {
                             &job.command,
                             &job.secrets,
                             Some((self.id.clone(), i + 1)),
+                            false,
                         );
                         let bytes = match result {
                             Ok(receipt) => serde_json::to_vec(&receipt)?,

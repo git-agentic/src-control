@@ -187,6 +187,7 @@ bash demo/run_work_demo.sh                       # parallel-agents round-trip pr
 cargo run --bin sc -- ws sandbox 1 [--session <n>] --image <repo@sha256:digest> [--seconds 300] [--profile standard|large] [--secret NAME] [--identity <key>] -- <cmd>
                                                  # Linux, disposable Docker copy (--seconds 1..=600), signed JSON on stdout
                                                  # large: 4 CPUs, 16 GiB RAM, 12 GiB /work, 4096 tasks (ADR-0062 addendum)
+                                                 # --proofs <dir>: reuse a pass this identity signed for the same job (no --secret)
 cargo run --bin sc -- verify-execution <receipt.json> --signer <trusted-scl-sig-key>
 # Operator-owned plan outside the repo. See docs/adr/0063..0066.
 cargo run --bin sc -- agent [--plan <plan.json>] start   # interactive guided private plan setup (P46; default path under ~/.local/state/src-control/plans/)
