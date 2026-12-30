@@ -308,7 +308,7 @@ impl Batch {
     }
 
     fn receipt(&self, index: usize, bundle: Option<&[String]>) -> Result<Option<Receipt>> {
-        let receipt = if self.plan.private.is_some() {
+        let unverified = if self.plan.private.is_some() {
             let Some(rows) = bundle else { return Ok(None) };
             let bytes = rows[index - 1].as_bytes();
             ensure!(!bytes.is_empty(), "execution failed");
@@ -321,16 +321,16 @@ impl Batch {
             ensure!(path.metadata()?.len() != 0, "execution failed");
             sandbox::read_receipt(&path)?
         };
-        receipt.check(&self.plan.signer)?;
+        let receipt = unverified.verify(&self.plan.signer)?;
         ensure!(
-            receipt.execution.batch == Some((self.id.clone(), index)),
+            receipt.execution().batch == Some((self.id.clone(), index)),
             "wrong batch or agent"
         );
         Ok(Some(receipt))
     }
 
     fn proposal(&self, index: usize, receipt: &Receipt) -> Result<Files> {
-        let e = &receipt.execution;
+        let e = receipt.execution();
         ensure!(e.exit == 0, "command failed");
         let files: Files = serde_json::from_slice(&hex::decode(&e.output_hex)?)
             .context("expected JSON file replacements")?;
@@ -366,8 +366,8 @@ impl Batch {
                 }
                 Err(err) => row["error"] = json!(err.to_string()),
                 Ok(Some(r)) => {
-                    row["exit"] = json!(r.execution.exit);
-                    row["archive"] = json!(r.execution.archive);
+                    row["exit"] = json!(r.execution().exit);
+                    row["archive"] = json!(r.execution().archive);
                     match self.proposal(index, &r) {
                         Err(err) => row["error"] = json!(err.to_string()),
                         Ok(files) => {
@@ -423,7 +423,7 @@ impl Batch {
             };
             ensure!(
                 ObjectId::of(&sandbox::archive(checkout.path(), true)?).to_hex()
-                    == r.execution.archive,
+                    == r.execution().archive,
                 "input changed"
             );
             let branch = match &self.plan.private {
