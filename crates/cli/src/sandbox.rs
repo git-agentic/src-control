@@ -16,6 +16,48 @@ const MAX_OUTPUT_HEX_BYTES: usize = MAX_SANDBOX_OUTPUT_BYTES * 2;
 const MAX_KEY_STRING_BYTES: usize = 128;
 const SIGNATURE_HEX_BYTES: usize = 128;
 
+/// Fixed container sizes. The signed receipt names one, so a reviewer knows what the job ran under.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Profile {
+    /// 1 CPU, 512 MiB memory, 256 MiB workspace, 64 tasks.
+    #[default]
+    Standard,
+    /// 4 CPUs, 16 GiB memory, 12 GiB workspace, 4096 tasks. Runs programs built in the workspace.
+    Large,
+}
+
+/// Resource ceilings behind a [`Profile`]. The workspace is memory-backed and counts against memory.
+struct Limits {
+    cpus: u32,
+    memory_mib: u64,
+    work_mib: u64,
+    tasks: u32,
+    /// Tmpfs option for programs in the workspace. Docker's own default is `noexec`.
+    work_exec: &'static str,
+}
+
+impl Profile {
+    fn limits(self) -> Limits {
+        let (cpus, memory_mib, work_mib, tasks, work_exec) = match self {
+            Self::Standard => (1, 512, 256, 64, "noexec"),
+            // Hosted CI runners have four CPUs and Docker refuses to promise more than the host has.
+            Self::Large => (4, 16 << 10, 12 << 10, 4096, "exec"),
+        };
+        Limits {
+            cpus,
+            memory_mib,
+            work_mib,
+            tasks,
+            work_exec,
+        }
+    }
+
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     index: u32,
@@ -27,6 +69,9 @@ pub(crate) struct Args {
     /// Total container lifetime, including checkout transfer.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u32).range(1..=600))]
     seconds: u32,
+    /// Container size. The host must have the CPUs and memory it names.
+    #[arg(long, value_enum, default_value_t)]
+    profile: Profile,
     /// Grant a named secret on descriptor 3. Repeat for more.
     #[arg(long)]
     secret: Vec<String>,
@@ -47,6 +92,9 @@ pub(crate) struct Execution {
     command: Vec<String>,
     grants: Vec<String>,
     seconds: u32,
+    /// Omitted for the standard size so earlier receipts keep their signed encoding.
+    #[serde(default, skip_serializing_if = "Profile::is_standard")]
+    profile: Profile,
     pub exit: i32,
     pub output_hex: String,
 }
@@ -314,6 +362,7 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
         signing,
         &args.image,
         args.seconds,
+        args.profile,
         &args.cmd,
         &args.secret,
         None,
@@ -373,6 +422,7 @@ pub(crate) fn execute(
     signing: &scl_crypto::signing::SigningKey,
     image: &str,
     seconds: u32,
+    profile: Profile,
     cmd: &[String],
     secret: &[String],
     batch: Option<(String, usize)>,
@@ -384,6 +434,7 @@ pub(crate) fn execute(
             command: cmd.to_vec(),
             grants: secret.to_vec(),
             seconds,
+            profile,
             batch,
             exit: 0,
             output_hex: String::new(),
@@ -408,12 +459,16 @@ pub(crate) fn execute(
         "runtime must be local and declare no volumes"
     );
 
-    // PID 1 owns the deadline even if sc is killed. The agent runs as a
-    // different uid so it cannot suspend the timer. No host paths are mounted.
+    // PID 1 reaps orphans. Its root timer owns the deadline even if sc is
+    // killed, and the agent's uid cannot signal either. PID 1 exits only once
+    // no zombie is left, so the timer first kills whatever could make more.
+    // No workspace or credential is mounted from the host.
+    let limits = profile.limits();
     let started = docker()
         .args([
             "run",
             "--detach",
+            "--init",
             "--label",
             &format!("sc.sandbox.pid={}", std::process::id()),
             "--rm",
@@ -421,21 +476,29 @@ pub(crate) fn execute(
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
+            // For the root timer only. The agent's uid holds no capability.
+            "--cap-add=KILL",
             "--security-opt=no-new-privileges",
             "--no-healthcheck",
             "--log-driver=none",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--cpus=1",
-            "--pids-limit=64",
+            &format!("--memory={}m", limits.memory_mib),
+            &format!("--memory-swap={}m", limits.memory_mib),
+            &format!("--cpus={}", limits.cpus),
+            &format!("--pids-limit={}", limits.tasks),
             "--ulimit",
             "core=0",
             "--tmpfs",
-            "/work:rw,nosuid,nodev,size=256m,mode=1777",
+            &format!(
+                "/work:rw,nosuid,nodev,{},size={}m,mode=1777",
+                limits.work_exec, limits.work_mib
+            ),
             "--workdir=/work",
             "--user=0:0",
-            "--entrypoint=/bin/sleep",
+            "--entrypoint=/bin/sh",
             image,
+            "-c",
+            r#"/bin/sleep "$1"; kill -9 -1"#,
+            "sc",
             &seconds.to_string(),
         ])
         .output()?;
@@ -450,15 +513,24 @@ pub(crate) fn execute(
     let setup = r#"
         cd /sys/fs/cgroup
         read quota period <cpu.max
-        test "$quota" = "$period"
-        test "$(cat memory.max)" = 536870912
+        test "$quota" = "$((period * $1))"
+        test "$(cat memory.max)" = "$2"
         test "$(cat memory.swap.max)" = 0
-        test "$(cat pids.max)" = 64
+        test "$(cat pids.max)" = "$3"
         mkdir /work/checkout
         cd /work/checkout
         exec /bin/tar xf -
     "#;
-    let (status, _, _) = bounded(exec().args(["/bin/sh", "-ec", setup]), archive, 4096)?;
+    let expected = [
+        limits.cpus.to_string(),
+        (limits.memory_mib << 20).to_string(),
+        limits.tasks.to_string(),
+    ];
+    let (status, _, _) = bounded(
+        exec().args(["/bin/sh", "-ec", setup, "sc"]).args(expected),
+        archive,
+        4096,
+    )?;
     ensure!(status == 0, "sandbox cgroup check or checkout failed");
     // The guest shell confirms completion on a separate channel. Docker
     // errors and timeouts alone must never produce a signed command result.
@@ -515,6 +587,7 @@ mod tests {
                 command: vec!["sh".into(), "-c".into(), "printf ok".into()],
                 grants: vec!["TOKEN".into()],
                 seconds: 60,
+                profile: Profile::Standard,
                 exit: 0,
                 output_hex: hex::encode("ok"),
             },
@@ -527,6 +600,34 @@ mod tests {
     fn ordinary_receipt_fields_are_accepted() {
         let bytes = serde_json::to_vec(&receipt()).unwrap();
         parse_receipt(&bytes).unwrap();
+    }
+
+    #[test]
+    fn profile_is_signed_and_the_standard_one_keeps_the_old_encoding() {
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let signing = identity.signing.as_ref().unwrap();
+        let trusted = signing.public().to_key_string();
+        let mut execution = receipt().execution;
+        assert_eq!(
+            serde_json::to_string(&execution).unwrap(),
+            format!(
+                r#"{{"batch":["{}",1],"image":"example.invalid/runner@sha256:{}","archive":"{}","command":["sh","-c","printf ok"],"grants":["TOKEN"],"seconds":60,"exit":0,"output_hex":"6f6b"}}"#,
+                "a".repeat(64),
+                "a".repeat(64),
+                "b".repeat(64)
+            )
+        );
+        execution.profile = Profile::Large;
+        let mut receipt = signed_receipt(execution, signing).unwrap();
+        let bytes = serde_json::to_string(&receipt).unwrap();
+        assert!(bytes.contains(r#""profile":"large""#));
+        parse_receipt(bytes.as_bytes())
+            .unwrap()
+            .check(&trusted)
+            .unwrap();
+        assert!(parse_receipt(bytes.replace("large", "huge").as_bytes()).is_err());
+        receipt.execution.profile = Profile::Standard;
+        assert!(receipt.check(&trusted).is_err());
     }
 
     #[test]

@@ -213,6 +213,7 @@ impl Batch {
                             key,
                             &p.image,
                             job.seconds,
+                            sandbox::Profile::Standard,
                             &job.command,
                             &job.secrets,
                             Some((self.id.clone(), i + 1)),

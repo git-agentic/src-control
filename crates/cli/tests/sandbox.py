@@ -37,6 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
     box = ["ws", "sandbox", "1", "--image", IMAGE]
     probe = r'''
         test "$(id -u)" = 65534
+        grep -q "^CapPrm:.0000000000000000" /proc/self/status
         test "$(ls /sys/class/net)" = lo
         test ! -e /var/run/docker.sock
         test ! -e .sc
@@ -48,6 +49,13 @@ with tempfile.TemporaryDirectory() as tmp:
         test "$(cat /sys/fs/cgroup/memory.max)" = 536870912
         test "$(cat /sys/fs/cgroup/pids.max)" = 64
         test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
+        # A dead orphan must be reaped, or checks that probe for leftover processes fail.
+        orphan=$( (sleep 60 >/dev/null & echo $!) )
+        kill -9 "$orphan"
+        sleep 1
+        if kill -0 "$orphan" 2>/dev/null; then exit 3; fi
+        cp /bin/busybox true
+        if ./true 2>/dev/null; then exit 4; fi
         test "$(tr '\000' '\n' <&3)" = FIRST=one
         echo result
     '''
@@ -65,7 +73,22 @@ with tempfile.TemporaryDirectory() as tmp:
     sc(*box[:-1], "busybox:latest", "--", "true", expected=1)
     for cmd in (["missing-executable"], ["./payload"], ["sh", "-c", "exit 127"]):
         assert not sc(*box, "--", *cmd, expected=1)
+    large = r'''
+        test "$(cat /sys/fs/cgroup/cpu.max)" = "400000 100000"
+        test "$(cat /sys/fs/cgroup/memory.max)" = 17179869184
+        test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
+        test "$(cat /sys/fs/cgroup/pids.max)" = 4096
+        test "$(df -m /work | tail -1 | tr -s ' ' | cut -d' ' -f2)" = 12288
+        if touch /tmp/probe 2>/dev/null; then exit 2; fi
+        cp /bin/busybox true
+        ./true
+    '''
+    raw = sc(*box, "--profile", "large", "--", "sh", "-ec", large)
+    assert json.loads(raw)["execution"]["profile"] == "large"
+    receipt.write_text(raw)
+    sc("verify-execution", receipt, "--signer", signer)
     raw = sc(*box, "--", "sh", "-c", 'test -z "$(cat <&3)" && exit 7', expected=7)
+    assert "profile" not in json.loads(raw)["execution"]
     assert json.loads(raw)["execution"]["exit"] == 7
     sc(*box, "--", "yes", expected=1)
     # The independent timer owns cleanup even if the CLI cannot run Drop.
@@ -73,8 +96,10 @@ with tempfile.TemporaryDirectory() as tmp:
         return subprocess.check_output(["docker", "ps", "-aq", "--filter",
                                         f"label=sc.sandbox.pid={pid}"], text=True).strip()
 
+    # Endless orphans must not keep PID 1 reaping past the deadline.
+    churn = "while :; do (true &); done"
     for crash in (False, True):
-        with subprocess.Popen(["sc", *box, "--seconds", "4", "--", "sleep", "60"],
+        with subprocess.Popen(["sc", *box, "--seconds", "4", "--", "sh", "-c", churn],
                               cwd=repo, env=env, stdout=subprocess.PIPE) as child:
             deadline = time.monotonic() + 12
             while not containers(child.pid) and time.monotonic() < deadline:
