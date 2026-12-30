@@ -44,6 +44,9 @@ CI (`ci.yml`) runs `fmt --check`, `clippy -D warnings`, `cargo test --workspace
 (`crates/forge/conformance/forge-check.sh`), and a `desktop` job (`npm ci`,
 `npm audit --audit-level=high`, typecheck, test, build, `release/frontend.py`,
 and `release` unit tests).
+On PRs limited to `src/` and `tests/` under `crates/cli`, `crates/forge` or
+`crates/gitio`, Ubuntu skips Tauri setup and excludes `scl-desktop` from Clippy,
+tests and docs. macOS still checks the full workspace.
 Advisory jobs — `forge-image` (builds `crates/forge/Dockerfile` and runs
 `smoke.sh` + `quickstart.sh rehearse`) and `windows` (`cargo check` and
 `clippy` for the workspace, plus the `owner_only`, `cache::`, serve-key,
