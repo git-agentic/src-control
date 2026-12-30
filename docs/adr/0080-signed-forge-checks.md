@@ -1,0 +1,116 @@
+# ADR-0080 — Signed checks for ordinary forge pull requests
+
+Proposed. A local prototype exists; nothing runs it yet. Extends
+[ADR-0058](0058-sc-forge-gitea-compatible-git-forge.md).
+
+## Problem
+
+`sc-forge` can require commit statuses, but any repository writer can post any
+status. `block_on_outdated_branch` proves which tree was checked. Nothing proves
+who checked it, or under which policy.
+
+## What could be reused
+
+| Existing part | Reused? |
+|---|---|
+| Ed25519 identities, `scl-sig-` keys, one signature domain per purpose (`crypto`) | Yes, with a new domain `sc-forge-check-v1` |
+| Private pulls: policy pinned outside the candidate, result bound to the tree that lands (P55–P59) | The rules, not the code. Journals are encrypted so the forge cannot read them, use native tree ids, and live in `repo`, which `forge` may not link |
+| Sandbox receipts (P42) | Not by the forge. A receipt names an archive digest, not a Git commit, base or tree. A signer can use the sandbox to run the check and then sign the statement below |
+| Commit statuses | No. They stay as they are, for display and for Gitea clients |
+
+## Decision
+
+A repository administrator can add `sc_signed_checks` to a branch rule, through
+the existing branch protection API:
+
+```json
+{"sc_signed_checks": [{"context": "ci", "signer": "scl-sig-…", "policy": "<64 hex digits>"}]}
+```
+
+`policy` is a digest the administrator chooses for the image, command and limits.
+The forge only compares it. A signer posts its result to
+`POST /api/v1/repos/{owner}/{repo}/sc/checks`:
+
+```json
+{"head": "…", "base": "…", "tree": "…", "context": "ci", "policy": "…",
+ "state": "success", "issued": 1798672970, "signer": "scl-sig-…", "signature": "<128 hex digits>"}
+```
+
+The signature covers the BLAKE3 digest of the compact JSON array
+`[repo, head, base, tree, context, policy, state, issued]`, where `repo` is
+`owner/name` as the forge spells it. `tree` is what `git merge-tree --write-tree
+base head` gives, so a signer tests the merge, not the head alone.
+
+The merge computes its tree, then requires for every listed check a `success`
+from that signer for this head and base, with the same tree and policy. It
+checks the signature again under the key the rule names at that moment. The
+existing ref transaction then publishes only from those two tips.
+
+- **Off by default.** Without the setting every answer and merge is as before.
+- **Plain statuses never count** for a signed check, and `skipped` does not exist.
+- **The caller has no authority.** Delivering needs write access. The key decides.
+- **Only pinned keys can store results**, so a writer cannot fill the table or
+  push a real result out of it.
+- **Later results win.** `issued` must grow for the same head, base, check and
+  signer. An old pass cannot return after a failure. A signer that reruns within
+  one second must use the next number. More than five minutes ahead is refused.
+- **Direct pushes must be off** on the same rule, because a push skips the merge.
+- **Errors refuse.** An unreadable setting stops the merge.
+- A repository rename makes stored results invalid. Check again.
+
+It does not need `block_on_outdated_branch`: a base that moves makes the result
+stale, and the new result covers the new merge.
+
+## What it does not prove
+
+- The key proves which key signed. It says something about the check only if the
+  people and agents who write the code cannot use that key. A key on the machine
+  where the agents run adds nothing.
+- A signer that signs what another machine reports vouches for the delivery, not
+  for the test. It has to run the check itself.
+- Repository administrators can change the rule, and the forge operator can change
+  the database or the binary.
+
+There is no signer program yet. The tests sign directly.
+
+## Next gate: approval by a named person
+
+This is separate, and a signed check never replaces it. Today `sc-forge` refuses
+`required_approvals`. Reviews store the reviewed commit and refuse approval of
+your own pull request, but a merge ignores them.
+
+An account is not enough evidence of a person: whoever holds its token can
+approve, agents included. The proposal therefore pins people by key as well:
+
+- Rule setting `sc_approvals`: `{"required": N, "approvers": [{"login", "key"}]}`.
+  A key may not appear both here and in `sc_signed_checks`.
+- `POST /sc/approvals` with a signature in its own domain, `sc-forge-approval-v1`,
+  over repo, pull request number, head, base, tree, verdict and `issued`.
+- The key must be out of reach of agents, for example one that needs a touch for
+  each signature. `sc` identities are plain files, so this needs a decision about
+  where the key lives before any code.
+- The forge must record who pushed each head. It does not today, so a person could
+  add a commit to a colleague's pull request and then approve it.
+
+Acceptance tests, each differing from a passing case in one thing:
+
+1. No approval, or an ordinary `APPROVED` review only: refused.
+2. Approved by the author of the pull request: refused.
+3. Approved by someone who pushed any commit of the head: refused.
+4. An unlisted key, or a listed key under another login: refused.
+5. A check signer's signature sent as an approval, and the reverse: refused.
+6. Head, base or tree changed after the approval: refused until approved again.
+7. One approver twice when two are required: refused.
+8. Approved, then the same person requests changes: refused, and the old approval
+   cannot be replayed.
+9. Approvals complete but the signed check missing or failed, and the reverse: refused.
+10. The approver is removed from the rule before the merge: refused.
+11. All present: the approved tree lands.
+
+## Verification
+
+`only_the_pinned_signer_can_vouch_for_a_merge` and
+`a_signed_result_lands_only_its_own_tree_policy_and_base` in
+`crates/forge/tests/e2e_merge.rs`, and the unit tests in `signed_checks.rs` and
+`protection.rs`. Schema 9 adds one column and one table; older binaries refuse the
+upgraded directory. See [operations](../FORGE-OPERATIONS.md#require-a-signed-check).

@@ -43,7 +43,8 @@ its Lean or TLA+ models. Its published benchmark uses synthetic gates and says n
 
 1. Turn on `block_on_outdated_branch` where `sc-forge` gates merges, and count re-checks for overtaken pull requests.
 2. Signed check results: the forge accepts a required check only from a named key, bound to head, base and policy
-   digest. Today any repository writer can post a status. This needs a runner whose key the agents cannot reach.
+   digest. Prototyped in [ADR-0080](../adr/0080-signed-forge-checks.md). It still needs a runner whose key the
+   agents cannot reach.
 3. Short failure cards that name the candidate, check and log digest. A failure of a combination must not blame one
    pull request, and an infrastructure failure must not count as a test failure.
 4. Batching with bisection, only if step 1 shows the re-checks cost more than the queue would.
