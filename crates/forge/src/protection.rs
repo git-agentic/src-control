@@ -2,8 +2,8 @@
 //!
 //! A rule names one branch exactly (case-insensitively, like [`policy::same_branch_name`]); glob
 //! patterns, which Gitea also accepts, are refused rather than stored as a literal that protects
-//! nothing. Only `enable_push`, `enable_status_check` and `status_check_contexts` are enforced; a
-//! request that sets any other protection setting to a non-default value is refused, because
+//! nothing. Only `enable_push`, `enable_status_check`, `status_check_contexts` and
+//! `block_on_outdated_branch` are enforced; a request that sets any other protection setting to a non-default value is refused, because
 //! echoing a setting nothing enforces would read as protection that is not there. Rule changes run
 //! under the repository's write gate, so they are ordered against server-made ref writes (see
 //! `lifecycle`'s lock order); a push in flight is not coordinated (it reads the rules in the
@@ -45,14 +45,15 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Stored> {
             // reads as "no contexts" and the merge gate (which requires some when the check is on)
             // then refuses rather than passes.
             contexts: contexts.and_then(|c| serde_json::from_str(&c).ok()),
+            block_on_outdated_branch: r.get::<_, i64>(4)? != 0,
         },
-        created: r.get(4)?,
-        updated: r.get(5)?,
+        created: r.get(5)?,
+        updated: r.get(6)?,
     })
 }
 
-const COLS: &str =
-    "branch, enable_push, enable_status_check, status_check_contexts, created_unix, updated_unix";
+const COLS: &str = "branch, enable_push, enable_status_check, status_check_contexts, \
+     block_on_outdated_branch, created_unix, updated_unix";
 
 /// Every rule of the repository, oldest first.
 pub fn list(conn: &Connection, repo_id: i64) -> rusqlite::Result<Vec<Stored>> {
@@ -106,7 +107,7 @@ fn rule_json(s: &Stored) -> Value {
         "approvals_whitelist_teams": [],
         "block_on_rejected_reviews": false,
         "block_on_official_review_requests": false,
-        "block_on_outdated_branch": false,
+        "block_on_outdated_branch": r.block_on_outdated_branch,
         "dismiss_stale_approvals": false,
         "ignore_stale_approvals": false,
         "require_signed_commits": false,
@@ -133,7 +134,6 @@ const UNSUPPORTED: &[&str] = &[
     "approvals_whitelist_teams",
     "block_on_rejected_reviews",
     "block_on_official_review_requests",
-    "block_on_outdated_branch",
     "dismiss_stale_approvals",
     "ignore_stale_approvals",
     "require_signed_commits",
@@ -208,6 +208,10 @@ fn settings(b: &Value, mut base: Rule) -> Result<Rule, String> {
     for (k, slot) in [
         ("enable_push", &mut base.enable_push),
         ("enable_status_check", &mut base.enable_status_check),
+        (
+            "block_on_outdated_branch",
+            &mut base.block_on_outdated_branch,
+        ),
     ] {
         match b.get(k) {
             None | Some(Value::Null) => {}
@@ -324,6 +328,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
             enable_push: false,
             enable_status_check: false,
             contexts: None,
+            block_on_outdated_branch: false,
         },
     ) {
         Ok(r) => r,
@@ -338,8 +343,8 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
         let t = now();
         let inserted = ctx.conn.execute(
             "INSERT INTO branch_protections (repo_id, branch, lower_branch, enable_push, \
-             enable_status_check, status_check_contexts, created_unix, updated_unix) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+             enable_status_check, status_check_contexts, block_on_outdated_branch, created_unix, \
+             updated_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             params![
                 a.repo.id,
                 rule.branch,
@@ -347,6 +352,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
                 rule.enable_push,
                 rule.enable_status_check,
                 write_contexts(&rule.contexts),
+                rule.block_on_outdated_branch,
                 t
             ],
         );
@@ -419,11 +425,13 @@ pub fn patch_rule(ctx: &mut Ctx) -> Resp {
         let t = now();
         let done = ctx.conn.execute(
             "UPDATE branch_protections SET enable_push = ?1, enable_status_check = ?2, \
-             status_check_contexts = ?3, updated_unix = ?4 WHERE repo_id = ?5 AND lower_branch = ?6",
+             status_check_contexts = ?3, block_on_outdated_branch = ?4, updated_unix = ?5 \
+             WHERE repo_id = ?6 AND lower_branch = ?7",
             params![
                 rule.enable_push,
                 rule.enable_status_check,
                 write_contexts(&rule.contexts),
+                rule.block_on_outdated_branch,
                 t,
                 a.repo.id,
                 rule.branch.to_lowercase()
@@ -475,6 +483,7 @@ mod tests {
             enable_push: false,
             enable_status_check: false,
             contexts: None,
+            block_on_outdated_branch: false,
         }
     }
 
@@ -503,7 +512,6 @@ mod tests {
             ("required_approvals", json!(2)),
             ("enable_merge_whitelist", json!(true)),
             ("require_signed_commits", json!(true)),
-            ("block_on_outdated_branch", json!(true)),
             ("push_whitelist_usernames", json!(["a"])),
             ("protected_file_patterns", json!("*.lock")),
             ("enable_force_push", json!(true)),

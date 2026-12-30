@@ -44,8 +44,8 @@ limits, but no forge. It does not host Git repos for others, and
    texts, status codes, merge outcome strings), the forge reproduces it.
 3. **Scope is what clients call.** No Actions, webhooks, issues, wiki, LFS,
    OAuth apps or UI. Commit statuses are posted by the client's own runner;
-   branch protection supports `enable_push`, `enable_status_check` and
-   `status_check_contexts` only.
+   branch protection supports `enable_push`, `enable_status_check`,
+   `status_check_contexts` and `block_on_outdated_branch` (addendum) only.
    No SSH in v1 (follow-on: OpenSSH `AuthorizedKeysCommand`). No squash or
    rebase merge: every client sends `Do: merge` and no UI exists for a human to
    choose; other values answer 422. Same-repo pull requests only.
@@ -189,3 +189,21 @@ old value under the ref lock.
 
 Tests: `policy::tests`, `hook::tests`, and in `crates/forge/tests/e2e_git.rs` the
 `refs_sc_*`, `racing_refs_sc_*` and `maintenance_keeps_the_live_refs_sc_values` cases.
+
+## Addendum: `block_on_outdated_branch` lands exactly the head's tree
+
+A required status is read for the head commit, and the merge then combines that head with the base as it is at that
+moment. Two pull requests that each pass could therefore land a tree no check ran on. With Gitea's
+`block_on_outdated_branch` on, a merge is refused (405) unless the head already contains the base. The merge tree is
+then the head's tree. The test runs in every merge round after both tips are read, and publication moves the base only
+from that tip with the head verified in the same ref transaction, so a base that moves meanwhile is tested again.
+
+- Off by default, the recorded Gitea default, so existing rules and clients behave as before. Schema 8 adds the column.
+- The setting stands alone: without `enable_status_check` it only requires an up-to-date head,
+  and no status is needed.
+- The 405 text is ours. No recorded scenario holds an outdated merge with the setting on.
+- It proves which tree was checked, not who checked it: any repository writer can post a status.
+- Busy branches re-run checks for every overtaken pull request. A merge queue that tests candidates in batches would
+  reduce that and is not built.
+
+Test: `an_outdated_head_cannot_land_a_tree_that_was_never_checked` in `crates/forge/tests/e2e_merge.rs`.

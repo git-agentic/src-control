@@ -321,6 +321,87 @@ fn required_checks_are_read_at_merge_time_and_a_merge_ignores_enable_push() {
     w.no_leftovers();
 }
 
+/// Two pull requests with a passing status each, which git merges without a conflict into a tree
+/// neither status covers.
+#[test]
+fn an_outdated_head_cannot_land_a_tree_that_was_never_checked() {
+    let w = world();
+    let pass = |sha: &str| {
+        let body = json!({"state": "success", "context": "ci/test"});
+        let r = w.api("POST", &format!("/statuses/{sha}"), Some(body));
+        assert_eq!(r.status, 201, "{}", r.msg());
+    };
+    let rule = json!({"branch_name": "main", "enable_push": false, "enable_status_check": true,
+        "status_check_contexts": ["ci/test"], "block_on_outdated_branch": true});
+    let r = w.api("POST", "/branch_protections", Some(rule));
+    assert_eq!(r.status, 201, "{}", r.msg());
+    assert_eq!(r.json()["block_on_outdated_branch"], true);
+
+    let a = w.commit("a", "limit-a", "10\n", Some("main"));
+    let b = w.commit("b", "one-limit-only", "check\n", Some("main"));
+    let (pa, pb) = (w.open("a", "main"), w.open("b", "main"));
+    pass(&a);
+    pass(&b);
+    assert_eq!(w.merge(pa, json!({"Do": "merge"})).status, 200);
+    let base = w.tip("main");
+    let tree = |rev: &str| w.git(&["rev-parse", &format!("{rev}^{{tree}}")]);
+    assert_eq!(tree(&base), tree(&a), "what landed is what was checked");
+
+    // b passed, but not together with a.
+    let r = w.merge(pb, json!({"Do": "merge", "head_commit_id": b}));
+    assert_eq!(r.status, 405, "{}", r.msg());
+    assert!(
+        r.msg()
+            .contains("The head branch is behind the base branch"),
+        "{}",
+        r.msg()
+    );
+    assert_eq!(w.tip("main"), base);
+
+    // Brought up to date it is a new commit, which needs its own check and then lands unchanged.
+    let combined = w.git(&["merge-tree", "--write-tree", &base, &b]);
+    let ident = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+    let mut args = ident.to_vec();
+    args.extend([
+        "commit-tree",
+        &combined,
+        "-p",
+        &b,
+        "-p",
+        &base,
+        "-m",
+        "update",
+    ]);
+    let updated = w.git(&args);
+    w.git(&["update-ref", "refs/heads/b", &updated, &b]);
+    let r = w.merge(pb, json!({"Do": "merge"}));
+    assert_eq!(r.status, 405);
+    assert!(
+        r.msg().contains("Not all required status checks"),
+        "{}",
+        r.msg()
+    );
+    pass(&updated);
+    let r = w.merge(pb, json!({"Do": "merge"}));
+    assert_eq!(r.status, 200, "{}", r.msg());
+    assert_eq!(tree("refs/heads/main"), tree(&updated));
+
+    // Off by PATCH, the recorded Gitea default: an outdated head may land again.
+    let off = json!({"block_on_outdated_branch": false});
+    let r = w.api("PATCH", "/branch_protections/main", Some(off));
+    assert_eq!(
+        (r.status, &r.json()["block_on_outdated_branch"]),
+        (200, &json!(false))
+    );
+    let c = w.commit("c", "from-an-old-base", "c\n", Some("a"));
+    let pc = w.open("c", "main");
+    pass(&c);
+    let r = w.merge(pc, json!({"Do": "merge"}));
+    assert_eq!(r.status, 200, "{}", r.msg());
+    assert_ne!(tree("refs/heads/main"), tree(&c));
+    w.no_leftovers();
+}
+
 #[test]
 fn concurrent_merges_into_one_base_all_land_and_nothing_is_left_over() {
     let w = world();

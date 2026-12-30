@@ -605,6 +605,20 @@ fn attempt_loop(
                 );
             }
         }
+        // Checks ran on the head alone. Unless it already contains the base, the merge below makes a
+        // tree they never saw. `publish` pins both tips, so the answer holds until the merge lands.
+        // An unreadable answer refuses.
+        if rules
+            .for_branch(&p.base_ref)
+            .is_some_and(|r| r.block_on_outdated_branch)
+            && !gw::is_ancestor(git, &dir, &base_oid, &head_oid).unwrap_or(false)
+        {
+            return error(
+                &ctx.app.base,
+                405,
+                "not allowed to merge [reason: The head branch is behind the base branch]",
+            );
+        }
         let _claim = match ctx.app.claim_storage(ctx.conn, a.repo.owner_id, 8 << 20) {
             Ok(c) => c,
             Err(()) => return error(&ctx.app.base, 507, "insufficient storage"),

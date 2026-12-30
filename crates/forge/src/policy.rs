@@ -43,7 +43,8 @@ pub fn check_update(name: &str, new: &str, default_branch: &str) -> Result<(), R
 }
 
 /// One branch protection rule: exact branch name (compared like [`same_branch_name`]), whether
-/// direct updates are allowed at all (`enable_push`), and the status contexts a merge needs.
+/// direct updates are allowed at all (`enable_push`), the status contexts a merge needs, and
+/// whether the merged head must already contain the base (`block_on_outdated_branch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub branch: String,
@@ -51,6 +52,8 @@ pub struct Rule {
     pub enable_status_check: bool,
     /// `None` when the request gave none (recorded: the API then reports `null`).
     pub contexts: Option<Vec<String>>,
+    /// With this on, what a merge lands is exactly the tree the head's checks ran on.
+    pub block_on_outdated_branch: bool,
 }
 
 /// The protection rules of one repository.
@@ -232,6 +235,7 @@ mod tests {
             enable_push: push,
             enable_status_check: false,
             contexts: None,
+            block_on_outdated_branch: false,
         }])
     }
 
