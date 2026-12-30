@@ -1746,7 +1746,7 @@ fn a_v2_fetch_of_one_sc_ref_gets_a_filtered_advertisement() {
 
 /// One receive-pack request by hand (`old` and `new` are what the client believes), so the
 /// server's own compare-and-swap is exercised: the real client checks the advertisement first.
-fn raw_update(s: &Srv, auth: &str, old: &str, new: &str, refname: &str) -> String {
+fn raw_update(s: &Srv, repo: &Path, auth: &str, old: &str, new: &str, refname: &str) -> String {
     let pkt = |t: &str| format!("{:04x}{t}", t.len() + 4);
     let mut body = pkt(&format!(
         "{old} {new} {refname}\0 report-status object-format=sha1\n"
@@ -1757,6 +1757,7 @@ fn raw_update(s: &Srv, auth: &str, old: &str, new: &str, refname: &str) -> Strin
         // the pushed object is already on the server: an empty pack carries it
         let out = Command::new("git")
             .args(["pack-objects", "--stdout"])
+            .current_dir(repo)
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
@@ -1784,17 +1785,17 @@ fn refs_sc_cas_is_enforced_by_the_server_under_the_ref_lock() {
         assert!(ok, "{t}");
     }
     // stale old value: refused for an update and for a delete, ref unchanged
-    let out = raw_update(&s, &auth, &v3, &v1, m);
+    let out = raw_update(&s, &store, &auth, &v3, &v1, m);
     assert!(out.contains(&format!("ng {m}")), "{out}");
-    let out = raw_update(&s, &auth, &v1, &z, m);
+    let out = raw_update(&s, &store, &auth, &v1, &z, m);
     assert!(out.contains(&format!("ng {m}")), "{out}");
     assert_eq!(remote_ref(&c, &store, &auth, &url, m), Some(v2.clone()));
     // the same request with the right old value is accepted (the request shape is valid)
-    let out = raw_update(&s, &auth, &v2, &v1, m);
+    let out = raw_update(&s, &store, &auth, &v2, &v1, m);
     assert!(out.contains(&format!("ok {m}")), "{out}");
     assert_eq!(remote_ref(&c, &store, &auth, &url, m), Some(v1.clone()));
     // a name outside the namespace is refused by the hook, whatever the old value
-    let out = raw_update(&s, &auth, &z, &v1, "refs/scx/x");
+    let out = raw_update(&s, &store, &auth, &z, &v1, "refs/scx/x");
     assert!(
         out.contains("refs/scx/x") && !out.contains("ok refs/scx/x"),
         "{out}"
