@@ -2,8 +2,8 @@
 //!
 //! A rule names one branch exactly (case-insensitively, like [`policy::same_branch_name`]); glob
 //! patterns, which Gitea also accepts, are refused rather than stored as a literal that protects
-//! nothing. Only `enable_push`, `enable_status_check`, `status_check_contexts` and
-//! `block_on_outdated_branch` are enforced; a request that sets any other protection setting to a non-default value is refused, because
+//! nothing. Only `enable_push`, `enable_status_check`, `status_check_contexts`,
+//! `block_on_outdated_branch` and our own `sc_signed_checks` are enforced; a request that sets any other protection setting to a non-default value is refused, because
 //! echoing a setting nothing enforces would read as protection that is not there. Rule changes run
 //! under the repository's write gate, so they are ordered against server-made ref writes (see
 //! `lifecycle`'s lock order); a push in flight is not coordinated (it reads the rules in the
@@ -17,6 +17,7 @@ use crate::refname;
 use crate::repo_api::acc;
 use crate::repos::{Access, Perm};
 use crate::routes::Ctx;
+use crate::signed_checks;
 use crate::timefmt::{now, rfc3339};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -46,14 +47,28 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Stored> {
             // then refuses rather than passes.
             contexts: contexts.and_then(|c| serde_json::from_str(&c).ok()),
             block_on_outdated_branch: r.get::<_, i64>(4)? != 0,
+            // An unreadable list is an error, never "nothing required".
+            signed_checks: match r.get::<_, Option<String>>(5)? {
+                None => Vec::new(),
+                Some(s) => serde_json::from_str(&s)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| signed_checks::pins(&v))
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            5,
+                            rusqlite::types::Type::Text,
+                            e.into(),
+                        )
+                    })?,
+            },
         },
-        created: r.get(5)?,
-        updated: r.get(6)?,
+        created: r.get(6)?,
+        updated: r.get(7)?,
     })
 }
 
 const COLS: &str = "branch, enable_push, enable_status_check, status_check_contexts, \
-     block_on_outdated_branch, created_unix, updated_unix";
+     block_on_outdated_branch, signed_checks, created_unix, updated_unix";
 
 /// Every rule of the repository, oldest first.
 pub fn list(conn: &Connection, repo_id: i64) -> rusqlite::Result<Vec<Stored>> {
@@ -86,9 +101,13 @@ fn write_contexts(c: &Option<Vec<String>>) -> Option<String> {
         .map(|v| serde_json::to_string(v).expect("strings serialize"))
 }
 
+fn write_pins(r: &Rule) -> Option<String> {
+    (!r.signed_checks.is_empty()).then(|| signed_checks::pins_json(&r.signed_checks).to_string())
+}
+
 fn rule_json(s: &Stored) -> Value {
     let r = &s.rule;
-    json!({
+    let mut v = json!({
         "branch_name": r.branch,
         "rule_name": r.branch,
         "enable_push": r.enable_push,
@@ -115,7 +134,12 @@ fn rule_json(s: &Stored) -> Value {
         "unprotected_file_patterns": "",
         "created_at": rfc3339(s.created),
         "updated_at": rfc3339(s.updated),
-    })
+    });
+    // Not a Gitea field: shown only where it is used, so other answers keep the recorded shape.
+    if !r.signed_checks.is_empty() {
+        v["sc_signed_checks"] = signed_checks::pins_json(&r.signed_checks);
+    }
+    v
 }
 
 /// Settings of Gitea's protection object that `sc-forge` does not enforce. Present with a
@@ -225,6 +249,13 @@ fn settings(b: &Value, mut base: Rule) -> Result<Rule, String> {
     if base.enable_status_check && base.contexts.as_ref().is_none_or(Vec::is_empty) {
         return Err("status_check_contexts is required when enable_status_check is set".into());
     }
+    if let Some(v) = b.get("sc_signed_checks") {
+        base.signed_checks = signed_checks::pins(v)?;
+    }
+    // A push skips the merge gate, so together they would only look like protection.
+    if base.enable_push && !base.signed_checks.is_empty() {
+        return Err("sc_signed_checks needs enable_push off".into());
+    }
     Ok(base)
 }
 
@@ -329,6 +360,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
             enable_status_check: false,
             contexts: None,
             block_on_outdated_branch: false,
+            signed_checks: Vec::new(),
         },
     ) {
         Ok(r) => r,
@@ -343,8 +375,8 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
         let t = now();
         let inserted = ctx.conn.execute(
             "INSERT INTO branch_protections (repo_id, branch, lower_branch, enable_push, \
-             enable_status_check, status_check_contexts, block_on_outdated_branch, created_unix, \
-             updated_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+             enable_status_check, status_check_contexts, block_on_outdated_branch, signed_checks, \
+             created_unix, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
             params![
                 a.repo.id,
                 rule.branch,
@@ -353,6 +385,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
                 rule.enable_status_check,
                 write_contexts(&rule.contexts),
                 rule.block_on_outdated_branch,
+                write_pins(&rule),
                 t
             ],
         );
@@ -425,13 +458,14 @@ pub fn patch_rule(ctx: &mut Ctx) -> Resp {
         let t = now();
         let done = ctx.conn.execute(
             "UPDATE branch_protections SET enable_push = ?1, enable_status_check = ?2, \
-             status_check_contexts = ?3, block_on_outdated_branch = ?4, updated_unix = ?5 \
-             WHERE repo_id = ?6 AND lower_branch = ?7",
+             status_check_contexts = ?3, block_on_outdated_branch = ?4, signed_checks = ?5, \
+             updated_unix = ?6 WHERE repo_id = ?7 AND lower_branch = ?8",
             params![
                 rule.enable_push,
                 rule.enable_status_check,
                 write_contexts(&rule.contexts),
                 rule.block_on_outdated_branch,
+                write_pins(&rule),
                 t,
                 a.repo.id,
                 rule.branch.to_lowercase()
@@ -484,6 +518,7 @@ mod tests {
             enable_status_check: false,
             contexts: None,
             block_on_outdated_branch: false,
+            signed_checks: Vec::new(),
         }
     }
 
@@ -519,6 +554,20 @@ mod tests {
             let e = settings(&json!({ k: v }), base()).unwrap_err();
             assert!(e.contains(k), "{k}: {e}");
         }
+    }
+
+    #[test]
+    fn signed_checks_survive_a_patch_and_exclude_direct_pushes() {
+        let (_, who) = scl_crypto::signing::generate_identity_v2();
+        let key = who.signing.unwrap().public().to_key_string();
+        let on = json!({"sc_signed_checks": [{"context": "ci", "signer": key, "policy": "0".repeat(64)}]});
+        let r = settings(&on, base()).unwrap();
+        assert_eq!(r.signed_checks.len(), 1);
+        let kept = settings(&json!({"block_on_outdated_branch": true}), r.clone()).unwrap();
+        assert_eq!(kept.signed_checks, r.signed_checks);
+        assert!(settings(&json!({"enable_push": true}), r.clone()).is_err());
+        let off = settings(&json!({"sc_signed_checks": []}), r).unwrap();
+        assert!(off.signed_checks.is_empty() && write_pins(&off).is_none());
     }
 
     #[test]

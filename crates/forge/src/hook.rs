@@ -293,6 +293,7 @@ mod tests {
             enable_status_check: false,
             contexts: None,
             block_on_outdated_branch: false,
+            signed_checks: Vec::new(),
         }])
     }
 
@@ -320,6 +321,7 @@ mod tests {
             enable_status_check: false,
             contexts: None,
             block_on_outdated_branch: false,
+            signed_checks: Vec::new(),
         }]);
         let out = one(&main, l(Z, "refs/heads/main"), true);
         assert!(out[0].contains("default branch"), "{out:?}");

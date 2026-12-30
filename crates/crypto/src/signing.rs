@@ -238,6 +238,16 @@ pub fn verify_execution(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -
     verify_id(b"sc-execution-v1", &key.to_bytes(), digest, sig)
 }
 
+/// Sign the digest of a check result for an ordinary forge pull request (ADR-0080).
+pub fn sign_check(key: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
+    sign_id(b"sc-forge-check-v1", key, digest)
+}
+
+/// Verify a forge check result against the key a branch rule pins.
+pub fn verify_check(key: &SigPublicKey, digest: &[u8; 32], sig: &[u8; 64]) -> bool {
+    verify_id(b"sc-forge-check-v1", &key.to_bytes(), digest, sig)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +331,10 @@ mod tests {
         assert!(!verify_execution(&sk.public(), &idb, &tsig));
         let execution = sign_execution(sk, &idb);
         assert!(verify_execution(&sk.public(), &idb, &execution));
+        let check = sign_check(sk, &idb);
+        assert!(verify_check(&sk.public(), &idb, &check));
+        assert!(!verify_check(&sk.public(), &idb, &execution));
+        assert!(!verify_execution(&sk.public(), &idb, &check));
         let update = sign_forge(sk, &idb);
         assert!(verify_forge(&sk.public(), &idb, &update));
         let bound = sign_forge_policy(sk, &idb);

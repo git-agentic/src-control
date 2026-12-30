@@ -43,6 +43,7 @@ pub mod reviews;
 pub mod routes;
 pub mod scope;
 pub mod server;
+pub mod signed_checks;
 pub mod statuses;
 pub mod store;
 pub mod timefmt;

@@ -326,6 +326,14 @@ pub static ROUTES: &[Route] = &[
         crate::events::review,
     ),
     r(
+        "POST",
+        "/repos/{o}/{r}/sc/checks",
+        Token,
+        n(Cat::Repository, Level::Write),
+        Repo(Perm::Write),
+        crate::signed_checks::post,
+    ),
+    r(
         "GET",
         "/repos/{o}/{r}",
         Token,

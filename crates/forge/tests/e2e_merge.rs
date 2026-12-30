@@ -749,3 +749,262 @@ fn the_merge_status_probe_settles_an_unfinished_merge() {
     assert_eq!(w.api("GET", &format!("/pulls/{n}/merge"), None).status, 204);
     w.no_leftovers();
 }
+
+/// Signs like a separate check host would: it holds a key and never needs an account of its own.
+struct Signer(scl_crypto::signing::SigningKey);
+
+impl Signer {
+    fn new() -> Signer {
+        Signer(
+            scl_crypto::signing::generate_identity_v2()
+                .1
+                .signing
+                .unwrap(),
+        )
+    }
+    fn key(&self) -> String {
+        self.0.public().to_key_string()
+    }
+    /// The body of `POST /sc/checks` for `result` (its JSON fields), signed for `repo`.
+    fn sign(&self, repo: &str, result: &Value) -> Value {
+        let t = |k: &str| result[k].as_str().unwrap();
+        let digest = scl_forge::signed_checks::Statement {
+            repo,
+            head: t("head"),
+            base: t("base"),
+            tree: t("tree"),
+            context: t("context"),
+            policy: t("policy"),
+            state: t("state"),
+            issued: result["issued"].as_i64().unwrap(),
+        }
+        .digest();
+        let mut body = result.clone();
+        body["signer"] = json!(self.key());
+        body["signature"] = json!(hex::encode(scl_crypto::signing::sign_check(
+            &self.0, &digest
+        )));
+        body
+    }
+}
+
+const REPO: &str = "siteadmin/w";
+
+fn with(result: &Value, changes: Value) -> Value {
+    let mut out = result.clone();
+    for (k, v) in changes.as_object().unwrap() {
+        out[k] = v.clone();
+    }
+    out
+}
+
+/// A repository whose `main` needs the signed check `ci`, its signer, and a write collaborator's
+/// authorization. `block_on_outdated_branch` stays off, so only the signature binds the base.
+fn signed_world(policy: &str) -> (W, Signer, String) {
+    let (w, signer) = (world(), Signer::new());
+    let pw = w.s.mk_user("dev");
+    let dev = token(&w.s.mk_token("dev", &pw, "t", &["all"]));
+    let r = w.api(
+        "PUT",
+        "/collaborators/dev",
+        Some(json!({"permission": "write"})),
+    );
+    assert_eq!(r.status, 204, "{}", r.msg());
+    let rule = json!({"branch_name": "main", "sc_signed_checks":
+        [{"context": "ci", "signer": signer.key(), "policy": policy}]});
+    let r = w.api("POST", "/branch_protections", Some(rule));
+    assert_eq!(r.status, 201, "{}", r.msg());
+    assert_eq!(r.json()["sc_signed_checks"][0]["signer"], signer.key());
+    (w, signer, dev)
+}
+
+impl W {
+    fn refused(&self, n: i64, why: &str) {
+        let before = self.tip("main");
+        let r = self.merge(n, json!({"Do": "merge"}));
+        assert_eq!(r.status, 405, "{}", r.msg());
+        assert!(r.msg().contains(why), "wanted {why:?}, got {}", r.msg());
+        assert_eq!(self.tip("main"), before);
+    }
+    fn result(&self, head: &str, policy: &str, issued: i64) -> Value {
+        let base = self.tip("main");
+        let tree = self.git(&["merge-tree", "--write-tree", &base, head]);
+        json!({"head": head, "base": base, "tree": tree, "context": "ci", "policy": policy,
+            "state": "success", "issued": issued})
+    }
+}
+
+#[test]
+fn only_the_pinned_signer_can_vouch_for_a_merge() {
+    let policy = "1".repeat(64);
+    let (w, signer, dev) = signed_world(&policy);
+    let head = w.commit("a", "a.txt", "a\n", Some("main"));
+    // The change's author can write to the repository but holds no pinned key.
+    let r = w.as_(
+        &dev,
+        "POST",
+        "/pulls",
+        Some(json!({"title": "A", "head": "a", "base": "main"})),
+    );
+    assert_eq!(r.status, 201, "{}", r.msg());
+    let n = r.json()["number"].as_i64().unwrap();
+    let good = w.result(&head, &policy, 100);
+    let missing = "has no result from its signer for this head and base";
+    let post = |auth: &str, body: Value| {
+        let r = w.as_(auth, "POST", "/sc/checks", Some(body));
+        (r.status, r.msg())
+    };
+
+    // An unsigned status is not evidence, whoever posts it.
+    for auth in [&dev, &w.auth] {
+        let status = json!({"state": "success", "context": "ci"});
+        let r = w.as_(auth, "POST", &format!("/statuses/{head}"), Some(status));
+        assert_eq!(r.status, 201, "{}", r.msg());
+    }
+    w.refused(n, missing);
+
+    // The author's own key: honestly named, then passed off as the pinned one.
+    let own = Signer::new();
+    let honest = own.sign(REPO, &good);
+    let (status, why) = post(&dev, honest.clone());
+    assert_eq!(status, 422);
+    assert!(why.contains("no branch rule names this signer"), "{why}");
+    let forged = with(&honest, json!({"signer": signer.key()}));
+    let not_covered = "the signature does not cover this result";
+    let (status, why) = post(&dev, forged);
+    assert_eq!(status, 422);
+    assert!(why.contains(not_covered), "{why}");
+
+    // A real signature, with one signed field changed on the way.
+    let signed = signer.sign(REPO, &good);
+    for change in [
+        json!({"head": good["base"]}),
+        json!({"base": good["head"]}),
+        json!({"tree": good["head"]}),
+        json!({"policy": "2".repeat(64)}),
+        json!({"state": "failure"}),
+        json!({"issued": 101}),
+    ] {
+        let (status, why) = post(&dev, with(&signed, change.clone()));
+        assert_eq!(status, 422, "{change}");
+        assert!(why.contains(not_covered), "{change}: {why}");
+    }
+    for (elsewhere, context) in [("siteadmin/other", "ci"), (REPO, "lint")] {
+        let mut b = signer.sign(elsewhere, &with(&good, json!({ "context": context })));
+        b["context"] = json!("ci");
+        let (status, why) = post(&dev, b);
+        assert_eq!(status, 422, "{elsewhere} {context}");
+        assert!(why.contains(not_covered), "{why}");
+    }
+    w.refused(n, missing);
+
+    // A reader cannot deliver a result, and a writer cannot change whose results count.
+    let pw = w.s.mk_user("reader");
+    let reader = token(&w.s.mk_token("reader", &pw, "t", &["all"]));
+    w.api(
+        "PUT",
+        "/collaborators/reader",
+        Some(json!({"permission": "read"})),
+    );
+    assert_eq!(post(&reader, signed.clone()).0, 403);
+    for change in [
+        json!({"sc_signed_checks": []}),
+        json!({"sc_signed_checks":
+        [{"context": "ci", "signer": own.key(), "policy": policy}]}),
+    ] {
+        let r = w.as_(&dev, "PATCH", "/branch_protections/main", Some(change));
+        assert_eq!(r.status, 403, "{}", r.msg());
+    }
+
+    // The control: the same result, untouched and delivered by the author, lands that tree.
+    assert_eq!(post(&dev, signed).0, 201);
+    let r = w.as_(
+        &dev,
+        "POST",
+        &format!("/pulls/{n}/merge"),
+        Some(json!({"Do": "merge"})),
+    );
+    assert_eq!(r.status, 200, "{}", r.msg());
+    assert_eq!(w.git(&["rev-parse", "main^{tree}"]), good["tree"]);
+    w.no_leftovers();
+}
+
+#[test]
+fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
+    let policy = "1".repeat(64);
+    let (w, signer, dev) = signed_world(&policy);
+    let post = |r: &Value| {
+        w.as_(&dev, "POST", "/sc/checks", Some(signer.sign(REPO, r)))
+            .status
+    };
+    let a = w.commit("a", "a.txt", "a\n", Some("main"));
+    let b = w.commit("b", "b.txt", "b\n", Some("main"));
+    let (pa, pb) = (w.open("a", "main"), w.open("b", "main"));
+    let (ra, rb) = (w.result(&a, &policy, 100), w.result(&b, &policy, 100));
+
+    // Properly signed, but about something else.
+    assert_eq!(post(&with(&ra, json!({"tree": rb["tree"]}))), 201);
+    w.refused(pa, "was signed for another tree");
+    let other = "2".repeat(64);
+    assert_eq!(
+        post(&with(&ra, json!({"policy": other, "issued": 101}))),
+        201
+    );
+    w.refused(pa, "ran under another policy");
+
+    // A failure replaces a pass. Neither the old pass nor a plain status brings it back.
+    let pass = with(&ra, json!({"issued": 102}));
+    assert_eq!(post(&pass), 201);
+    let fail = with(&ra, json!({"issued": 103, "state": "failure"}));
+    assert_eq!(post(&fail), 201);
+    assert_eq!(post(&pass), 409);
+    let status = json!({"state": "success", "context": "ci"});
+    let r = w.api("POST", &format!("/statuses/{a}"), Some(status));
+    assert_eq!(r.status, 201);
+    w.refused(pa, "did not succeed");
+
+    // The stored row is not trusted either: its signature is checked again at the merge.
+    let conn = scl_forge::db::connect(&w.s.dir).unwrap();
+    conn.execute("UPDATE signed_checks SET state = 'success'", [])
+        .unwrap();
+    w.refused(pa, "has an invalid signature");
+
+    // A key replaced on the rule stops counting at once.
+    assert_eq!(post(&with(&ra, json!({"issued": 104}))), 201);
+    let rule = |key: String| {
+        json!({"sc_signed_checks":
+        [{"context": "ci", "signer": key, "policy": policy}]})
+    };
+    let patch = |body| {
+        w.api("PATCH", "/branch_protections/main", Some(body))
+            .status
+    };
+    assert_eq!(patch(rule(Signer::new().key())), 200);
+    let missing = "has no result from its signer for this head and base";
+    w.refused(pa, missing);
+    assert_eq!(patch(rule(signer.key())), 200);
+
+    // b passed on the old base. Landing a makes that result stale.
+    assert_eq!(post(&rb), 201);
+    let r = w.merge(pa, json!({"Do": "merge"}));
+    assert_eq!(r.status, 200, "{}", r.msg());
+    w.refused(pb, missing);
+    // Checked again as the merge with the new base, it lands exactly that tree.
+    let again = w.result(&b, &policy, 101);
+    assert_ne!(again["tree"], rb["tree"]);
+    assert_eq!(post(&again), 201);
+    let r = w.merge(pb, json!({"Do": "merge"}));
+    assert_eq!(r.status, 200, "{}", r.msg());
+    assert_eq!(w.git(&["rev-parse", "main^{tree}"]), again["tree"]);
+
+    // An unreadable setting refuses instead of reading as "nothing required".
+    let c = w.commit("c", "c.txt", "c\n", Some("a"));
+    let pc = w.open("c", "main");
+    assert_eq!(post(&w.result(&c, &policy, 100)), 201);
+    conn.execute("UPDATE branch_protections SET signed_checks = '['", [])
+        .unwrap();
+    let before = w.tip("main");
+    assert_eq!(w.merge(pc, json!({"Do": "merge"})).status, 500);
+    assert_eq!(w.tip("main"), before);
+    w.no_leftovers();
+}
