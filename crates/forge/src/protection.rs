@@ -249,7 +249,8 @@ fn settings(b: &Value, mut base: Rule) -> Result<Rule, String> {
     if base.enable_status_check && base.contexts.as_ref().is_none_or(Vec::is_empty) {
         return Err("status_check_contexts is required when enable_status_check is set".into());
     }
-    if let Some(v) = b.get("sc_signed_checks") {
+    // `null` leaves the setting alone, like the flags above. Only `[]` turns it off.
+    if let Some(v) = b.get("sc_signed_checks").filter(|v| !v.is_null()) {
         base.signed_checks = signed_checks::pins(v)?;
     }
     // A push skips the merge gate, so together they would only look like protection.
@@ -564,6 +565,8 @@ mod tests {
         let r = settings(&on, base()).unwrap();
         assert_eq!(r.signed_checks.len(), 1);
         let kept = settings(&json!({"block_on_outdated_branch": true}), r.clone()).unwrap();
+        assert_eq!(kept.signed_checks, r.signed_checks);
+        let kept = settings(&json!({"sc_signed_checks": null}), r.clone()).unwrap();
         assert_eq!(kept.signed_checks, r.signed_checks);
         assert!(settings(&json!({"enable_push": true}), r.clone()).is_err());
         let off = settings(&json!({"sc_signed_checks": []}), r).unwrap();

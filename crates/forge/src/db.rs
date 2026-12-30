@@ -197,7 +197,7 @@ const MIGRATIONS: &[&str] = &[
     // 8: a merge can require a head that already contains the base branch.
     "ALTER TABLE branch_protections ADD COLUMN block_on_outdated_branch INTEGER NOT NULL DEFAULT 0;",
     // 9: signed check results. A rule pins them (a JSON array, NULL for none). One row is the latest
-    // result of one signer for one head and base.
+    // result of one signer for one head, base and policy.
     "ALTER TABLE branch_protections ADD COLUMN signed_checks TEXT;
     CREATE TABLE signed_checks (
         repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
@@ -210,7 +210,7 @@ const MIGRATIONS: &[&str] = &[
         state TEXT NOT NULL CHECK (state IN ('success', 'failure')),
         issued INTEGER NOT NULL,
         signature TEXT NOT NULL,
-        PRIMARY KEY (repo_id, head, base, context, signer)
+        PRIMARY KEY (repo_id, head, base, context, signer, policy)
     ) WITHOUT ROWID;",
 ];
 

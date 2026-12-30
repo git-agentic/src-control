@@ -38,7 +38,13 @@ The forge only compares it. A signer posts its result to
 
 The signature covers the BLAKE3 digest of the compact JSON array
 `[repo, head, base, tree, context, policy, state, issued]`, where `repo` is
-`owner/name` as the forge spells it. `tree` is what `git merge-tree --write-tree
+`owner/name` as the forge spells it. The JSON has no spaces, plain UTF-8 and
+`issued` as a number. The Ed25519 message is the text `sc-forge-check-v1`
+followed by the 32 digest bytes. Test vector: for `team/app`, 40 times `a`, `b`
+and `c`, `ci`, 64 times `d`, `success` and 1798672970 the digest is
+`8b9eb3fa10b67837367e192017f83c5fc27089082ff4e939d172011a41cca1ff`.
+
+`tree` is what `git merge-tree --write-tree
 base head` gives, so a signer tests the merge, not the head alone.
 
 The merge computes its tree, then requires for every listed check a `success`
@@ -51,12 +57,14 @@ existing ref transaction then publishes only from those two tips.
 - **The caller has no authority.** Delivering needs write access. The key decides.
 - **Only pinned keys can store results**, so a writer cannot fill the table or
   push a real result out of it.
-- **Later results win.** `issued` must grow for the same head, base, check and
-  signer. An old pass cannot return after a failure. A signer that reruns within
+- **Later results win.** `issued` must grow for the same head, base, check,
+  signer and policy. An old pass cannot return after a failure the forge received. A signer
+  must deliver its own results, or whoever relays them could hold a failure back. A signer that reruns within
   one second must use the next number. More than five minutes ahead is refused.
 - **Direct pushes must be off** on the same rule, because a push skips the merge.
 - **Errors refuse.** An unreadable setting stops the merge.
-- A repository rename makes stored results invalid. Check again.
+- **Use one key per forge.** The signature names the repository, not the forge, so
+  a repository of the same name elsewhere that pins the same key accepts the result.
 
 It does not need `block_on_outdated_branch`: a base that moves makes the result
 stale, and the new result covers the new merge.

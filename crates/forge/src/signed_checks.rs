@@ -137,26 +137,24 @@ pub fn refusal(
 ) -> rusqlite::Result<Option<String>> {
     let row = conn
         .query_row(
-            "SELECT tree, policy, state, issued, signature FROM signed_checks WHERE repo_id = ?1 \
-             AND head = ?2 AND base = ?3 AND context = ?4 AND signer = ?5",
-            params![a.repo.id, head, base, pin.context, pin.signer],
+            "SELECT tree, state, issued, signature FROM signed_checks WHERE repo_id = ?1 AND head = ?2 \
+             AND base = ?3 AND context = ?4 AND signer = ?5 AND policy = ?6",
+            params![a.repo.id, head, base, pin.context, pin.signer, pin.policy],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?;
     let why = match &row {
-        None => "has no result from its signer for this head and base",
+        None => "has no result from its signer for this head, base and policy",
         Some((t, ..)) if t != tree => "was signed for another tree",
-        Some((_, p, ..)) if *p != pin.policy => "ran under another policy",
-        Some((_, _, state, ..)) if state != "success" => "did not succeed",
-        Some((_, _, state, issued, signature)) => {
+        Some((_, state, ..)) if state != "success" => "did not succeed",
+        Some((_, state, issued, signature)) => {
             let statement = Statement {
                 repo: &repo_name(a),
                 head,
@@ -229,8 +227,8 @@ pub fn post(ctx: &mut Ctx) -> Resp {
     match ctx.conn.execute(
         "INSERT INTO signed_checks (repo_id, head, base, context, signer, tree, policy, state, \
          issued, signature) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-         ON CONFLICT (repo_id, head, base, context, signer) DO UPDATE SET tree = excluded.tree, \
-         policy = excluded.policy, state = excluded.state, issued = excluded.issued, \
+         ON CONFLICT (repo_id, head, base, context, signer, policy) DO UPDATE SET tree = excluded.tree, \
+         state = excluded.state, issued = excluded.issued, \
          signature = excluded.signature WHERE excluded.issued > signed_checks.issued",
         params![
             a.repo.id, s.head, s.base, s.context, signer, s.tree, s.policy, s.state, s.issued,
@@ -251,6 +249,27 @@ pub fn post(ctx: &mut Ctx) -> Resp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vector ADR-0080 gives to signers written elsewhere.
+    #[test]
+    fn the_signed_encoding_is_fixed() {
+        let (head, base, tree) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let policy = "d".repeat(64);
+        let s = Statement {
+            repo: "team/app",
+            head: &head,
+            base: &base,
+            tree: &tree,
+            context: "ci",
+            policy: &policy,
+            state: "success",
+            issued: 1798672970,
+        };
+        assert_eq!(
+            hex::encode(s.digest()),
+            "8b9eb3fa10b67837367e192017f83c5fc27089082ff4e939d172011a41cca1ff"
+        );
+    }
 
     #[test]
     fn a_setting_names_distinct_checks_with_real_keys_and_digests() {

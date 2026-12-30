@@ -849,7 +849,7 @@ fn only_the_pinned_signer_can_vouch_for_a_merge() {
     assert_eq!(r.status, 201, "{}", r.msg());
     let n = r.json()["number"].as_i64().unwrap();
     let good = w.result(&head, &policy, 100);
-    let missing = "has no result from its signer for this head and base";
+    let missing = "has no result from its signer for this head, base and policy";
     let post = |auth: &str, body: Value| {
         let r = w.as_(auth, "POST", "/sc/checks", Some(body));
         (r.status, r.msg())
@@ -901,11 +901,12 @@ fn only_the_pinned_signer_can_vouch_for_a_merge() {
     // A reader cannot deliver a result, and a writer cannot change whose results count.
     let pw = w.s.mk_user("reader");
     let reader = token(&w.s.mk_token("reader", &pw, "t", &["all"]));
-    w.api(
+    let r = w.api(
         "PUT",
         "/collaborators/reader",
         Some(json!({"permission": "read"})),
     );
+    assert_eq!(r.status, 204, "{}", r.msg());
     assert_eq!(post(&reader, signed.clone()).0, 403);
     for change in [
         json!({"sc_signed_checks": []}),
@@ -942,15 +943,38 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
     let (pa, pb) = (w.open("a", "main"), w.open("b", "main"));
     let (ra, rb) = (w.result(&a, &policy, 100), w.result(&b, &policy, 100));
 
+    // Opened against an unprotected branch and then moved to `main`: the rule applies.
+    w.commit("side", "s.txt", "s\n", Some("main"));
+    let moved = w.open("a", "side");
+    assert_eq!(
+        w.api(
+            "PATCH",
+            &format!("/pulls/{pa}"),
+            Some(json!({"state": "closed"}))
+        )
+        .status,
+        201
+    );
+    let r = w.api(
+        "PATCH",
+        &format!("/pulls/{moved}"),
+        Some(json!({"base": "main"})),
+    );
+    assert_eq!(r.status, 201, "{}", r.msg());
+    let pa = moved;
+    let missing = "has no result from its signer for this head, base and policy";
+    w.refused(pa, missing);
+
+    // A result under another policy does not count, and one from the far future is not taken.
+    let other = "2".repeat(64);
+    assert_eq!(post(&with(&ra, json!({"policy": other}))), 201);
+    w.refused(pa, missing);
+    let ahead = scl_forge::timefmt::now() + 3600;
+    assert_eq!(post(&with(&ra, json!({"issued": ahead}))), 422);
+
     // Properly signed, but about something else.
     assert_eq!(post(&with(&ra, json!({"tree": rb["tree"]}))), 201);
     w.refused(pa, "was signed for another tree");
-    let other = "2".repeat(64);
-    assert_eq!(
-        post(&with(&ra, json!({"policy": other, "issued": 101}))),
-        201
-    );
-    w.refused(pa, "ran under another policy");
 
     // A failure replaces a pass. Neither the old pass nor a plain status brings it back.
     let pass = with(&ra, json!({"issued": 102}));
@@ -980,7 +1004,6 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
             .status
     };
     assert_eq!(patch(rule(Signer::new().key())), 200);
-    let missing = "has no result from its signer for this head and base";
     w.refused(pa, missing);
     assert_eq!(patch(rule(signer.key())), 200);
 
