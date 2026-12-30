@@ -4894,21 +4894,22 @@ mod tests {
         let t = Tmp::new("sweep");
         let (_, url) = hub(&t);
         let parent = t.0.join("tmp");
-        let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
-            s.spawn(|| {
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    GitBucket::reap_stale(&parent);
+            let opener = s.spawn(|| {
+                for i in 0..12 {
+                    let b = GitBucket::open_in(&url, &parent).unwrap();
+                    assert!(
+                        b.put_new(&format!("k{i}"), b"v").unwrap(),
+                        "cache {i} was swept"
+                    );
                 }
             });
-            for i in 0..12 {
-                let b = GitBucket::open_in(&url, &parent).unwrap();
-                assert!(
-                    b.put_new(&format!("k{i}"), b"v").unwrap(),
-                    "cache {i} was swept"
-                );
+            // `is_finished` also ends the sweep when the opener panics. The pause
+            // is needed on macOS, where a nonstop sweep can win all 8 attempts.
+            while !opener.is_finished() {
+                GitBucket::reap_stale(&parent);
+                std::thread::sleep(Duration::from_millis(1));
             }
-            done.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
     }
