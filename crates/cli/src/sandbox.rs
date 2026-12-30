@@ -15,6 +15,9 @@ const MAX_SANDBOX_OUTPUT_BYTES: usize = 1 << 20;
 const MAX_OUTPUT_HEX_BYTES: usize = MAX_SANDBOX_OUTPUT_BYTES * 2;
 const MAX_KEY_STRING_BYTES: usize = 128;
 const SIGNATURE_HEX_BYTES: usize = 128;
+/// Raise this whenever a container flag, script or [`Profile`] limit in [`execute`] changes,
+/// so that results from the earlier sandbox are not reused.
+const SANDBOX_REVISION: u32 = 1;
 
 /// Fixed container sizes. The signed receipt names one, so a reviewer knows what the job ran under.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -78,6 +81,10 @@ pub(crate) struct Args {
     /// V2 identity used to sign the receipt and authorize grants.
     #[arg(long)]
     identity: Option<PathBuf>,
+    /// Directory of earlier receipts, outside the repository. Reuse a passing one signed
+    /// by this identity for exactly the same job, otherwise run it and keep the receipt.
+    #[arg(long, conflicts_with = "secret")]
+    proofs: Option<PathBuf>,
     #[arg(last = true, required = true)]
     cmd: Vec<String>,
 }
@@ -95,6 +102,9 @@ pub(crate) struct Execution {
     /// Omitted for the standard size so earlier receipts keep their signed encoding.
     #[serde(default, skip_serializing_if = "Profile::is_standard")]
     profile: Profile,
+    /// [`SANDBOX_REVISION`] of a result kept for reuse. Other receipts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u32>,
     pub exit: i32,
     pub output_hex: String,
 }
@@ -335,6 +345,20 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
         .signing
         .as_ref()
         .context("sandbox requires a v2 signing identity")?;
+    // Resolve links once, so the directory checked here is the one written later.
+    let proofs = match &args.proofs {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot use --proofs {}", dir.display()))?;
+            let dir = dir.canonicalize()?;
+            ensure!(
+                !dir.starts_with(repo.layout().root.canonicalize()?),
+                "keep --proofs outside the repository, its receipts contain job output"
+            );
+            Some(dir)
+        }
+        None => None,
+    };
     let session = args.session.as_deref();
     if !args.secret.is_empty() {
         let ws = repo.ws_session(session)?.context("missing workspace")?;
@@ -356,6 +380,26 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
     // After this copy the container has no relationship to the live checkout.
     let grants = scl_crypto::Zeroizing::new(grants.to_vec());
     drop(plan);
+    let proof = match &proofs {
+        Some(dir) => {
+            let job = Job {
+                image: &args.image,
+                archive: ObjectId::of(&archive).to_hex(),
+                command: &args.cmd,
+                seconds: args.seconds,
+                profile: args.profile,
+                revision: SANDBOX_REVISION,
+            };
+            let path = dir.join(job.file_name()?);
+            if let Some(receipt) = job.find(&path, &signing.public().to_key_string()) {
+                eprintln!("reused the signed result in {}", path.display());
+                println!("{}", serde_json::to_string(&receipt)?);
+                return Ok(receipt.execution.exit);
+            }
+            Some(path)
+        }
+        None => None,
+    };
     let receipt = execute(
         &archive,
         &grants,
@@ -366,9 +410,57 @@ pub(crate) fn run(repo: scl_repo::Repo, args: Args) -> Result<i32> {
         &args.cmd,
         &args.secret,
         None,
+        proof.is_some(),
     )?;
-    println!("{}", serde_json::to_string(&receipt)?);
+    let json = serde_json::to_string(&receipt)?;
+    println!("{json}");
+    if let Some(path) = proof.filter(|_| receipt.execution.exit == 0) {
+        // The result is already out. Losing the copy only costs a later rerun.
+        if let Err(err) = scl_core::fsutil::atomic_write_durable_owner_only(&path, json.as_bytes())
+        {
+            eprintln!("warning: could not keep the result: {err}");
+        }
+    }
     Ok(receipt.execution.exit)
+}
+
+/// Everything that decides a sandboxed result. No file times, names or branch are involved.
+#[derive(Serialize)]
+struct Job<'a> {
+    image: &'a str,
+    archive: String,
+    command: &'a [String],
+    seconds: u32,
+    profile: Profile,
+    revision: u32,
+}
+
+impl Job<'_> {
+    fn file_name(&self) -> Result<String> {
+        Ok(ObjectId::of(&serde_json::to_vec(self)?).to_hex() + ".json")
+    }
+
+    /// Anyone may write the directory, so trust only a passing receipt that `signer`
+    /// signed for this job. The name is just an index. Anything else means a rerun.
+    fn find(&self, path: &Path, signer: &str) -> Option<Receipt> {
+        // Opening a planted pipe would block before any deadline exists.
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let receipt = read_receipt(path).ok()?;
+        receipt.check(signer).ok()?;
+        let e = &receipt.execution;
+        (e.exit == 0
+            && e.batch.is_none()
+            && e.grants.is_empty()
+            && e.image == self.image
+            && e.archive == self.archive
+            && e.command == self.command
+            && e.seconds == self.seconds
+            && e.profile == self.profile
+            && e.revision == Some(self.revision))
+        .then_some(receipt)
+    }
 }
 
 pub(crate) fn validate_image(image: &str) -> Result<()> {
@@ -426,6 +518,7 @@ pub(crate) fn execute(
     cmd: &[String],
     secret: &[String],
     batch: Option<(String, usize)>,
+    reusable: bool,
 ) -> Result<Receipt> {
     let preflight = Receipt {
         execution: Execution {
@@ -435,6 +528,7 @@ pub(crate) fn execute(
             grants: secret.to_vec(),
             seconds,
             profile,
+            revision: reusable.then_some(SANDBOX_REVISION),
             batch,
             exit: 0,
             output_hex: String::new(),
@@ -588,6 +682,7 @@ mod tests {
                 grants: vec!["TOKEN".into()],
                 seconds: 60,
                 profile: Profile::Standard,
+                revision: None,
                 exit: 0,
                 output_hex: hex::encode("ok"),
             },
@@ -628,6 +723,63 @@ mod tests {
         assert!(parse_receipt(bytes.replace("large", "huge").as_bytes()).is_err());
         receipt.execution.profile = Profile::Standard;
         assert!(receipt.check(&trusted).is_err());
+    }
+
+    #[test]
+    fn only_a_trusted_pass_of_the_same_job_is_reused() {
+        let (_, identity) = scl_crypto::generate_identity_v2();
+        let signing = identity.signing.as_ref().unwrap();
+        let me = signing.public().to_key_string();
+        let (_, other) = scl_crypto::generate_identity_v2();
+        let stranger = other.signing.as_ref().unwrap();
+        let file = TestFile(
+            std::env::temp_dir().join(format!("scl-receipt-reuse-{}", std::process::id())),
+        );
+        let base = || {
+            let mut e = receipt().execution;
+            e.batch = None;
+            e.grants.clear();
+            e.revision = Some(SANDBOX_REVISION);
+            e
+        };
+        let wanted = base();
+        let job = Job {
+            image: &wanted.image,
+            archive: wanted.archive.clone(),
+            command: &wanted.command,
+            seconds: wanted.seconds,
+            profile: wanted.profile,
+            revision: SANDBOX_REVISION,
+        };
+        let found = |e: Execution, key| {
+            let json = serde_json::to_vec(&signed_receipt(e, key).unwrap()).unwrap();
+            std::fs::write(&file.0, json).unwrap();
+            job.find(&file.0, &me).is_some()
+        };
+        assert!(job.find(&file.0, &me).is_none(), "nothing stored yet");
+        assert!(found(base(), signing));
+        assert!(!found(base(), stranger), "signed by someone else");
+        let changes: [fn(&mut Execution); 10] = [
+            |e| e.exit = 1,
+            |e| e.batch = Some(("a".repeat(64), 1)),
+            |e| e.grants.push("TOKEN".into()),
+            |e| e.image = e.image.replace('a', "b"),
+            |e| e.archive = "c".repeat(64),
+            |e| e.command.push("--extra".into()),
+            |e| e.seconds += 1,
+            |e| e.profile = Profile::Large,
+            |e| e.revision = None,
+            |e| e.revision = Some(SANDBOX_REVISION + 1),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut e = base();
+            change(&mut e);
+            assert!(!found(e, signing), "change {i} must force a rerun");
+        }
+        let mut forged = signed_receipt(base(), signing).unwrap();
+        forged.execution.output_hex = hex::encode("edited");
+        std::fs::write(&file.0, serde_json::to_vec(&forged).unwrap()).unwrap();
+        assert!(job.find(&file.0, &me).is_none(), "tampered");
     }
 
     #[test]

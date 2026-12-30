@@ -292,6 +292,7 @@ fn run_check(
         &spec.command,
         &[],
         None,
+        false,
     )?;
     receipt.check(&signing.public().to_key_string())?;
     Ok(bucket_transport::CheckOutput {

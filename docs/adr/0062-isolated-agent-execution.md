@@ -93,3 +93,29 @@ building, since the root filesystem is read-only, and make them readable by
 UID 65534. Bake in no compiled output from the project itself. The archive
 sets every file time to 1970, so a build tool that compares times could take
 changed source for already built.
+
+## Addendum: reusing a signed pass
+
+`--proofs <dir>` looks for an earlier receipt before it starts a container. It
+reuses one only when the active identity signed it, the exit status is zero
+and the image digest, archive hash, command, deadline, size and sandbox
+revision are all equal. The revision is a number in `sc` that must go up when
+the container flags, scripts or limits change. Receipts kept for reuse sign
+it. Other receipts omit it and keep their encoding. Otherwise it runs the job
+and keeps the receipt if the job passed. A reused receipt is printed unchanged
+and noted on standard error.
+
+The directory must be outside the repository, because receipts contain the
+job's output. Keep it out of other checkouts too. It is not trusted. Its file
+names are only an index, so a forged, edited or misplaced receipt causes a
+rerun. Someone who can write there can delay a run, never change its result.
+The archive hash covers file contents, names and modes and no file times.
+Failures always run again. Jobs with `--secret` cannot use the option, because
+a receipt records which secrets were granted but not their values.
+
+A reused pass says the job passed once. It cannot show that a flaky check
+would pass again, and a command that reads the clock can go stale. Delete the
+directory to force new runs. The signature is as trustworthy as whoever holds
+the key: an agent that can sign with it can also approve its own work, so keep
+the key with a separate runner. Kept receipts are written for the owner only
+and never expire.

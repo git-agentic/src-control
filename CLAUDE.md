@@ -546,6 +546,8 @@ transport-adjacent. The rest, imperatively:
   of a workspace. Signed output can contain private data. No edits return
   automatically. The image and Docker daemon must be trusted. Sizes are the
   fixed `--profile standard|large`. Keep the standard receipt encoding unchanged.
+  Raise `SANDBOX_REVISION` when the container flags, scripts or limits change, or
+  `--proofs` reuses results from the earlier sandbox.
 - **Private workspaces (P41, ADR-0044 addendum)** require one explicit
   `--private-recipient <id>` per agent matching the active branch identity.
   Use trusted commands only. Harvest creates separate recipient-only private
@@ -587,7 +589,7 @@ transport-adjacent. The rest, imperatively:
   private-branch commit from v0.14 or older carries no version proof, so upgraded
   clones refuse the branch until `sc branch trust` (ADR-0078, ADR-0079) — upgrade
   every user of a repo, serve home, forge, or bucket directory together; (9) a
-  `--profile large` execution receipt does not parse in older clients (ADR-0062).
+  `--profile large` or `--proofs` execution receipt does not parse in older clients (ADR-0062).
 - **A `sc work`/`ws` session is the only sanctioned ephemeral+persistent mix:**
   failed public harvests keep their checkouts for retry through the normal
   scanner and commit path. See [workspace recovery](docs/UPGRADES.md#recovery).
