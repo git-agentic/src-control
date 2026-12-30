@@ -1537,7 +1537,14 @@ key is unaccepted. Only keys named directly on the command line auto-accept;
   USTAR archive of a workspace into a disposable Linux Docker container
   (`--network=none`, read-only rootfs, tmpfs `/work`, cgroup v2 limits, fd 3
   `--secret` delivery) and emits a signed JSON execution receipt verified by
-  `sc verify-execution`. No container edits return automatically. See ADR-0062.
+  `sc verify-execution`. No container edits return automatically. The standard
+  size suits small checks. `--profile large` (4 CPUs, 16 GiB, 12 GiB executable
+  `/work`) builds and tests real projects, and the receipt names the size.
+  `--proofs <dir>` reuses a pass that the same identity signed for the same
+  image, archive, command, deadline, size and `SANDBOX_REVISION`. Docker's init
+  reaps orphans, and a root timer kills every process at the deadline. Code that
+  reads a receipt gets an `Unverified` value and must verify it before use. See
+  ADR-0062 and its addenda.
 - **P43–P46 (Orchestration, private proposals, plan sharing & guided workflow):**
   `sc agent --plan <plan.json>` executes 1–8 parallel isolated jobs off one
   shared snapshot archive using an operator-owned plan outside the repo, stores

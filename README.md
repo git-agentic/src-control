@@ -49,6 +49,9 @@ in-memory clones. The workspace implements the following capabilities.
 6. **[Disposable agent checks](docs/adr/0062-isolated-agent-execution.md)** run
    on a Linux Docker copy of a workspace with no external network, explicit
    secret grants and a signed receipt. Changes stay inside the container.
+   With `--profile large` a check can build and test a real project, and with
+   `--proofs <dir>` an unchanged check returns its earlier signed pass instead
+   of running again. See [Check a project locally](#check-a-project-locally).
 7. **[Private agent proposals](docs/adr/0064-private-agent-proposals.md)**
    let a collaborator review parallel jobs locally and accept one result
    on a private branch. The forge stores encrypted receipts. You can
@@ -201,6 +204,30 @@ reconstructible blobs are written to a content-addressed temp directory and
 rehydrated on demand; that directory is removed when the store is dropped, so
 the zero-residue guarantee holds even with spill enabled.
 
+## Check a project locally
+
+Run a project's own checks in isolation, get a signed result, and reuse it
+while nothing changed. This needs Linux, Docker with cgroup v2, at least four
+CPUs, a v2 identity (`sc keygen`) and an image that already holds the project's
+dependencies, because the job has no network.
+
+```bash
+sc ws fork --agents 1
+sc ws sandbox 1 --image "$image" --profile large --seconds 600 \
+  --proofs ~/.local/state/sc-proofs -- ./run-checks.sh > receipt.json
+sc verify-execution receipt.json --signer "$trusted_signing_key"
+```
+
+A pass is reused only when the same identity signed it and the source, image,
+command, time limit, size and sandbox version are all the same. Failures always
+run again. A receipt proves which key reported the result, so keep that key
+away from whoever writes the code. [ADR-0062](docs/adr/0062-isolated-agent-execution.md)
+covers limits, image requirements and what a receipt does not prove.
+
+This repository's own Linux tests, without the desktop crate, run this way in
+about five minutes, and an unchanged run returns in under a second. There is no scheduler yet, and macOS
+and Windows checks need their own machines.
+
 ## Status
 
 The workspace implements in-RAM virtual
@@ -209,7 +236,8 @@ permissions via encrypted paths (Phase 7, randomized sealing since Phase 33)
 alongside a persistent, branchable, content-addressed VCS —
 merge and history editing, durable multi-invocation agent sessions with
 auto-merge (including private-branch sessions and failed-harvest recovery),
-disposable Linux sandbox execution and encrypted agent proposals/plan sharing,
+disposable Linux sandbox execution with reusable signed results, encrypted
+agent proposals/plan sharing,
 a commit-time secret scanner, secret/permission lifecycle
 (rotation, escrow, revocation tombstones, locally accepted recipients, bulk
 rewrap, `sc rewrap --rotate` for protected paths), signed commits with sealed
