@@ -775,6 +775,10 @@ across every phase.
   4_000_000`, degrading cleanly to whole-file conflict, #501); and 4 MiB /
   field-bounded receipt parsing across `sc verify-execution` and `sc agent`
   (#502).
+- **Local project checks (ADR-0062 addenda).** `sc ws sandbox --profile large`
+  builds and tests a real project offline (#521), and `--proofs` reuses a signed
+  pass for exactly the same job (#522). Unverified receipts and the crate
+  dependency rules are now enforced in code (#523).
 
 ## Completed phases (chronological summary)
 
@@ -1115,6 +1119,9 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
 - **Post-P40 agent & native-forge follow-ons (ADR-0062–0077).**
   - Non-Linux isolated sandbox backends beyond Linux Docker + cgroup v2
     (ADR-0062).
+  - Project checks as a service: a separate runner that holds the signing key,
+    a scheduler, dependent tasks, output artifacts, and `--profile`/`--proofs`
+    for `sc agent` and private-pull checks. Today one command runs one check.
   - Online/server-side compaction for `sc+forge::` native storage (P51 ships
     offline `sc forge-storage`, ADR-0068/0069).
   - Multi-worker check quorum / agreement beyond a single trusted worker passing

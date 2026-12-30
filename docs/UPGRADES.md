@@ -37,6 +37,14 @@ Servers and forges need no change for this. See
 [ADR-0078](adr/0078-path-bound-files.md) and
 [ADR-0079](adr/0079-verified-private-branches.md).
 
+## Sandbox receipts after v0.15
+
+Receipts from `sc ws sandbox --profile large` or `--proofs` carry fields that
+v0.15.0 and older refuse to parse. Upgrade every machine that runs
+`sc verify-execution` before you start using either option. Receipts made
+without them are unchanged and verify in both directions. After an upgrade that
+raises the sandbox revision, `--proofs` runs each check once more.
+
 ## Native forge & `sc-forge` version boundaries
 
 - **`sc-forge` database schema (currently schema 7):** schema 6 added

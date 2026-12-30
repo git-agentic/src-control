@@ -38,7 +38,7 @@ integration tests — if you touch a subsystem, run the relevant `demo/run_*.sh`
 ## The bar for a change
 
 CI (`ci.yml`) runs `fmt --check`, `clippy -D warnings`, `cargo test --workspace
---all-targets` (Linux and macOS, plus Linux Docker agent/forge tests
+--all-targets` (Linux, plus Linux Docker agent/forge tests
 `crates/forge/tests/agent_workflows.py` and `crates/cli/tests/sandbox.py`),
 `cargo doc --workspace --no-deps`, `forge-conformance`
 (`crates/forge/conformance/forge-check.sh`), and a `desktop` job (`npm ci`,
@@ -46,7 +46,14 @@ CI (`ci.yml`) runs `fmt --check`, `clippy -D warnings`, `cargo test --workspace
 and `release` unit tests).
 On PRs limited to `src/` and `tests/` under `crates/cli`, `crates/forge` or
 `crates/gitio`, Ubuntu skips Tauri setup and excludes `scl-desktop` from Clippy,
-tests and docs. macOS still checks the full workspace.
+tests and docs.
+
+The full workspace also runs on macOS, but only after a merge to `main` and not
+as a required check, because GitHub often has no macOS runner for hours. If that
+run fails, a macOS-only bug landed: fix or revert it. If it was cancelled, no
+runner was available: rerun it. Test on a Mac first when you touch file
+permissions, processes, symlinks or case handling.
+
 Advisory jobs — `forge-image` (builds `crates/forge/Dockerfile` and runs
 `smoke.sh` + `quickstart.sh rehearse`) and `windows` (`cargo check` and
 `clippy` for the workspace, plus the `owner_only`, `cache::`, serve-key,
@@ -63,8 +70,8 @@ also on PRs that touch `fuzz/`) live in their own workflows. In addition:
 1. **Every new behavior ships with a test.** Tests live in `#[cfg(test)] mod
    tests` next to the code. A test that materializes to disk must clean up after
    itself and assert the path is gone.
-2. **Respect the dependency rule and quarantines** (enforced socially, not just by
-   the compiler): the adapters `cli` and `desktop` sit on top of `repo`, and
+2. **Respect the dependency rule and quarantines** (checked by
+   `crates/cli/tests/architecture.rs`): the adapters `cli` and `desktop` sit on top of `repo`, and
    `repo → {vfs, crypto} → core` plus the leaf edges `repo → tlsio` and
    `repo → objio` (`tlsio` and `objio` have no workspace deps). `gitio` depends
    only on `core`; `repo` never links it (`cli` links both and passes imported
