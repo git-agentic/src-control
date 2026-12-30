@@ -131,7 +131,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Check for changes outside CLI, forge and Git interop code
+        id: scope
+        if: >-
+          github.event_name == 'pull_request' && needs.changes.result == 'success' &&
+          needs.changes.outputs.rust == 'true' && needs.changes.outputs.desktop == 'false'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The frontend flag alone misses shared Rust dependencies. Check both sides of renames.
+          if git diff --quiet --no-renames "$BASE_SHA" HEAD -- . \
+            ':(exclude)crates/'{cli,forge,gitio}/{src,tests}/; then
+            echo 'exclude=--exclude scl-desktop' >> "$GITHUB_OUTPUT"
+          fi
       - name: Install Tauri Linux prerequisites
+        if: steps.scope.outputs.exclude == ''
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -157,9 +173,9 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace ${{ steps.scope.outputs.exclude }} --all-targets -- -D warnings
       - name: test
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace ${{ steps.scope.outputs.exclude }} --all-targets
       - name: Exercise agent workflows against a disposable forge
         run: |
           cargo build --locked -p scl-cli -p scl-forge
@@ -167,7 +183,7 @@ jobs:
           PATH="$PWD/target/debug:$PATH" python3 -B crates/forge/tests/agent_workflows.py
           PATH="$PWD/target/debug:$PATH" python3 -B crates/cli/tests/sandbox.py
       - name: doc
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace ${{ steps.scope.outputs.exclude }} --no-deps
 
   rust-macos:
     name: cargo test (macos-latest)
