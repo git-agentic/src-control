@@ -107,5 +107,7 @@ pub use sparse::Sparse;
 pub use stdio_transport::{open_transport, SshUrl, StdioTransport};
 pub use workspace::{HarvestResult, WorkOptions, WorkspaceOutcome};
 pub use worktree::Diff;
-pub use ws::{PendingRefresh, PendingWs, WsEntry, WsHarvestOutcome, WsRunPlan, WsSession};
+pub use ws::{
+    PendingRefresh, PendingWs, WsEntry, WsHarvestOutcome, WsOpened, WsRunPlan, WsSession, WsSetup,
+};
 pub use ws_refresh::{WsRefresh, WsRefreshEntry};

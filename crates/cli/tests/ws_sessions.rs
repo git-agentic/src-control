@@ -382,3 +382,114 @@ fn ambiguous_git_ceiling_refuses_before_execution() {
         .success());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// `sc ws open` creates a workspace once, finds it again with its edits, and prints only the path.
+#[test]
+fn open_creates_a_named_workspace_once_and_prints_only_its_path() {
+    let root = setup("open");
+    let first = sc(&root, &["ws", "open", "fix"]);
+    assert!(first.status.success(), "{first:?}");
+    let dir = PathBuf::from(String::from_utf8(first.stdout).unwrap().trim_end());
+    assert!(dir.ends_with(".sc/ws-fix/1") && dir.join("shared.txt").is_file());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("created workspace fix"));
+
+    std::fs::write(dir.join("shared.txt"), "edited\n").unwrap();
+    // Also from inside a workspace.
+    let again = sc(&dir, &["ws", "open", "fix"]);
+    assert_eq!(
+        String::from_utf8(again.stdout).unwrap(),
+        format!("{}\n", dir.display())
+    );
+    assert!(String::from_utf8_lossy(&again.stderr).contains("opened workspace fix"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("shared.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(ok(
+        &root,
+        &["ws", "harvest", "--session", "fix", "--author", "t"]
+    )
+    .contains("landed"));
+
+    // A name that does not lead to exactly one checkout is refused.
+    ok(&root, &["ws", "fork", "--agents", "2", "--name", "pair"]);
+    let lost = PathBuf::from(ok(&root, &["ws", "open", "lost"]).trim_end());
+    std::fs::remove_dir_all(lost).unwrap();
+    for (name, why) in [
+        ("pair", "exactly one live workspace"),
+        ("lost", "missing or unsafe workspace"),
+        ("../up", "invalid session name"),
+    ] {
+        let out = sc(&root, &["ws", "open", name]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{name}");
+        assert!(err.contains(why), "{name}: {err}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn open_runs_setup_until_it_succeeds_once() {
+    let root = setup("open-setup");
+    std::fs::write(root.join(".scignore"), "deps\nruns\n").unwrap();
+    ok(&root, &["commit", "-m", "ignore", "--author", "t"]);
+    let open = |setup: &str| {
+        let out = sc(&root, &["ws", "open", "fix", "--setup", setup]);
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let runs = || std::fs::read_to_string(root.join(".sc/ws-fix/1/runs")).unwrap();
+
+    // The first attempt fails: its exit code comes back, no path is printed, the workspace stays.
+    // The lock is free meanwhile, so the setup itself can call `sc`.
+    let setup = format!(
+        "echo \"$SC_WORKSPACE\" >> runs; echo loud; '{SC}' ws list; mkdir deps || exit 0; exit 7"
+    );
+    let (code, stdout, stderr) = open(&setup);
+    assert_eq!((code, stdout.as_str()), (Some(7), ""), "{stderr}");
+    assert!(stderr.contains("loud"), "{stderr}");
+    assert!(stderr.contains("session fix base:"), "{stderr}");
+    assert!(stderr.contains("setup failed (exit 7)"), "{stderr}");
+
+    // The second succeeds, and the third has nothing left to do.
+    let (code, stdout, stderr) = open(&setup);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.ends_with(".sc/ws-fix/1\n"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(open(&setup).0, Some(0));
+    assert_eq!(runs(), "fix-1\nfix-1\n");
+
+    // The workspace counts as busy until the success is on record.
+    let seen = root.join("seen");
+    let watch = format!(
+        "(while [ -e ../running-1 ]; do :; done; read id < ../setup-1; echo \"$id\" > '{0}.tmp'; mv '{0}.tmp' '{0}') \
+         > /dev/null 2>&1 &",
+        seen.display()
+    );
+    let done = root.join(".sc/ws-fix/setup-1");
+    let before = std::fs::read_to_string(&done).unwrap();
+    assert_eq!(open(&watch).0, Some(0));
+    for _ in 0..2000 {
+        if seen.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let after = std::fs::read_to_string(&done).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), after);
+
+    // Another command does run, and files a harvest would take are pointed out.
+    let (code, _, stderr) = open("echo x > generated");
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("add generated ones to .scignore"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

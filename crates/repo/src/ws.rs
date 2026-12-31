@@ -585,6 +585,70 @@ impl Repo {
         Ok(session)
     }
 
+    /// The one live workspace of the named session, forking the session first if it is not open. A
+    /// session with several workspaces is refused: a name alone does not say which one is meant.
+    pub fn ws_open(
+        &self,
+        name: &str,
+        author: &str,
+        identity: Option<&scl_crypto::SecretKey>,
+    ) -> Result<WsOpened> {
+        let (session, created) = match read_manifest(self.layout(), Some(name))? {
+            Some(s) => (s, false),
+            None => (self.ws_fork(Some(name), 1, author, identity)?, true),
+        };
+        if session.pending_refresh.is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "a `sc ws refresh` did not finish; run `sc ws refresh --session {name}` first"
+            )));
+        }
+        let mut live = session.workspaces.iter().filter(|e| e.live);
+        let entry = match (live.next(), live.next()) {
+            (Some(e), None) => e.clone(),
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "session '{name}' does not have exactly one live workspace; \
+                     see `sc ws list --session {name}`"
+                )))
+            }
+        };
+        Ok(WsOpened {
+            session,
+            entry,
+            created,
+        })
+    }
+
+    /// Prepare the shell command that makes an opened workspace ready to use, or `None` if this
+    /// command already succeeded there. Like [`Self::ws_run_plan`], it lets the caller release the
+    /// repo lock before running it.
+    pub fn ws_setup(
+        &self,
+        opened: &WsOpened,
+        command: &str,
+        identity: Option<&scl_crypto::SecretKey>,
+    ) -> Result<Option<WsSetup>> {
+        let name = opened.session.name.as_deref();
+        let done = std::path::absolute(ws_dir(self.layout(), name))?
+            .join(format!("setup-{}", opened.entry.index));
+        let id = blake3::hash(command.as_bytes()).to_hex().to_string();
+        let succeeded = || std::fs::read_to_string(&done).is_ok_and(|was| was == id);
+        if succeeded() {
+            return Ok(None);
+        }
+        let plan = self.ws_run_plan(name, opened.entry.index, false, identity)?;
+        // Another open may have finished the same setup just before this one got the workspace.
+        if succeeded() {
+            return Ok(None);
+        }
+        Ok(Some(WsSetup {
+            plan,
+            command: command.to_string(),
+            done,
+            id,
+        }))
+    }
+
     /// Rebind one moved session to its existing local checkouts, preserving refresh state.
     pub fn ws_relocate(&self, name: Option<&str>) -> Result<()> {
         let session = load_session(self.layout(), name, Load::Relocate)?
@@ -1416,6 +1480,11 @@ impl WsRunPlan {
     /// Spawn `cmd` in the workspace dir with `SC_WORKSPACE` and
     /// `SC_WORKSPACE_DIR` set and return its exit code.
     pub fn run(mut self, cmd: &[String]) -> Result<i32> {
+        self.run_reserved(cmd)
+    }
+
+    /// Like [`Self::run`], but the workspace stays marked busy until the plan is dropped.
+    fn run_reserved(&mut self, cmd: &[String]) -> Result<i32> {
         let (exe, args) = cmd
             .split_first()
             .ok_or_else(|| Error::InvalidArgument("empty command".into()))?;
@@ -1449,6 +1518,40 @@ impl WsRunPlan {
 impl Drop for WsRunPlan {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.marker);
+    }
+}
+
+/// What [`Repo::ws_open`] found or made.
+#[derive(Debug)]
+pub struct WsOpened {
+    pub session: WsSession,
+    pub entry: WsEntry,
+    /// True if this call forked the session.
+    pub created: bool,
+}
+
+/// A prepared setup command (`sc ws open --setup`). Holds no repo handle.
+pub struct WsSetup {
+    plan: WsRunPlan,
+    command: String,
+    /// Holds the hash of the last command that succeeded, so a failed or killed setup runs again.
+    done: PathBuf,
+    id: String,
+}
+
+impl WsSetup {
+    /// Run the command with `sh` and return its exit code. Its output goes to standard error,
+    /// because `sc ws open` prints only the workspace path on standard output.
+    pub fn run(mut self) -> Result<i32> {
+        let script = format!("exec 1>&2\n{}", self.command);
+        let code = self
+            .plan
+            .run_reserved(&["sh".into(), "-c".into(), script])?;
+        if code == 0 {
+            // Still busy here, so nobody can remove the workspace or repeat the setup first.
+            scl_core::fsutil::atomic_write_durable(&self.done, self.id.as_bytes())?;
+        }
+        Ok(code)
     }
 }
 

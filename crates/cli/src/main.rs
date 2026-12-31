@@ -955,6 +955,25 @@ enum WsOp {
         #[arg(long)]
         author: Option<String>,
     },
+    /// Open the workspace called NAME, creating it from the current branch if
+    /// it does not exist, and print its path: cd "$(sc ws open login-fix)".
+    Open {
+        /// Session name. A new session gets one workspace.
+        name: String,
+        /// Command that makes the workspace ready, for example "npm ci". It
+        /// runs there with `sh`, again on each open until it has succeeded
+        /// once. Its output and all messages go to standard error.
+        #[arg(long)]
+        setup: Option<String>,
+        /// Identity file to decrypt protected paths at checkout (default
+        /// ~/.sc/identity or $SC_IDENTITY; optional).
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        /// Author recorded on any commit a later harvest produces (default
+        /// $SC_AUTHOR, then the OS username). Used only when creating.
+        #[arg(long)]
+        author: Option<String>,
+    },
     /// List the open sessions' workspaces (changed/unchanged vs base), or one
     /// session's with `--session`.
     List {
@@ -4098,6 +4117,48 @@ fn run_ws(op: WsOp) -> Result<()> {
             for entry in &session.workspaces {
                 println!("  {:<3} {}", entry.index, entry.dir.display());
             }
+        }
+        WsOp::Open {
+            name,
+            setup,
+            identity,
+            author,
+        } => {
+            let sk = resolve_identity_opt(identity)?;
+            let opened = repo.ws_open(&name, &resolve_author(author), sk.as_ref())?;
+            eprintln!(
+                "{} workspace {name} (from branch {} @ {})",
+                if opened.created { "created" } else { "opened" },
+                opened.session.base_branch,
+                opened.session.base_snapshot.short()
+            );
+            if let Some(command) = setup {
+                if let Some(plan) = repo.ws_setup(&opened, &command, sk.as_ref())? {
+                    // Only for the warning below. A private session cannot be compared this way.
+                    let changed =
+                        |r: &scl_repo::Repo| r.ws_changed_for(&opened.session, &opened.entry).ok();
+                    let before = changed(&repo);
+                    // Release the repo lock while the setup runs, as `sc ws run` does.
+                    drop(repo);
+                    let code = plan.run()?;
+                    if code != 0 {
+                        eprintln!(
+                            "setup failed (exit {code}); the workspace is kept at {}. \
+                             Run the same command again to retry",
+                            opened.entry.dir.display()
+                        );
+                        std::process::exit(code);
+                    }
+                    let after = open_repo().ok().and_then(|r| changed(&r));
+                    if (before, after) == (Some(false), Some(true)) {
+                        eprintln!(
+                            "warning: the setup changed files that `sc ws harvest` would commit; \
+                             add generated ones to .scignore"
+                        );
+                    }
+                }
+            }
+            println!("{}", opened.entry.dir.display());
         }
         WsOp::List { session } => {
             let sessions = match session {

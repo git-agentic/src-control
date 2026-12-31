@@ -204,6 +204,19 @@ reconstructible blobs are written to a content-addressed temp directory and
 rehydrated on demand; that directory is removed when the store is dropped, so
 the zero-residue guarantee holds even with spill enabled.
 
+## Work on several things at once
+
+`sc ws open` gives each task its own checkout beside the main one, creates it the first time and finds it
+again later. It prints only the path, so a shell can go there directly.
+
+```bash
+cd "$(sc ws open login-fix --setup "npm ci")"   # setup runs until it has succeeded once
+sc ws list                                      # what is open, and what changed
+```
+
+Back in the main checkout, on the branch you started from, `sc ws harvest --session login-fix` merges the result.
+List generated folders such as `node_modules` in `.scignore`, because harvest commits everything else.
+
 ## Check a project locally
 
 Run a project's own checks in isolation, get a signed result, and reuse it

@@ -38,6 +38,19 @@ Reading the code turned up one fact that shapes the design. `Repo::open` takes t
 
 9. **`sc work` is unchanged.** It uses temporary directories and never touches `.sc/ws*`.
 
+## Open by name (built, 2026-12-31)
+
+`sc ws open <name> [--setup <command>]` is the short way into one workspace. The idea comes from `twig`, a Git worktree tool.
+
+1. **It adds no new kind of session.** An unknown name forks a named session with one workspace, exactly as `sc ws fork --agents 1 --name <name>` does. A known name is found again, edits included. A session with several live workspaces, an unfinished refresh or a missing checkout is refused, never guessed at.
+2. **Standard output holds the path and nothing else,** so `cd "$(sc ws open <name>)"` works. Messages and everything the setup prints go to standard error. On failure standard output is empty.
+3. **Setup runs until it has succeeded once.** It runs like `sc ws run` (busy marker, lock released, `SC_WORKSPACE` set, no secrets), through `sh`. After exit code 0 the hash of the command is stored in `<session root>/setup-<i>`, before the busy marker goes. A failed or killed setup leaves no such record and keeps the workspace, so the next open tries again. A different command runs again too. A refresh does not repeat it: use `sc ws run` for that.
+4. **The command comes only from the command line.** A setup command in a repository file would let anyone who can change that file run code on the machine of whoever opens a workspace.
+5. **Untracked files are not copied from the main checkout.** They often are plaintext secrets such as `.env`. Secrets belong in `sc secret` and reach a command through `sc ws run --with-secrets`.
+6. **Generated files must be ignored.** Harvest commits what `.scignore` does not hide, so `open` warns when a setup turned an unchanged workspace into a changed one.
+
+Tests: `crates/cli/tests/ws_sessions.rs` (`open_*`).
+
 ## Workspace refresh (built)
 
 `sc ws refresh [--session <n>] [--onto <branch>] [--identity <key>]` moves a live session onto a newer tip and keeps what the agents did. The first draft of this section (candidate commit, replay with the ADR-0049 engine, refuse on any conflict) held up; building it settled the two open points and added the rules below.
