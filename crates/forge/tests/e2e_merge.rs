@@ -1065,7 +1065,7 @@ impl Racer {
         symlink(scl_forge::gitproc::find_git().unwrap(), dir.join("git")).unwrap();
         let script = r#"#!/bin/sh
 if [ "$2 $3" = "update-ref --stdin" ]; then
-    for move in "$0.1" "$0.2"; do
+    for move in "$0.1" "$0.2" "$0.3"; do
         if [ -s "$move" ]; then
             read -r branch new old < "$move"
             "${0%/*}/git" "$1" update-ref "refs/heads/$branch" "$new" "$old" < /dev/null || exit 99
@@ -1099,8 +1099,16 @@ exec "${0%/*}/git" "$@"
     }
     /// Merge `n` while `branch` makes `moves` (new, old), one per attempt to publish.
     fn merge(&self, w: &W, n: i64, branch: &str, moves: &[(&str, &str)]) -> Resp {
+        let moves: Vec<_> = moves
+            .iter()
+            .map(|(new, old)| (branch, *new, *old))
+            .collect();
+        self.merge_with(w, n, &moves)
+    }
+    /// Like [`Racer::merge`], for moves (branch, new, old) of several branches.
+    fn merge_with(&self, w: &W, n: i64, moves: &[(&str, &str, &str)]) -> Resp {
         let file = |i: usize| self.0.join(format!("racer.{}", i + 1));
-        for (i, (new, old)) in moves.iter().enumerate() {
+        for (i, (branch, new, old)) in moves.iter().enumerate() {
             std::fs::write(file(i), format!("{branch} {new} {old}\n")).unwrap();
         }
         let r = w.merge(n, json!({"Do": "merge"}));
@@ -1233,4 +1241,156 @@ fn the_outdated_branch_rule_refuses_when_git_cannot_answer() {
     std::fs::remove_file(&broken).unwrap();
     let r = w.merge(n, json!({"Do": "merge"}));
     assert_eq!(r.status, 200, "{}", r.msg());
+}
+
+#[path = "common/merge_model.rs"]
+mod merge_model;
+
+#[test]
+fn no_order_of_events_breaks_the_merge_rules() {
+    std::thread::scope(|scope| {
+        for outdated in [false, true] {
+            scope.spawn(move || {
+                let seen = merge_model::explore(outdated, None)
+                    .unwrap_or_else(|(rule, path)| panic!("{rule}: {path:#?}"));
+                eprintln!("{} states, {:?}", seen.states, seen.names);
+                assert!(seen.merged > 0 && seen.recovered > 0);
+            });
+        }
+    });
+}
+
+#[test]
+fn the_model_notices_every_broken_rule() {
+    std::thread::scope(|scope| {
+        for (bug, outdated, rule) in merge_model::BUGS {
+            scope.spawn(move || match merge_model::explore(outdated, Some(bug)) {
+                Err((found, path)) => assert_eq!(found, rule, "{bug:?}: {path:#?}"),
+                Ok(seen) => panic!("{bug:?} went unnoticed in {} states", seen.states),
+            });
+        }
+    });
+}
+
+/// Every schedule of up to three moves, with every kind of result for both bases, gives the answer
+/// and the base branch the model predicts.
+#[test]
+fn real_forge_agrees() {
+    use merge_model::{run, Answer, Commit, Forge, Move, Signed};
+    let policy = "1".repeat(64);
+    let racer = Racer::new();
+    let (w, signer, dev) = signed_world(with_server(racer.server()), &policy);
+    let old = w.tip("main");
+    let new = w.commit("next", "next.txt", "next\n", Some("main"));
+    let results = [
+        None,
+        Some((true, true)),
+        Some((true, false)),
+        Some((false, true)),
+    ];
+    use Move::*;
+    let schedules: [&[Move]; 7] = [
+        &[],
+        &[Head],
+        &[Forward],
+        &[Forward, Head],
+        &[Forward, Back],
+        &[Forward, Back, Head],
+        &[Forward, Back, Forward],
+    ];
+    let mut cases = 0;
+    let mut answers = std::collections::HashMap::new();
+    for outdated in [false, true] {
+        let body = json!({ "block_on_outdated_branch": outdated });
+        let r = w.api("PATCH", "/branch_protections/main", Some(body));
+        assert_eq!(r.status, 200, "{}", r.msg());
+        for on_old in results {
+            for on_new in results {
+                for moves in schedules {
+                    // The second base is never seen unless the base moves.
+                    if on_new.is_some() && !moves.contains(&Forward) {
+                        continue;
+                    }
+                    let mut model = Forge::new(outdated);
+                    let start = model.base.clone();
+                    let mut ahead = start.clone();
+                    ahead.push(Commit::Other(1));
+                    let facts = [(&old, start, on_old), (&new, ahead, on_new)];
+                    for (_, base, result) in &facts {
+                        if let Some((right_tree, pass)) = *result {
+                            let (head, base) = (model.head.clone(), base.clone());
+                            let signed = Signed {
+                                head,
+                                base,
+                                right_tree,
+                                pass,
+                                issued: 1,
+                            };
+                            model.deliver(&signed, None);
+                        }
+                    }
+                    let Some(answer) = run(&mut model, moves) else {
+                        continue;
+                    };
+                    cases += 1;
+                    *answers.entry(answer).or_insert(0) += 1;
+
+                    let branch = format!("c{cases}");
+                    let head = w.commit(&branch, &format!("{branch}.txt"), "c\n", Some("main"));
+                    let later = format!("later{cases}");
+                    let later = w.commit(&later, &format!("{later}.txt"), "l\n", Some(&branch));
+                    let n = w.open(&branch, "main");
+                    let tree = |base: &str| w.git(&["merge-tree", "--write-tree", base, &head]);
+                    for (base, _, result) in &facts {
+                        if let Some((right_tree, pass)) = *result {
+                            let tree = if right_tree {
+                                tree(base)
+                            } else {
+                                "0".repeat(40)
+                            };
+                            let state = if pass { "success" } else { "failure" };
+                            let body = json!({"head": head, "base": base, "tree": tree,
+                                "context": "ci", "policy": policy, "state": state, "issued": 1});
+                            let r =
+                                w.as_(&dev, "POST", "/sc/checks", Some(signer.sign(REPO, &body)));
+                            assert_eq!(r.status, 201, "{}", r.msg());
+                        }
+                    }
+                    let real: Vec<(&str, &str, &str)> = moves
+                        .iter()
+                        .map(|m| match m {
+                            Forward => ("main", new.as_str(), old.as_str()),
+                            Back => ("main", old.as_str(), new.as_str()),
+                            Head => (branch.as_str(), later.as_str(), head.as_str()),
+                        })
+                        .collect();
+                    let r = racer.merge_with(&w, n, &real);
+                    let case = format!("{outdated} {on_old:?} {on_new:?} {moves:?}: {}", r.status);
+                    let status = match answer {
+                        Answer::Merged => 200,
+                        Answer::Refused => 405,
+                        Answer::HeadChanged => 409,
+                    };
+                    assert_eq!(r.status, status, "{case}");
+                    let id = |c: &Commit| if *c == Commit::Start { &old } else { &new };
+                    let tip = w.tip("main");
+                    match model.base.split_last().unwrap() {
+                        (Commit::Merge(_), before) => {
+                            let base = id(before.last().unwrap());
+                            let parents = w.git(&["log", "-1", "--format=%P", "main"]);
+                            assert_eq!(parents, format!("{base} {head}"), "{case}");
+                            assert_eq!(w.git(&["rev-parse", "main^{tree}"]), tree(base), "{case}");
+                        }
+                        (last, _) => assert_eq!(&tip, id(last), "{case}"),
+                    }
+                    let merged = pull_state(&w, n) == "merged";
+                    assert_eq!(merged, answer == Answer::Merged, "{case}");
+                    w.no_leftovers();
+                    w.git(&["update-ref", "refs/heads/main", &old, &tip]);
+                }
+            }
+        }
+    }
+    eprintln!("{cases} cases: {answers:?}");
+    assert_eq!(answers.len(), 3, "every kind of answer was compared");
 }
