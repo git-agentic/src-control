@@ -133,8 +133,8 @@ references to them answer 404 instead of naming a new pull request (works while 
 sc-forge admin repo set-pull-floor --data-dir /data --owner <org> --name <repo> --floor <highest old number>
 ```
 
-Schema 6 added `pull_floor` and schema 7 added repository events. This build upgrades to schema 8 for
-`block_on_outdated_branch`.
+Schema 6 added `pull_floor` and schema 7 added repository events. Schema 8 added
+`block_on_outdated_branch`. This build upgrades to schema 9 for signed checks.
 Take a stopped backup before upgrading. An older binary refuses the upgraded directory.
 
 ### Land only what was checked
@@ -149,6 +149,22 @@ A pull request whose head does not contain the current base then answers 405, "T
 base branch". Merge the base into the head, push, let the checks pass on the new commit and merge again. The
 landed tree is then the head's tree. The cost is one more check run for every pull request that another merge
 overtakes. The setting is off unless you turn it on, and administrators are not exempt.
+
+### Require a signed check
+
+A status can be posted by anyone who can write to the repository. To accept a check only from one key, a
+repository administrator adds it to the branch's rule, which must have direct pushes off:
+
+```json
+{"sc_signed_checks": [{"context": "ci", "signer": "scl-sig-<public key>", "policy": "<64 hex digits>"}]}
+```
+
+A merge then needs a result signed by that key for the current head and base, the tree the merge would create and
+that policy digest. Otherwise it answers 405 and names the check and the reason. Send `[]` to turn it off.
+[ADR-0080](adr/0080-signed-forge-checks.md) describes the signed statement and what it does not prove.
+
+This is a prototype. No program signs results yet, so turning it on blocks every merge until you supply one. Keep the
+private key on a machine that the people and agents who write the code cannot reach.
 
 ## Native collaboration
 
@@ -765,12 +781,12 @@ Run the following against the actual binaries on a disposable Linux host
 where /dev/shm is a separate filesystem.
 
 ```sh
-python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema8 /dev/shm
+python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema9 /dev/shm
 ```
 
 The rehearsal verifies an empty initial journal, persists a new status event
 across restore and restart, checks Git reads and writes, requires the old
-binary to refuse schema 8 and restores the stopped schema 6 backup.
+binary to refuse schema 9 and restores the stopped schema 6 backup.
 
 ### Historical schema 5 to 6 rehearsal (#408, 2026-12-14)
 

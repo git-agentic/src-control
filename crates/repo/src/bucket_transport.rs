@@ -611,6 +611,14 @@ impl BucketTransport {
         } else {
             (BTreeMap::new(), Vec::new())
         };
+        // Slots are mostly consecutive, so ask for the newest ones together. The walk below still
+        // follows the parent links and asks for whatever this guess missed.
+        let newest = manifest
+            .head_seq
+            .saturating_sub(2 * CHECKPOINT_INTERVAL - 1);
+        let first = newest.max(stop.saturating_add(1));
+        let tail: Vec<String> = (first..=manifest.head_seq).map(log_key).collect();
+        self.bucket.prefetch(&tail);
         let mut entries = Vec::new();
         let mut seq = manifest.head_seq;
         while seq != stop {
@@ -653,6 +661,8 @@ impl BucketTransport {
         let mut index = BTreeMap::new();
         let mut pack_sizes = BTreeMap::new();
         let mut left = max_index_bytes()?;
+        let names: Vec<String> = packs.iter().map(|h| idx_key(h)).collect();
+        self.bucket.prefetch(&names);
         for hash in &packs {
             let Fetched::New { bytes, .. } = self.bucket.get(&idx_key(hash), None)? else {
                 return Err(self.gone(format!("pack {hash} on chain but idx absent")));
@@ -1118,6 +1128,18 @@ impl Transport for BucketTransport {
             ));
         }
         self.refresh()?;
+        // The scan for signatures and transcripts below reads every pack once. For a large one the
+        // extra connection does not matter, and it would crowd out many small ones.
+        if let Some(v) = self.view.borrow().as_ref() {
+            let known = self.leaf_cache.borrow();
+            let packs: Vec<String> = v
+                .pack_sizes
+                .iter()
+                .filter(|(h, size)| **size <= 256 << 10 && !known.contains_key(*h))
+                .map(|(h, _)| pack_key(h))
+                .collect();
+            self.bucket.prefetch(&packs);
+        }
         let mut src = BucketSource(self);
         // haves the bucket doesn't know can't shrink the pack — skip them.
         let known_haves: Vec<ObjectId> = {
