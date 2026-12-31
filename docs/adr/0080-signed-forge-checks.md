@@ -63,8 +63,11 @@ existing ref transaction then publishes only from those two tips.
   one second must use the next number. More than five minutes ahead is refused.
 - **Direct pushes must be off** on the same rule, because a push skips the merge.
 - **Errors refuse.** An unreadable setting stops the merge.
+- **A result counts from the next gate.** A failure that arrives after a merge has
+  passed the gate does not stop that merge, as if it had arrived just after it.
 - **Use one key per forge.** The signature names the repository, not the forge, so
   a repository of the same name elsewhere that pins the same key accepts the result.
+  So does one deleted and created again under the same name. Change the key then.
 
 It does not need `block_on_outdated_branch`: a base that moves makes the result
 stale, and the new result covers the new merge.
@@ -89,13 +92,17 @@ people and agents who write the code.
 | Condition | Meaning | Test before use |
 |---|---|---|
 | It observes the check itself | The signer reads both tips from the forge, builds the merge tree, runs the check and signs the exit status it saw | A trigger that carries a state, tree, command or image is refused |
+| What ran is what it signs | The files the check saw are exactly the signed tree. `sc` sandbox archives leave out `.sc` and `.git` and normalize modes, so the signer must compare | A tree that the copy changes gets no pass |
 | The policy is its own | Image, command and limits come from the host's configuration and hash to `policy`. Nothing is read from the candidate | A candidate that edits its check script or workflow changes nothing about what runs |
 | It signs nothing on request | No interface takes a digest or a result. A trigger names at most a pull request in a configured repository | There is no such call, and an unknown repository is refused |
 | The candidate cannot reach the key | Candidate code runs only in the sandbox: no network (so no cloud metadata service), no mount, no Docker socket, another user | A candidate that looks for the key, the forge token and the metadata address finds none |
+| Handling the candidate is kept from the key | Fetching, merging and unpacking happen outside the sandbox, so they run without the key and token in reach. No filters, submodules, LFS or secret grants. Output is never read as a result | A candidate with hostile attributes, submodules and output changes neither what runs nor what is signed |
 | Authors cannot reach the host | No account that writes code or runs agents may log in, change its metadata or startup script, read its serial console, copy or attach its disk, act as its service account, or change those permissions | Each is tried with the agents' accounts and denied |
+| Authors cannot reach what makes the host | The same holds for where the key is stored between runs, the signer's program, configuration and image, the pipeline that builds them, project-wide settings and SSH keys, and inherited roles | As above, for each |
 | Starting it grants nothing else | Whoever starts the machine can only start it | The same account cannot edit or read the machine |
 | Runs leave nothing behind | A fresh disk from a pinned image for every run | A file left by one run is absent in the next |
-| Unclear means no pass | A timeout, crash or lost connection signs no success | Killing it at each step leaves the merge refused |
+| Unclear means no pass | A timeout, crash or lost connection signs no success | Killing it at each step of a first run leaves the merge refused |
+| A failure must arrive | An earlier pass for the same merge stands until the forge takes a later failure. A 409 or a lost connection for a failure is an alarm: sign it again with a higher `issued`. The forge does not report the stored `issued` yet, so add that first | Pass, then fail with a slower clock: the merge ends up refused |
 
 Limits that remain when all of these hold:
 
@@ -108,7 +115,8 @@ Limits that remain when all of these hold:
   means the policy's command exited 0 on this tree. That is why review by a person
   is a separate gate.
 - **The delivery token can write.** Posting a result needs write access, so the
-  signer's token can also push to unprotected branches. Keep it out of the sandbox.
+  signer's token can also push to unprotected branches and merge pull requests that
+  meet their rules. Keep it out of the sandbox.
 - **The forge and its administrators come first.** Whoever can edit the forge's
   files, replace its binary or use an administrator token can drop the rule. A
   separate signer adds nothing while agents can do that.
@@ -158,4 +166,5 @@ Acceptance tests, each differing from a passing case in one thing:
 - The unit tests in `signed_checks.rs` and `protection.rs`.
 
 Schema 9 adds one column and one table; older binaries refuse the upgraded
-directory. See [operations](../FORGE-OPERATIONS.md#require-a-signed-check).
+directory. A directory made by an early build of this prototype has another key on
+that table and must be created again. See [operations](../FORGE-OPERATIONS.md#require-a-signed-check).

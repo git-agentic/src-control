@@ -1038,7 +1038,7 @@ struct Racer(std::path::PathBuf);
 
 impl Racer {
     fn new() -> Racer {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "scl-forge-racer-{}-{}",
@@ -1048,25 +1048,28 @@ impl Racer {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         symlink(scl_forge::gitproc::find_git().unwrap(), dir.join("git")).unwrap();
-        let bin = dir.join("racer");
-        std::fs::write(
-            &bin,
-            r#"#!/bin/sh
+        let script = r#"#!/bin/sh
 if [ "$2 $3" = "update-ref --stdin" ]; then
     for move in "$0.1" "$0.2"; do
         if [ -s "$move" ]; then
             read -r new old < "$move"
-            : > "$move"
             "${0%/*}/git" "$1" update-ref refs/heads/main "$new" "$old" < /dev/null || exit 99
+            : > "$move"
             break
         fi
     done
 fi
 exec "${0%/*}/git" "$@"
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#;
+        // Written by a child: a test forking here while this process had the file open for writing
+        // would make running it fail with ETXTBSY.
+        let wrote = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 700 "$0""#])
+            .arg(dir.join("racer"))
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(wrote.success());
         Racer(dir)
     }
     fn server(&self) -> Srv {
