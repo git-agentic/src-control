@@ -219,6 +219,10 @@ cargo run --bin sc -- ws fork --agents N [--name <n>] [--identity <key>] [--auth
                                               # --name opens a further named session in
                                               # .sc/ws-<n>/ beside the unnamed one (ADR-0056);
                                               # a name already open is refused
+cargo run --bin sc -- ws open <name> [--setup "<cmd>"] [--identity <key>] [--author <a>]  # find or create
+                                              # the one-workspace session <name>; stdout is only
+                                              # its path (cd "$(sc ws open <name>)"); --setup runs
+                                              # there via sh until it has succeeded once
 cargo run --bin sc -- doctor                   # inspect workspace locations and recovery sessions
 cargo run --bin sc -- ws relocate [--session <n>] # rebind existing local checkouts after a move/copy
 cargo run --bin sc -- ws list [--session <n>] # every open session's workspaces, changed/unchanged
