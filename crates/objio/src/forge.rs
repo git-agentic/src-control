@@ -329,6 +329,17 @@ mod tests {
         (bucket, files, asked)
     }
 
+    /// The feature needs curl 8.3 or newer, the rest of the workspace does not.
+    fn no_curl() -> bool {
+        let mut curl = Command::new("curl");
+        curl.args(["--disable", "--variable", "a=b", "--version"]);
+        let old = !curl.output().is_ok_and(|o| o.status.success());
+        if old {
+            eprintln!("curl 8.3 or newer not available; skipping");
+        }
+        old
+    }
+
     fn read(b: &ForgeBucket, key: &str) -> Option<Vec<u8>> {
         match b.get(key, None).unwrap() {
             Fetched::New { bytes, .. } => Some(bytes),
@@ -338,6 +349,9 @@ mod tests {
 
     #[test]
     fn only_files_that_never_change_are_downloaded_once() {
+        if no_curl() {
+            return;
+        }
         let (b, files, asked) = forge();
         let hash = blake3::hash(b"body").to_hex();
         let once = ["packs/H.pack", "packs/H.idx", "attest/H"].map(|k| k.replace('H', &hash));
