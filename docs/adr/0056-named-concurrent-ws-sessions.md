@@ -49,7 +49,9 @@ Reading the code turned up one fact that shapes the design. `Repo::open` takes t
 5. **Untracked files are not copied from the main checkout.** They often are plaintext secrets such as `.env`. Secrets belong in `sc secret` and reach a command through `sc ws run --with-secrets`.
 6. **Generated files must be ignored.** Harvest commits what `.scignore` does not hide, so `open` warns when a setup turned an unchanged workspace into a changed one.
 
-Tests: `crates/cli/tests/ws_sessions.rs` (`open_*`).
+7. **A program cannot change the directory of the shell that called it,** so `sc ws shell` prints a function for bash and zsh, `scgo <name>`, which opens the workspace and goes there. It completes the names of open sessions. The user loads it with `eval "$(sc ws shell)"`; `sc` never edits a shell startup file.
+
+Tests: `crates/cli/tests/ws_sessions.rs` (`open_*`, `shell_*`).
 
 ## Workspace refresh (built)
 

@@ -974,6 +974,10 @@ enum WsOp {
         #[arg(long)]
         author: Option<String>,
     },
+    /// Print a shell function for bash and zsh: `scgo NAME` opens a workspace
+    /// and goes there, with tab completion for open ones. Load it from
+    /// ~/.bashrc, or from ~/.zshrc after compinit: eval "$(sc ws shell)".
+    Shell,
     /// List the open sessions' workspaces (changed/unchanged vs base), or one
     /// session's with `--session`.
     List {
@@ -4076,6 +4080,11 @@ fn run_work(
 
 /// `sc ws`: durable agent-workspace session (fork/list/abandon/run).
 fn run_ws(op: WsOp) -> Result<()> {
+    // Loaded by shell startup files, so it must work outside a repository.
+    if let WsOp::Shell = op {
+        print!("{}", include_str!("ws_shell.sh"));
+        return Ok(());
+    }
     let repo = open_repo()?;
     match op {
         WsOp::Sandbox(args) => std::process::exit(sandbox::run(repo, args)?),
@@ -4160,6 +4169,7 @@ fn run_ws(op: WsOp) -> Result<()> {
             }
             println!("{}", opened.entry.dir.display());
         }
+        WsOp::Shell => unreachable!("handled above"),
         WsOp::List { session } => {
             let sessions = match session {
                 None => repo.ws_sessions()?,

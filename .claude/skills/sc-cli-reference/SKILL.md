@@ -223,6 +223,8 @@ cargo run --bin sc -- ws open <name> [--setup "<cmd>"] [--identity <key>] [--aut
                                               # the one-workspace session <name>; stdout is only
                                               # its path (cd "$(sc ws open <name>)"); --setup runs
                                               # there via sh until it has succeeded once
+eval "$(sc ws shell)"                         # bash/zsh function `scgo <name>`: open it and cd there,
+                                              # with tab completion of open session names
 cargo run --bin sc -- doctor                   # inspect workspace locations and recovery sessions
 cargo run --bin sc -- ws relocate [--session <n>] # rebind existing local checkouts after a move/copy
 cargo run --bin sc -- ws list [--session <n>] # every open session's workspaces, changed/unchanged

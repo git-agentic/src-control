@@ -202,7 +202,8 @@ across every phase.
   invocation order (first wins, a later conflict falls back); `sc ws run`
   releases the repo lock while its command runs, so other sessions stay usable.
   `sc ws open <name> [--setup <command>]` finds or creates a one-workspace
-  session and prints only its path.
+  session and prints only its path. `sc ws shell` prints a function for bash and
+  zsh, `scgo <name>`, that goes there.
   `sc ws refresh` (#215, ADR-0056) moves a live session onto a newer tip: each
   workspace's state (dirty files included) is committed to a throwaway candidate
   and replayed with the ADR-0049 engine; any conflict, running command, scanner

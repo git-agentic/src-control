@@ -900,7 +900,8 @@ usable while an agent runs. gc roots every open session's base snapshot.
 Open (ADR-0056). `sc ws open <name>` finds the named session's only workspace, or
 forks the session with one, and prints just its path. `--setup <command>` runs a
 command there like `sc ws run` does, until it has succeeded once (its hash is kept
-in `<session root>/setup-<i>`).
+in `<session root>/setup-<i>`). `sc ws shell` prints a bash and zsh function, `scgo
+<name>`, that goes to the opened workspace.
 
 Refresh (ADR-0056). `sc ws refresh` moves a session onto the checked-out
 branch's tip (or `--onto <branch>`). Each live workspace's checkout is committed

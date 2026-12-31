@@ -214,6 +214,9 @@ cd "$(sc ws open login-fix --setup "npm ci")"   # setup runs until it has succee
 sc ws list                                      # what is open, and what changed
 ```
 
+With `eval "$(sc ws shell)"` in `~/.bashrc` or `~/.zshrc`, `scgo login-fix` does the same and completes the
+names of open workspaces with Tab. In zsh, put it after `compinit`, which completion needs.
+
 Back in the main checkout, on the branch you started from, `sc ws harvest --session login-fix` merges the result.
 List generated folders such as `node_modules` in `.scignore`, because harvest commits everything else.
 
