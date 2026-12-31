@@ -493,3 +493,49 @@ fn open_runs_setup_until_it_succeeds_once() {
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// `scgo` from `sc ws shell` changes the directory only when the open worked, and completes names.
+#[cfg(unix)]
+#[test]
+fn shell_function_goes_to_the_workspace_and_completes_names() {
+    let root = setup("shell");
+    let bin = Path::new(SC).parent().unwrap().display();
+    let checks = "set -e; eval \"$(sc ws shell)\"; scgo one; pwd; scgo two; pwd; here=$PWD
+        if scgo ../up; then exit 9; fi; [ \"$PWD\" = \"$here\" ]
+        scgo two --setup 'echo tool --help > asked'; [ -e asked ]
+        if (sc() { echo /gone; }; command() { \"$@\"; }; scgo two) 2>/dev/null; then exit 8; fi
+        scgo --help | grep -q Usage; _scgo_names | sort | tr '\\n' ' '";
+    // A name is data: completing one that looks like a command does not run it.
+    let complete = "COMP_WORDS=(scgo o); COMP_CWORD=1; _scgo; echo \"${COMPREPLY[*]}\"
+        _scgo_names() { echo 'o$(touch${IFS}ran)'; }; _scgo; echo \"${COMPREPLY[*]}\"
+        [ ! -e ran ]";
+    let mut ran = 0;
+    for (shell, args, script) in [
+        (
+            "bash",
+            &["--norc", "-c"][..],
+            format!("{checks}; {complete}"),
+        ),
+        ("zsh", &["-f", "-c"][..], format!("{checks}; echo one")),
+    ] {
+        let out = Command::new(shell)
+            .args(args)
+            .arg(format!("PATH='{bin}':$PATH; {script}"))
+            .current_dir(&root)
+            .output();
+        let Ok(out) = out else {
+            eprintln!("{shell} not installed; skipping");
+            continue;
+        };
+        ran += 1;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{shell}: {text}{err}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with(".sc/ws-one/1"), "{shell}: {text}");
+        assert!(lines[1].ends_with(".sc/ws-two/1"), "{shell}: {text}");
+        assert_eq!(lines[2], "one two one", "{shell}: {text}");
+    }
+    assert!(ran > 0, "neither bash nor zsh is installed");
+    std::fs::remove_dir_all(&root).unwrap();
+}
