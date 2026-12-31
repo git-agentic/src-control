@@ -35,8 +35,9 @@ pub fn forge_api(repo: &str) -> Result<String> {
 }
 
 /// Files this connection already downloaded, so that one command does not fetch them again.
-/// Callers still decode and verify the bytes on every use. Only files named by a hash are kept:
-/// the manifest changes, and a restored forge can reuse the number of a log entry or checkpoint.
+/// Callers still decode and verify the bytes on every use. Only files named by a hash, and an index
+/// named by its pack, are kept: the manifest changes, and a restored forge can reuse the number of a
+/// log entry or checkpoint.
 #[derive(Default)]
 struct Kept {
     files: HashMap<String, (Vec<u8>, String)>,
@@ -44,7 +45,7 @@ struct Kept {
 }
 
 impl Kept {
-    /// All kept files together. What does not fit is downloaded again.
+    /// All kept files together, names included. What does not fit is downloaded again.
     const TOTAL: usize = 64 << 20;
     /// One file, so a large pack does not take the room of many small ones.
     const EACH: usize = 4 << 20;
@@ -58,13 +59,24 @@ impl Kept {
             Some(("attest", name)) => name == tag,
             _ => false,
         };
+        let size = Self::size(key, bytes, tag);
         if named_by_hash
             && bytes.len() <= Self::EACH
-            && self.bytes + bytes.len() <= Self::TOTAL
+            && self.bytes + size <= Self::TOTAL
             && !self.files.contains_key(key)
         {
-            self.bytes += bytes.len();
+            self.bytes += size;
             self.files.insert(key.into(), (bytes.into(), tag.into()));
+        }
+    }
+
+    fn size(key: &str, bytes: &[u8], tag: &str) -> usize {
+        key.len() + bytes.len() + tag.len()
+    }
+
+    fn forget(&mut self, key: &str) {
+        if let Some((bytes, tag)) = self.files.remove(key) {
+            self.bytes -= Self::size(key, &bytes, &tag);
         }
     }
 }
@@ -180,6 +192,7 @@ impl ForgeBucket {
                 if Some(tag.as_str()) == cached {
                     Ok(Fetched::Unchanged)
                 } else {
+                    self.kept.borrow_mut().keep(key, &bytes, &tag);
                     Ok(Fetched::New { bytes, tag })
                 }
             }
@@ -208,11 +221,7 @@ impl Bucket for ForgeBucket {
                 });
             }
         }
-        let got = self.download(key, cached)?;
-        if let Fetched::New { bytes, tag } = &got {
-            self.kept.borrow_mut().keep(key, bytes, tag);
-        }
-        Ok(got)
+        self.download(key, cached)
     }
 
     fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool> {
@@ -228,6 +237,8 @@ impl Bucket for ForgeBucket {
         if bytes.len() > LIMIT {
             return Err(Error::TooLarge);
         }
+        // Whoever loses a write compares with what the forge holds now, not with an earlier copy.
+        self.kept.borrow_mut().forget(key);
         match self.request(key, Some(bytes), expected)?.0 {
             201 => Ok(Some(blake3::hash(bytes).to_hex().to_string())),
             412 => Ok(None),
@@ -326,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn only_files_named_by_a_hash_are_downloaded_once() {
+    fn only_files_that_never_change_are_downloaded_once() {
         let (b, files, asked) = forge();
         let hash = blake3::hash(b"body").to_hex();
         let once = ["packs/H.pack", "packs/H.idx", "attest/H"].map(|k| k.replace('H', &hash));
@@ -352,6 +363,12 @@ mod tests {
             let times = asked.lock().unwrap().iter().filter(|k| *k == key).count();
             assert_eq!(times, if kept { 2 } else { 3 }, "{key}");
         }
+        // After a write of its own, a client reads the file again.
+        assert!(
+            b.put_if_tag(&once[2], b"body", None).is_err(),
+            "no PUT here"
+        );
+        assert_eq!(read(&b, &once[2]).unwrap(), b"other");
         // The last look before a commit must see that a pack is gone.
         assert!(b.exists(&once[0]).unwrap());
         files.lock().unwrap().clear();
@@ -364,10 +381,16 @@ mod tests {
         let idx = |i: usize| format!("packs/{i:064}.idx");
         kept.keep(&idx(0), &vec![0; Kept::EACH + 1], "");
         assert!(kept.files.is_empty());
+        // Names count too, or many empty files would not.
+        let file = vec![0; Kept::EACH - idx(0).len()];
         let full = Kept::TOTAL / Kept::EACH;
         for i in 0..=full {
-            kept.keep(&idx(i), &vec![0; Kept::EACH], "");
+            kept.keep(&idx(i), &file, "");
         }
         assert_eq!((kept.files.len(), kept.bytes), (full, Kept::TOTAL));
+        kept.forget(&idx(0));
+        kept.forget(&idx(0));
+        let one_less = Kept::TOTAL - Kept::EACH;
+        assert_eq!((kept.files.len(), kept.bytes), (full - 1, one_less));
     }
 }
