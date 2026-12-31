@@ -24,5 +24,5 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 python3 -I "$here/run.py" check --base-url "http://127.0.0.1:$port" --admin-token "$token" \
-  --fixtures "$here/fixtures/1.22.6" --departures "$here/departures.json" --pending "$here/slice-pending.json" \
+  --fixtures "$here/fixtures/1.22.6" --departures "$here/departures.json" --pending "$here/slice-pending.json" --no-lag \
   --only A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y "$@" || { echo "--- server log"; cat "$data/serve.log"; exit 1; }

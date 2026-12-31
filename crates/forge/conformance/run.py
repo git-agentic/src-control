@@ -549,6 +549,7 @@ class Ctx:
         self.base_ready = False
         self.first_read = None
         self.strict_first_read = False
+        self.no_lag = False  # check mode only: the server finishes its work before it answers
         self.include_web = False
         self.web_skipped = 0
         r = self.call("GET", "/user", rec=False)
@@ -703,7 +704,7 @@ class Ctx:
                 break
             time.sleep(1)
         unsettled, first_differs = False, None
-        if settle_keys and r.status == 200 and r.is_json:
+        if settle_keys and not self.no_lag and r.status == 200 and r.is_json:
             # Gitea updates some repo fields (empty, default_branch) asynchronously after a push: record the
             # value that is stable on 8 consecutive reads (4 s, <= 25 s); the first read is left in `first_read`
             def proj(x):
@@ -1083,6 +1084,7 @@ def cmd_run(a):
     deps = load_departures(a.departures, ids) if getattr(a, "departures", None) else []
     c = Ctx(a.base_url, a.admin_token, a.cmd)
     c.strict_first_read = getattr(a, "strict_first_read", False)
+    c.no_lag = getattr(a, "no_lag", False)
     c.include_web = getattr(a, "include_web", False)
     c.verbose = a.verbose
     t0 = time.time()
@@ -1270,6 +1272,8 @@ def main():
                            help="also run the exchanges tagged `web` (Gitea web UI routes); skipped by default")
             p.add_argument("--strict-first-read", action="store_true",
                            help="fail when the first read of an async repo field differs from the settled value")
+            p.add_argument("--no-lag", action="store_true",
+                           help="never wait for background work: the first answer has to be the final one")
     p = sub.add_parser("diff")
     p.add_argument("a")
     p.add_argument("b")
@@ -1528,12 +1532,18 @@ def get_pr(c, repo, n, rec=False, **kw):
     return c.call("GET", f"/repos/acme/{repo}/pulls/{n}", rec=rec, expect=None if rec else 200, **kw).json
 
 
-def wait_for(fn, timeout=10.0, step=0.25):
-    """Poll fn() until truthy. Returns (value, seconds)."""
+def pause(c, seconds):
+    """Give Gitea time for background work that no answer shows."""
+    if not c.no_lag:
+        time.sleep(seconds)
+
+
+def wait_for(c, fn, timeout=10.0, step=0.25):
+    """Poll fn() until truthy, or ask once with --no-lag. Returns (value, seconds)."""
     t0 = time.time()
     while True:
         v = fn()
-        if v or time.time() - t0 > timeout:
+        if v or c.no_lag or time.time() - t0 > timeout:
             return v, time.time() - t0
         time.sleep(step)
 
@@ -1542,6 +1552,8 @@ def settled(c, repo, n, timeout=40, pre=3.0):
     """Wait until Gitea has finished (re)checking a PR. The API shows `mergeable: true` before the check
     starts, so probe the merge endpoint with a bogus head_commit_id (never merges) until it stops saying
     "Please try again later" twice in a row."""
+    if c.no_lag:
+        return True
     time.sleep(pre)
     t0, good = time.time(), 0
     while time.time() - t0 < timeout:
@@ -1630,7 +1642,7 @@ def sc_pulls(c):
     new_sha = c.push_branch("prs", "f1", {"f1b.txt": "more\n"}, base="origin/f1")
     imm = get_pr(c, "prs", n1)["head"]["sha"]
     c.note("head_sha_updated_immediately", imm == new_sha, strict=False)
-    ok, dt = wait_for(lambda: get_pr(c, "prs", n1)["head"]["sha"] == new_sha)
+    ok, dt = wait_for(c, lambda: get_pr(c, "prs", n1)["head"]["sha"] == new_sha)
     c.note("head_sha_updated_within_10s", bool(ok))
     final = c.call("GET", R + f"/pulls/{n1}", as_=A, volatile=["mergeable"])
     c.note("head_sha_changed_after_push", final.json["head"]["sha"] != old)
@@ -1676,7 +1688,7 @@ def sc_merge(c):
 
     def settle_merged(n, label):
         first = get_pr(c, "merges", n)
-        final, dt = wait_for(lambda: get_pr(c, "merges", n)["merged"] and get_pr(c, "merges", n))
+        final, dt = wait_for(c, lambda: get_pr(c, "merges", n)["merged"] and get_pr(c, "merges", n))
         c.note(f"{label}_merged_immediately_after_merge_call", first["merged"], strict=False)
         c.note(f"{label}_merged_within_10s", bool(final))
         c.note(f"{label}_seconds_to_merged", round(dt), strict=False)
@@ -1723,7 +1735,7 @@ def sc_merge(c):
     # 4. head already an ancestor of base (empty merge)
     n4, s4 = mkpr(c, "merges", "m4", {"m4.txt": "4\n"})
     c.git(["push", "-q", "origin", f"{s4}:refs/heads/main"], cwd=c.wc("merges"), rec=False)
-    time.sleep(6)
+    pause(c, 6)
     getpr(n4)
     merge(n4, {"Do": "merge"}, no_retry=True)
     getpr(n4)
@@ -1735,7 +1747,7 @@ def sc_merge(c):
     na, _ = mkpr(c, "merges", "cf1", {"conflict.txt": "one\n"})
     nc, _ = mkpr(c, "merges", "cf2", {"conflict.txt": "two\n"})
     merge(na, {"Do": "merge"})
-    time.sleep(8)
+    pause(c, 8)
     # settled conflict state: poll until 8 equal reads, then `mergeable` is compared by value (false)
     cf = c.call("GET", R + f"/pulls/{nc}", as_=A, settle_keys=["mergeable"], strict_keys=["mergeable"])
     if c.mode == "record" and cf.json.get("mergeable") is not False:
@@ -1771,7 +1783,7 @@ def sc_merge(c):
     c.note("ff_only_parent_count", parents(c, "merges", fin["merge_commit_sha"]) if fin.get("merge_commit_sha") else -1)
     nf2, _ = mkpr(c, "merges", "ffo2", {"ffo2.txt": "a\n"})
     advance_main(c, "merges", "adv3")
-    time.sleep(6)
+    pause(c, 6)
     merge(nf2, {"Do": "fast-forward-only"}, no_retry=True)
     getpr(nf2)
     c.call("PATCH", R + f"/pulls/{nf2}", {"state": "closed"}, as_=A, rec=False)
@@ -2087,7 +2099,7 @@ def sc_pr_lifecycle(c):
     n1, s1 = mkpr(c, "life", "l1", {"l1.txt": "1\n"})
     c.call("GET", R + f"/pulls/{n1}", as_=A)
     s1b = c.push_branch("life", "l1", {"l1-other.txt": "rewritten\n"}, base="origin/main", msg="rewritten")
-    ok, _ = wait_for(lambda: get_pr(c, "life", n1)["head"]["sha"] == s1b)
+    ok, _ = wait_for(c, lambda: get_pr(c, "life", n1)["head"]["sha"] == s1b)
     c.note("force_push_head_sha_follows", bool(ok))
     c.call("GET", R + f"/pulls/{n1}", as_=A)
     c.call("GET", R + "/pulls?state=open&limit=50", as_=A)
@@ -2095,7 +2107,7 @@ def sc_pr_lifecycle(c):
     # 2. delete the head branch while the PR is open
     n2, s2 = mkpr(c, "life", "l2", {"l2.txt": "2\n"})
     c.call("DELETE", R + "/branches/l2")
-    time.sleep(1)
+    pause(c, 1)
     c.call("GET", R + f"/pulls/{n2}", as_=A)
     c.call("GET", R + "/pulls?state=open&limit=50", as_=A)
     c.call("POST", R + f"/pulls/{n2}/merge", {"Do": "merge"}, as_=A)
@@ -2107,9 +2119,9 @@ def sc_pr_lifecycle(c):
     # 3. merge, then recreate the head branch at a new commit
     n3, s3 = mkpr(c, "life", "l3", {"l3.txt": "3\n"})
     c.call("POST", R + f"/pulls/{n3}/merge", {"Do": "merge"}, as_=A)
-    wait_for(lambda: get_pr(c, "life", n3)["merged"])
+    wait_for(c, lambda: get_pr(c, "life", n3)["merged"])
     s3b = c.push_branch("life", "l3", {"l3-new.txt": "again\n"}, base="origin/main", msg="reborn l3")
-    time.sleep(2)
+    pause(c, 2)
     j = c.call("GET", R + f"/pulls/{n3}", as_=A)
     c.note("merged_pr_head_sha_frozen", j.json["head"]["sha"] == s3)
     c.note("merged_pr_head_sha_follows_new_branch", j.json["head"]["sha"] == s3b)
@@ -2117,7 +2129,7 @@ def sc_pr_lifecycle(c):
     n4, _ = mkpr(c, "life", "l4", {"l4.txt": "4\n"})
     c.call("PATCH", R + f"/pulls/{n4}", {"state": "closed"}, as_=A)
     c.call("DELETE", R + "/branches/l4")
-    time.sleep(1)
+    pause(c, 1)
     c.call("GET", R + f"/pulls/{n4}", as_=A)
     c.call("PATCH", R + f"/pulls/{n4}", {"state": "open"}, as_=A)
     # 1.26 answers "open" and then sometimes reverts the PR to "closed" (head branch missing): racy, state not compared
@@ -2125,7 +2137,7 @@ def sc_pr_lifecycle(c):
     # 5. head commit pushed straight into base
     n5, s5 = mkpr(c, "life", "l5", {"l5.txt": "5\n"})
     c.git(["push", "-q", "origin", f"{s5}:refs/heads/main"], cwd=wcp, rec=False)
-    ok, dt = wait_for(lambda: get_pr(c, "life", n5)["merged"], timeout=15)
+    ok, dt = wait_for(c, lambda: get_pr(c, "life", n5)["merged"], timeout=15)
     c.note("direct_push_marks_pr_merged", bool(ok))
     c.note("direct_push_seconds_to_detect", round(dt), strict=False)
     c.call("GET", R + f"/pulls/{n5}", as_=A)
@@ -2186,7 +2198,7 @@ def sc_bypass(c):
                                                "new_branch": "q-api"}, as_="bot")
     n1, _ = mkpr(c, "bypass", "q1", {"q1.txt": "1\n"})
     c.call("POST", R + f"/pulls/{n1}/merge", {"Do": "merge"}, as_="bot-scoped")
-    wait_for(lambda: get_pr(c, "bypass", n1)["merged"])
+    wait_for(c, lambda: get_pr(c, "bypass", n1)["merged"])
     # force-push on an unprotected branch
     p = c.wc("bypass", "bot")
     c.git(["fetch", "-q", "origin"], cwd=p, rec=False)
@@ -2289,7 +2301,7 @@ def sc_outcomes(c):
         r = c.call("POST", R + "/pulls", {"title": title, "head": head, "base": "main"}, as_=A, volatile=["mergeable"])
         if r.status == 201:
             n = r.json["number"]
-            time.sleep(6)
+            pause(c, 6)
             getpr(n)
             m = c.call("POST", R + f"/pulls/{n}/merge", {"Do": "merge"}, as_=A, no_retry=True,
                        volatile=["$text"])  # 1.26 sends a truncated JSON body here, sometimes empty
@@ -2311,7 +2323,7 @@ def sc_outcomes(c):
     n1, _ = mkpr(c, "outcomes", "ok1", {"ok1.txt": "1\n"}, more=[{"ok1b.txt": "2\n"}])
     getpr(n1)
     c.call("POST", R + f"/pulls/{n1}/merge", {"Do": "merge"}, as_=A)
-    wait_for(lambda: get_pr(c, "outcomes", n1)["merged"])
+    wait_for(c, lambda: get_pr(c, "outcomes", n1)["merged"])
     getpr(n1)
     c.call("POST", R + f"/pulls/{n1}/merge", {"Do": "merge"}, as_=A)
     c.push_branch("outcomes", "cbase", {"cf.txt": "base\n"})
@@ -2319,7 +2331,7 @@ def sc_outcomes(c):
     na, _ = mkpr(c, "outcomes", "cfa", {"cf.txt": "a\n"})
     nb, _ = mkpr(c, "outcomes", "cfb", {"cf.txt": "b\n"})
     c.call("POST", R + f"/pulls/{na}/merge", {"Do": "merge"}, as_=A)
-    time.sleep(8)
+    pause(c, 8)
     cf = c.call("GET", R + f"/pulls/{nb}", as_=A, settle_keys=["mergeable"], strict_keys=["mergeable"])
     if c.mode == "record" and cf.json.get("mergeable") is not False:
         raise SetupError(f"the conflicting PR settled as mergeable={cf.json.get('mergeable')!r}")
@@ -2353,7 +2365,7 @@ def sc_check_edges(c):
     merge(n1)  # wrong context
     post(h1, "skipped", "ci/test")
     merge(n1)  # `skipped` on the required context
-    wait_for(lambda: get_pr(c, "checks", n1)["merged"])
+    wait_for(c, lambda: get_pr(c, "checks", n1)["merged"])
     c.call("GET", R + f"/pulls/{n1}", as_=A, volatile=["mergeable"])
     n3, h3 = mkpr(c, "checks", "u3", {"u3.txt": "3\n"})
     post(h3, "success", "ci/test")
@@ -2362,7 +2374,7 @@ def sc_check_edges(c):
     n2, h2 = mkpr(c, "checks", "u2", {"u2.txt": "2\n"})
     post(h2, "success", "ci/test")
     h2b = c.push_branch("checks", "u2", {"u2b.txt": "b\n"}, base="origin/u2")
-    wait_for(lambda: get_pr(c, "checks", n2)["head"]["sha"] == h2b)
+    wait_for(c, lambda: get_pr(c, "checks", n2)["head"]["sha"] == h2b)
     merge(n2)
     post(h2b, "success", "ci/test")
     merge(n2)
