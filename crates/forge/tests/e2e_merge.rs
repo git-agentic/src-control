@@ -304,6 +304,19 @@ fn required_checks_are_read_at_merge_time_and_a_merge_ignores_enable_push() {
         &format!("/statuses/{head}"),
         Some(json!({"state": "skipped", "context": "ci/test"})),
     );
+    // One green check does not stand in for another the rule names.
+    let require = |contexts: Value| {
+        let body = json!({ "status_check_contexts": contexts });
+        let r = w.api("PATCH", "/branch_protections/main", Some(body));
+        assert_eq!(r.status, 200, "{}", r.msg());
+    };
+    for both in [["ci/lint", "ci/test"], ["ci/test", "ci/lint"]] {
+        require(json!(both));
+        refused(&w);
+    }
+    let lint = json!({"state": "success", "context": "ci/lint"});
+    let r = w.api("POST", &format!("/statuses/{head}"), Some(lint));
+    assert_eq!(r.status, 201);
     let r = w.merge(n, json!({"Do": "merge"}));
     assert_eq!(
         r.status,
@@ -982,6 +995,7 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
     let fail = with(&ra, json!({"issued": 103, "state": "failure"}));
     assert_eq!(post(&fail), 201);
     assert_eq!(post(&pass), 409);
+    assert_eq!(post(&with(&pass, json!({"issued": 103}))), 409);
     let status = json!({"state": "success", "context": "ci"});
     let r = w.api("POST", &format!("/statuses/{a}"), Some(status));
     assert_eq!(r.status, 201);
@@ -1032,8 +1046,9 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
     w.no_leftovers();
 }
 
-/// The git a server runs, which can move `main` at the one moment that matters: the gate has
-/// passed and the merge's ref transaction is about to start. Each armed move happens once.
+/// The git a server runs, which can move a branch at the one moment that matters: the gate has
+/// passed and the merge's ref transaction is about to start. Each armed move happens once. It can
+/// also fail every question about ancestry.
 struct Racer(std::path::PathBuf);
 
 impl Racer {
@@ -1052,12 +1067,15 @@ impl Racer {
 if [ "$2 $3" = "update-ref --stdin" ]; then
     for move in "$0.1" "$0.2"; do
         if [ -s "$move" ]; then
-            read -r new old < "$move"
-            "${0%/*}/git" "$1" update-ref refs/heads/main "$new" "$old" < /dev/null || exit 99
+            read -r branch new old < "$move"
+            "${0%/*}/git" "$1" update-ref "refs/heads/$branch" "$new" "$old" < /dev/null || exit 99
             : > "$move"
             break
         fi
     done
+fi
+if [ "$2 $3" = "merge-base --is-ancestor" ] && [ -e "$0.no-ancestry" ]; then
+    exit 128
 fi
 exec "${0%/*}/git" "$@"
 "#;
@@ -1079,11 +1097,11 @@ exec "${0%/*}/git" "$@"
         };
         Srv::start_full(Default::default(), None, None, None, extra)
     }
-    /// Merge `n` while `main` makes `moves` (new, old), one per attempt to publish.
-    fn merge(&self, w: &W, n: i64, moves: &[(&str, &str)]) -> Resp {
+    /// Merge `n` while `branch` makes `moves` (new, old), one per attempt to publish.
+    fn merge(&self, w: &W, n: i64, branch: &str, moves: &[(&str, &str)]) -> Resp {
         let file = |i: usize| self.0.join(format!("racer.{}", i + 1));
         for (i, (new, old)) in moves.iter().enumerate() {
-            std::fs::write(file(i), format!("{new} {old}\n")).unwrap();
+            std::fs::write(file(i), format!("{branch} {new} {old}\n")).unwrap();
         }
         let r = w.merge(n, json!({"Do": "merge"}));
         for i in 0..moves.len() {
@@ -1122,7 +1140,7 @@ fn a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree() {
     // the old tree over the new commit nor take the pass for the tree it builds next.
     let refused = |why: &str| {
         assert_eq!(w.tip("main"), old);
-        let r = racer.merge(&w, n, &[(&new, &old)]);
+        let r = racer.merge(&w, n, "main", &[(&new, &old)]);
         assert_ne!(r.status, 200, "merged, but wanted {why:?}");
         assert_eq!(r.status, 405, "{}", r.msg());
         assert!(r.msg().contains(why), "wanted {why:?}, got {}", r.msg());
@@ -1168,7 +1186,7 @@ fn a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree() {
         w.no_leftovers();
     };
     // Forward and back within one merge: what lands is the tree signed for the base it lands on.
-    let r = racer.merge(&w, n, &[(&new, &old), (&old, &new)]);
+    let r = racer.merge(&w, n, "main", &[(&new, &old), (&old, &new)]);
     assert_eq!(r.status, 200, "{}", r.msg());
     landed(&old, &on_old);
 
@@ -1176,7 +1194,43 @@ fn a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree() {
     let merged = w.tip("main");
     w.git(&["update-ref", "refs/heads/main", &old, &merged]);
     let n = w.open("a", "main");
-    let r = racer.merge(&w, n, &[(&new, &old)]);
+    let r = racer.merge(&w, n, "main", &[(&new, &old)]);
     assert_eq!(r.status, 200, "{}", r.msg());
     landed(&new, &on_new);
+}
+
+#[test]
+fn a_head_that_moves_during_a_merge_does_not_land_its_old_commit() {
+    let racer = Racer::new();
+    let w = with_server(racer.server());
+    let old = w.commit("a", "a.txt", "a\n", Some("main"));
+    let n = w.open("a", "main");
+    let new = w.commit("later", "later.txt", "later\n", Some("a"));
+    let before = w.tip("main");
+    let r = racer.merge(&w, n, "a", &[(&new, &old)]);
+    assert_ne!(r.status, 200, "merged a commit the branch had left");
+    assert_eq!((r.status, r.msg().as_str()), (409, "head out of date"));
+    assert_eq!(w.tip("main"), before);
+    w.no_leftovers();
+    let r = w.merge(n, json!({"Do": "merge"}));
+    assert_eq!(r.status, 200, "{}", r.msg());
+    let parents = w.git(&["log", "-1", "--format=%P", "main"]);
+    assert_eq!(parents, format!("{before} {new}"));
+}
+
+#[test]
+fn the_outdated_branch_rule_refuses_when_git_cannot_answer() {
+    let racer = Racer::new();
+    let w = with_server(racer.server());
+    w.commit("a", "a.txt", "a\n", Some("main"));
+    let n = w.open("a", "main");
+    let rule = json!({"branch_name": "main", "block_on_outdated_branch": true});
+    let r = w.api("POST", "/branch_protections", Some(rule));
+    assert_eq!(r.status, 201, "{}", r.msg());
+    let broken = racer.0.join("racer.no-ancestry");
+    std::fs::write(&broken, "").unwrap();
+    w.refused(n, "The head branch is behind the base branch");
+    std::fs::remove_file(&broken).unwrap();
+    let r = w.merge(n, json!({"Do": "merge"}));
+    assert_eq!(r.status, 200, "{}", r.msg());
 }
