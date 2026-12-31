@@ -233,14 +233,7 @@ impl Git {
 
     /// Run git as described by `spec`.
     pub fn run(&self, spec: &Spec) -> Result<Out, GitError> {
-        let mut tries = 0;
-        loop {
-            let out = self.run_program(self.bin.as_os_str(), spec)?;
-            tries += 1;
-            if tries == OBJECT_WRITE_TRIES || !lost_object_dir(&out) {
-                return Ok(out);
-            }
-        }
+        self.run_program(self.bin.as_os_str(), spec)
     }
 
     fn run_program(&self, program: &OsStr, spec: &Spec) -> Result<Out, GitError> {
@@ -248,6 +241,19 @@ impl Git {
             .gate
             .acquire_timeout(self.admission)
             .ok_or(GitError::Busy)?;
+        // One slot and one deadline for all tries: callers hold locks while they wait.
+        let deadline = Instant::now() + spec.timeout.unwrap_or(self.timeout);
+        let mut tries = 0;
+        loop {
+            let out = self.run_once(program, spec, deadline)?;
+            tries += 1;
+            if tries == OBJECT_WRITE_TRIES || !lost_object_dir(&out) {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn run_once(&self, program: &OsStr, spec: &Spec, deadline: Instant) -> Result<Out, GitError> {
         if spec.cancel.is_some_and(Cancel::is_set) {
             return Err(GitError::Cancelled);
         }
@@ -316,7 +322,6 @@ impl Git {
         // Detect the leader's exit without reaping it (`waitid` with WNOWAIT): while the leader is
         // an unreaped zombie its pid, and so the process-group id, cannot be reused, so the group
         // signal below can never reach an unrelated group. Reap only after signalling.
-        let deadline = Instant::now() + spec.timeout.unwrap_or(self.timeout);
         let outcome = loop {
             match exited_unreaped(pgid) {
                 Ok(true) => break None,
@@ -688,33 +693,40 @@ mod tests {
 
     #[test]
     fn a_write_that_lost_its_object_directory_is_tried_again_and_other_failures_are_not() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tmp("lost-dir");
-        let (bin, log) = (d.join("fake-git"), d.join("runs"));
-        let run = |fail_first: usize, message: &str| {
+        let (g, d) = git("lost-dir");
+        let log = d.join("runs");
+        // Fails the first `failures` times with `message`, each time after `sleep` seconds.
+        let run = |failures: usize, message: &str, sleep: u32, timeout: u64| {
             let _ = std::fs::remove_file(&log);
             let script = format!(
-                "#!/bin/sh\necho run >> '{0}'\n[ $(grep -c run '{0}') -gt {fail_first} ] && cat && exit 0\n\
-                 echo 'error: {message}' >&2\nexit 128\n",
+                "echo run >> '{0}'; sleep {sleep}; [ $(grep -c run '{0}') -gt {failures} ] && exec cat; \
+                 echo 'error: {message}' >&2; exit 128",
                 log.display()
             );
-            std::fs::write(&bin, script).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let out = Git::new(&d, bin.clone(), 4)
-                .unwrap()
-                .run(&Spec {
+            let out = g.run_program(
+                OsStr::new("/bin/sh"),
+                &Spec {
+                    args: &["-c", &script],
                     stdin: Some(b"content"),
+                    timeout: Some(Duration::from_secs(timeout)),
                     ..Default::default()
-                })
-                .unwrap();
+                },
+            );
             let runs = std::fs::read_to_string(&log).unwrap().lines().count();
-            (out.ok(), out.text(), runs)
+            (out.map(|o| (o.ok(), o.text())), runs)
         };
         let lost = "unable to create temporary file: No such file or directory";
-        assert_eq!(run(2, lost), (true, "content".into(), 3));
-        assert_eq!(run(99, lost), (false, String::new(), OBJECT_WRITE_TRIES));
+        let (out, runs) = run(2, lost, 0, 60);
+        assert_eq!((out.unwrap(), runs), ((true, "content".into()), 3));
+        let (out, runs) = run(99, lost, 0, 60);
+        assert_eq!((out.unwrap().0, runs), (false, OBJECT_WRITE_TRIES));
         let full = "unable to create temporary file: No space left on device";
-        assert_eq!(run(99, full), (false, String::new(), 1));
+        let (out, runs) = run(99, full, 0, 60);
+        assert_eq!((out.unwrap().0, runs), (false, 1));
+        // All tries share one deadline: five of two seconds do not fit in three.
+        let (out, runs) = run(99, lost, 2, 3);
+        assert!(matches!(out, Err(GitError::Timeout { .. })), "{out:?}");
+        assert!(runs < OBJECT_WRITE_TRIES, "{runs}");
         let _ = std::fs::remove_dir_all(d);
     }
 
