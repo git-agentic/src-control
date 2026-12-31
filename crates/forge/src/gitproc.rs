@@ -21,6 +21,18 @@ use std::time::{Duration, Instant};
 /// Oldest `git` the server supports (`merge-tree --write-tree` needs 2.38; the spec pins 2.40).
 pub const MIN_GIT: (u32, u32) = (2, 40);
 
+/// How often a command runs when [`lost_object_dir`] stops it.
+const OBJECT_WRITE_TRIES: usize = 5;
+
+/// Whether git stopped because maintenance removed the empty `objects/xx` it was about to write in.
+/// Git creates a missing one itself, but gives up when it disappears again before the file exists.
+/// Nothing was published, and writing the same object again gives the same object.
+fn lost_object_dir(out: &Out) -> bool {
+    !out.ok()
+        && String::from_utf8_lossy(&out.stderr)
+            .contains("unable to create temporary file: No such file or directory")
+}
+
 /// Why a git spawn failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -221,7 +233,14 @@ impl Git {
 
     /// Run git as described by `spec`.
     pub fn run(&self, spec: &Spec) -> Result<Out, GitError> {
-        self.run_program(self.bin.as_os_str(), spec)
+        let mut tries = 0;
+        loop {
+            let out = self.run_program(self.bin.as_os_str(), spec)?;
+            tries += 1;
+            if tries == OBJECT_WRITE_TRIES || !lost_object_dir(&out) {
+                return Ok(out);
+            }
+        }
     }
 
     fn run_program(&self, program: &OsStr, spec: &Spec) -> Result<Out, GitError> {
@@ -664,6 +683,38 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out.text(), "ce013625030ba8dba906f756967f9e9ca394464a");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_write_that_lost_its_object_directory_is_tried_again_and_other_failures_are_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("lost-dir");
+        let (bin, log) = (d.join("fake-git"), d.join("runs"));
+        let run = |fail_first: usize, message: &str| {
+            let _ = std::fs::remove_file(&log);
+            let script = format!(
+                "#!/bin/sh\necho run >> '{0}'\n[ $(grep -c run '{0}') -gt {fail_first} ] && cat && exit 0\n\
+                 echo 'error: {message}' >&2\nexit 128\n",
+                log.display()
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = Git::new(&d, bin.clone(), 4)
+                .unwrap()
+                .run(&Spec {
+                    stdin: Some(b"content"),
+                    ..Default::default()
+                })
+                .unwrap();
+            let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+            (out.ok(), out.text(), runs)
+        };
+        let lost = "unable to create temporary file: No such file or directory";
+        assert_eq!(run(2, lost), (true, "content".into(), 3));
+        assert_eq!(run(99, lost), (false, String::new(), OBJECT_WRITE_TRIES));
+        let full = "unable to create temporary file: No space left on device";
+        assert_eq!(run(99, full), (false, String::new(), 1));
         let _ = std::fs::remove_dir_all(d);
     }
 
