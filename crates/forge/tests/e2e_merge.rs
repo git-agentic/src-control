@@ -310,9 +310,13 @@ fn required_checks_are_read_at_merge_time_and_a_merge_ignores_enable_push() {
         let r = w.api("PATCH", "/branch_protections/main", Some(body));
         assert_eq!(r.status, 200, "{}", r.msg());
     };
-    require(json!(["ci/test", "ci/lint"]));
-    refused(&w);
-    require(json!(["ci/test"]));
+    for both in [["ci/lint", "ci/test"], ["ci/test", "ci/lint"]] {
+        require(json!(both));
+        refused(&w);
+    }
+    let lint = json!({"state": "success", "context": "ci/lint"});
+    let r = w.api("POST", &format!("/statuses/{head}"), Some(lint));
+    assert_eq!(r.status, 201);
     let r = w.merge(n, json!({"Do": "merge"}));
     assert_eq!(
         r.status,
