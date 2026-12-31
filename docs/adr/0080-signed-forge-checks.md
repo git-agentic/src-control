@@ -163,6 +163,14 @@ Acceptance tests, each differing from a passing case in one thing:
   `a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree`. The last
   one moves the base after the gate has passed and before the ref transaction, with
   and without `block_on_outdated_branch`.
+- A model of one merge request in `crates/forge/tests/common/merge_model.rs`. It tries every
+  order of base and head moves, signed results, replays and a crash within small limits.
+  `the_model_notices_every_broken_rule` breaks its rules one at a time, and
+  `real_forge_agrees` compares 22 schedules with the server. It leaves out Git errors and
+  timeouts, a Git process that still holds the base when recovery looks, rule changes during a
+  merge and competing pull requests. Crashes are compared with the server only by the tests
+  that crash it. Change the model together with `merges.rs`.
+- `a_failure_that_arrives_after_the_gate_does_not_stop_that_merge`.
 - The unit tests in `signed_checks.rs` and `protection.rs`.
 
 Schema 9 adds one column and one table; older binaries refuse the upgraded
