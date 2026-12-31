@@ -54,6 +54,8 @@ pub struct Rule {
     pub contexts: Option<Vec<String>>,
     /// With this on, what a merge lands is exactly the tree the head's checks ran on.
     pub block_on_outdated_branch: bool,
+    /// Checks that need a signed result for the exact tree a merge lands.
+    pub signed_checks: Vec<crate::signed_checks::Pin>,
 }
 
 /// The protection rules of one repository.
@@ -236,6 +238,7 @@ mod tests {
             enable_status_check: false,
             contexts: None,
             block_on_outdated_branch: false,
+            signed_checks: Vec::new(),
         }])
     }
 
