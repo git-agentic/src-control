@@ -654,7 +654,14 @@ def check_team(root, port, env):
             shutil.rmtree(left)
     assert until("pending")["revision"] != updated["revision"]
     assert work("worker2", "--once").wait(timeout=30) == 0
-    until("pending")
+    claim = until("pending")["revision"]
+    # A claim may still be running, so it stays with its worker until the limit.
+    patient = work("worker2", "--interval", "1", "--takeover-after", "300")
+    time.sleep(6)
+    assert patient.poll() is None
+    patient.terminate()
+    patient.communicate(timeout=15)
+    assert until("pending")["revision"] == claim
     # Discussion must not keep renewing the abandoned claim.
     service = work("worker2", "--interval", "1", "--takeover-after", "6")
     for _ in range(4):
