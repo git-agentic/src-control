@@ -613,7 +613,9 @@ impl BucketTransport {
         };
         // Slots are mostly consecutive, so ask for the newest ones together. The walk below still
         // follows the parent links and asks for whatever this guess missed.
-        let newest = manifest.head_seq.saturating_sub(2 * CHECKPOINT_INTERVAL - 1);
+        let newest = manifest
+            .head_seq
+            .saturating_sub(2 * CHECKPOINT_INTERVAL - 1);
         let first = newest.max(stop.saturating_add(1));
         let tail: Vec<String> = (first..=manifest.head_seq).map(log_key).collect();
         self.bucket.prefetch(&tail);
