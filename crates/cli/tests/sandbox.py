@@ -315,3 +315,5 @@ with tempfile.TemporaryDirectory() as tmp:
 
 assert not Path(tmp).exists()
 print("sandbox checks passed")
+
+raise SystemExit("seeded failure")
