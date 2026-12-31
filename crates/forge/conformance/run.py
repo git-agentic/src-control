@@ -1694,7 +1694,7 @@ def sc_merge(c):
         c.note(f"{label}_merged_immediately_after_merge_call", first["merged"], strict=False)
         c.note(f"{label}_merged_within_10s", bool(final))
         c.note(f"{label}_seconds_to_merged", round(dt), strict=False)
-        return final or get_pr(c, "merges", n)
+        return final or (first if c.no_lag else get_pr(c, "merges", n))
 
     # 1. clean merge
     n1, s1 = mkpr(c, "merges", "m1", {"m1.txt": "1\n"})
@@ -1714,7 +1714,7 @@ def sc_merge(c):
     r = merge(nb, {"Do": "merge"}, rec=False, no_retry=True)
     c.note("immediate_merge_status", r.status, strict=False)
     c.note("immediate_merge_message", (r.json or {}).get("message", "") if r.is_json else r.text.strip()[:80], strict=False)
-    if r.status != 200:
+    if r.status != 200 and not c.no_lag:
         merge(nb, {"Do": "merge"}, rec=False)
     settle_merged(nb, "immediate")
     c.call("GET", R + f"/pulls/{nb}", as_=A)
