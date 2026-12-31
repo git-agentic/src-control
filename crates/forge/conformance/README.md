@@ -117,10 +117,10 @@ observations called notes). Exchange N of the run is compared with exchange N of
   value; the first read is kept as a non-strict note. If the value does not settle in 25 s the exchange
   **fails** (record mode raises). `check --strict-first-read` additionally fails when the first read
   differs from the settled value (for a server that has no such lag, such as sc-forge).
-- `check --no-lag` never waits for background work: polls ask once and the fixed waits for Gitea are
-  skipped, so the first answer has to be the recorded one. `forge-check.sh` uses it, because sc-forge
-  finishes its work before it answers. Do not use it against Gitea. The one-second gaps that keep list
-  order stable remain.
+- `check --no-lag` never waits or retries: polls ask once and the fixed waits for Gitea are skipped, so
+  the first answer has to be the recorded one. `forge-check.sh` uses it, because the state replayed here
+  (branch tips, pull requests, API merges) is current in sc-forge's first answer. Do not use it against
+  Gitea. The one-second gaps that keep list order stable remain.
 
 ### Unpaired exchanges and errors
 

@@ -549,7 +549,7 @@ class Ctx:
         self.base_ready = False
         self.first_read = None
         self.strict_first_read = False
-        self.no_lag = False  # check mode only: the server finishes its work before it answers
+        self.no_lag = False  # check mode only: take the first answer, never wait or retry
         self.include_web = False
         self.web_skipped = 0
         r = self.call("GET", "/user", rec=False)
@@ -700,7 +700,7 @@ class Ctx:
             r = send()
             # `retry_while`: re-send while the response text has one of these markers, and record only the
             # last response (used for Gitea's "Please try again later" while a PR is being checked)
-            if not retry_while or time.time() >= deadline or not any(w in r.text.lower() for w in retry_while):
+            if self.no_lag or not retry_while or time.time() >= deadline or not any(w in r.text.lower() for w in retry_while):
                 break
             time.sleep(1)
         unsettled, first_differs = False, None
@@ -1270,10 +1270,11 @@ def main():
             p.add_argument("--pending", help="JSON map scenario id -> leading exchange count the server answers; the rest wait for a later slice")
             p.add_argument("--include-web", action="store_true",
                            help="also run the exchanges tagged `web` (Gitea web UI routes); skipped by default")
-            p.add_argument("--strict-first-read", action="store_true",
-                           help="fail when the first read of an async repo field differs from the settled value")
-            p.add_argument("--no-lag", action="store_true",
-                           help="never wait for background work: the first answer has to be the final one")
+            lag = p.add_mutually_exclusive_group()
+            lag.add_argument("--strict-first-read", action="store_true",
+                             help="fail when the first read of an async repo field differs from the settled value")
+            lag.add_argument("--no-lag", action="store_true",
+                             help="never wait or retry: the first answer has to be the recorded one")
     p = sub.add_parser("diff")
     p.add_argument("a")
     p.add_argument("b")
@@ -1642,7 +1643,7 @@ def sc_pulls(c):
     new_sha = c.push_branch("prs", "f1", {"f1b.txt": "more\n"}, base="origin/f1")
     imm = get_pr(c, "prs", n1)["head"]["sha"]
     c.note("head_sha_updated_immediately", imm == new_sha, strict=False)
-    ok, dt = wait_for(c, lambda: get_pr(c, "prs", n1)["head"]["sha"] == new_sha)
+    ok, dt = (imm == new_sha, 0) if c.no_lag else wait_for(c, lambda: get_pr(c, "prs", n1)["head"]["sha"] == new_sha)
     c.note("head_sha_updated_within_10s", bool(ok))
     final = c.call("GET", R + f"/pulls/{n1}", as_=A, volatile=["mergeable"])
     c.note("head_sha_changed_after_push", final.json["head"]["sha"] != old)
@@ -1688,7 +1689,8 @@ def sc_merge(c):
 
     def settle_merged(n, label):
         first = get_pr(c, "merges", n)
-        final, dt = wait_for(c, lambda: get_pr(c, "merges", n)["merged"] and get_pr(c, "merges", n))
+        final, dt = (first["merged"] and first, 0) if c.no_lag else wait_for(
+            c, lambda: get_pr(c, "merges", n)["merged"] and get_pr(c, "merges", n))
         c.note(f"{label}_merged_immediately_after_merge_call", first["merged"], strict=False)
         c.note(f"{label}_merged_within_10s", bool(final))
         c.note(f"{label}_seconds_to_merged", round(dt), strict=False)
