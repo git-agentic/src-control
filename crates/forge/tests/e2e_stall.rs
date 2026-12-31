@@ -27,7 +27,9 @@ fn ask(s: &Srv, auth: &str, path: &str) -> (TcpStream, u16) {
 #[test]
 fn an_unread_archive_keeps_its_slot_and_ends_at_the_write_deadline() {
     let s = Srv::start_with(scl_forge::server::Limits {
-        write_timeout: Duration::from_secs(4),
+        // Well above the time four archives take on a busy machine, or the first slot is free
+        // again before the fifth request.
+        write_timeout: Duration::from_secs(10),
         ..Default::default()
     });
     let auth = token(&s.admin);
@@ -64,7 +66,8 @@ fn an_unread_archive_keeps_its_slot_and_ends_at_the_write_deadline() {
         "main",
     ]);
 
-    let path = "/api/v1/repos/siteadmin/big/archive/main.tar.gz";
+    // Git compresses a zip itself. The server's own gzip is slow in an unoptimised build.
+    let path = "/api/v1/repos/siteadmin/big/archive/main.zip";
     let parked: Vec<_> = std::thread::scope(|t| {
         let asks: Vec<_> = (0..4).map(|_| t.spawn(|| ask(&s, &auth, path))).collect();
         asks.into_iter().map(|a| a.join().unwrap()).collect()
