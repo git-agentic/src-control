@@ -62,6 +62,9 @@ pub trait Bucket: Send {
     /// Conditional read. `cached_tag` matching the current value returns
     /// [`Fetched::Unchanged`] without transferring bytes.
     fn get(&self, key: &str, cached_tag: Option<&str>) -> Result<Fetched>;
+    /// The caller is about to [`Bucket::get`] these keys. A backend that pays for every request may
+    /// fetch them together. Only a hint: it reports nothing, and each `get` still answers for itself.
+    fn prefetch(&self, _keys: &[String]) {}
     /// Create-only write (if-none-match). `Ok(false)` = key already exists;
     /// the existing value is never touched.
     fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool>;

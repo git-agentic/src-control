@@ -1,7 +1,7 @@
 //! Native sc-forge WAL store (ADR-0068). Only the manifest can be replaced.
 use crate::{Bucket, Error, Fetched, ObjectMeta, Result};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -37,7 +37,8 @@ pub fn forge_api(repo: &str) -> Result<String> {
 /// Files this connection already downloaded, so that one command does not fetch them again.
 /// Callers still decode and verify the bytes on every use. Only files named by a hash, and an index
 /// named by its pack, are kept: the manifest changes, and a restored forge can reuse the number of a
-/// log entry or checkpoint.
+/// log entry or checkpoint. A log entry fetched ahead is handed out once, and only until the manifest
+/// is read or written again.
 #[derive(Default)]
 struct Kept {
     files: HashMap<String, (Vec<u8>, String)>,
@@ -50,7 +51,12 @@ impl Kept {
     /// One file, so a large pack does not take the room of many small ones.
     const EACH: usize = 4 << 20;
 
-    fn keep(&mut self, key: &str, bytes: &[u8], tag: &str) {
+    fn is_log(key: &str) -> bool {
+        key.starts_with("log/")
+    }
+
+    /// `ahead`: fetched before anyone asked. Returns whether the file was kept.
+    fn keep(&mut self, key: &str, bytes: &[u8], tag: &str, ahead: bool) -> bool {
         let named_by_hash = match key.split_once('/') {
             // An index is named by its pack, so its own hash says nothing.
             Some(("packs", name)) => {
@@ -60,14 +66,31 @@ impl Kept {
             _ => false,
         };
         let size = Self::size(key, bytes, tag);
-        if named_by_hash
-            && bytes.len() <= Self::EACH
-            && self.bytes + size <= Self::TOTAL
-            && !self.files.contains_key(key)
-        {
-            self.bytes += size;
-            self.files.insert(key.into(), (bytes.into(), tag.into()));
+        let fits = bytes.len() <= Self::EACH && self.bytes + size <= Self::TOTAL;
+        if !fits || !(named_by_hash || ahead && Self::is_log(key)) || self.files.contains_key(key) {
+            return false;
         }
+        self.bytes += size;
+        self.files.insert(key.into(), (bytes.into(), tag.into()));
+        true
+    }
+
+    fn take(&mut self, key: &str) -> Option<(Vec<u8>, String)> {
+        let found = self.files.get(key).cloned();
+        if Self::is_log(key) {
+            self.forget(key);
+        }
+        found
+    }
+
+    fn forget_log(&mut self) {
+        let log: Vec<_> = self
+            .files
+            .keys()
+            .filter(|k| Self::is_log(k))
+            .cloned()
+            .collect();
+        log.iter().for_each(|k| self.forget(k));
     }
 
     fn size(key: &str, bytes: &[u8], tag: &str) -> usize {
@@ -107,6 +130,71 @@ impl ForgeBucket {
         })
     }
 
+    fn curl(&self, write_out: &str) -> Command {
+        let mut cmd = Command::new("curl");
+        // curl 8.3+ expands the environment variable internally. stdin is binary data.
+        cmd.env("SC_FORGE_TOKEN", &self.token).args([
+            "--disable",
+            "--globoff",
+            "--silent",
+            "--max-time",
+            "35",
+            "--variable",
+            "%SC_FORGE_TOKEN",
+            "--expand-header",
+            "Authorization: token {{SC_FORGE_TOKEN}}",
+            "--write-out",
+            write_out,
+        ]);
+        if self.api.starts_with("http://") {
+            cmd.args(["--noproxy", "*"]);
+        }
+        cmd
+    }
+
+    /// Several GETs over one connection, in order: `(status, body)` per key. `None` when anything is
+    /// off, and the caller then asks for each file by itself.
+    fn batch(&self, keys: &[&String]) -> Option<Vec<(u16, Vec<u8>)>> {
+        // curl writes this line after each body, so the output is read from its end.
+        let mut child = self
+            .curl("\n%{http_code} %{size_download}\n")
+            // A file too large to keep would only be downloaded twice.
+            .args(["--fail-early", "--max-filesize", &Kept::EACH.to_string()])
+            .args(
+                keys.iter()
+                    .map(|k| format!("{}/sc/native/{}", self.api, hex::encode(k))),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut out = Vec::new();
+        let read = child
+            .stdout
+            .take()?
+            .take(Kept::TOTAL as u64 + 1)
+            .read_to_end(&mut out);
+        if read.is_err() || out.len() > Kept::TOTAL {
+            let _ = child.kill();
+        }
+        if !child.wait().ok()?.success() || out.len() > Kept::TOTAL {
+            return None;
+        }
+        let mut files = Vec::with_capacity(keys.len());
+        for _ in keys {
+            let rest = out.strip_suffix(b"\n")?;
+            let line = rest.iter().rposition(|b| *b == b'\n')?;
+            let (code, size) = std::str::from_utf8(&rest[line + 1..])
+                .ok()?
+                .split_once(' ')?;
+            let (code, size) = (code.parse().ok()?, size.parse().ok()?);
+            out.truncate(line);
+            files.push((code, out.split_off(line.checked_sub(size)?)));
+        }
+        files.reverse();
+        out.is_empty().then_some(files)
+    }
+
     fn request(
         &self,
         key: &str,
@@ -122,24 +210,7 @@ impl ForgeBucket {
             url.push_str("?expected=");
             url.push_str(tag);
         }
-        let mut cmd = Command::new("curl");
-        // curl 8.3+ expands the environment variable internally. stdin is binary data.
-        cmd.env("SC_FORGE_TOKEN", &self.token).args([
-            "--disable",
-            "--globoff",
-            "--silent",
-            "--max-time",
-            "35",
-            "--variable",
-            "%SC_FORGE_TOKEN",
-            "--expand-header",
-            "Authorization: token {{SC_FORGE_TOKEN}}",
-            "--write-out",
-            "%{http_code}",
-        ]);
-        if self.api.starts_with("http://") {
-            cmd.args(["--noproxy", "*"]);
-        }
+        let mut cmd = self.curl("%{http_code}");
         if body.is_some() {
             cmd.args([
                 "--request",
@@ -192,7 +263,7 @@ impl ForgeBucket {
                 if Some(tag.as_str()) == cached {
                     Ok(Fetched::Unchanged)
                 } else {
-                    self.kept.borrow_mut().keep(key, &bytes, &tag);
+                    self.kept.borrow_mut().keep(key, &bytes, &tag, false);
                     Ok(Fetched::New { bytes, tag })
                 }
             }
@@ -213,15 +284,37 @@ impl Bucket for ForgeBucket {
     }
 
     fn get(&self, key: &str, cached: Option<&str>) -> Result<Fetched> {
+        if key == "manifest" {
+            self.kept.borrow_mut().forget_log();
+        }
         if cached.is_none() {
-            if let Some((bytes, tag)) = self.kept.borrow().files.get(key) {
-                return Ok(Fetched::New {
-                    bytes: bytes.clone(),
-                    tag: tag.clone(),
-                });
+            if let Some((bytes, tag)) = self.kept.borrow_mut().take(key) {
+                return Ok(Fetched::New { bytes, tag });
             }
         }
         self.download(key, cached)
+    }
+
+    fn prefetch(&self, keys: &[String]) {
+        let mut seen = HashSet::new();
+        let mut missing: Vec<&String> = keys.iter().filter(|k| seen.insert(*k)).collect();
+        missing.retain(|k| {
+            crate::validate_key(k).is_ok() && !self.kept.borrow().files.contains_key(*k)
+        });
+        // One file gains nothing.
+        for part in missing.chunks(64).filter(|p| p.len() > 1) {
+            let Some(files) = self.batch(part) else {
+                return;
+            };
+            let mut kept = self.kept.borrow_mut();
+            for (key, (code, bytes)) in part.iter().zip(files) {
+                let tag = blake3::hash(&bytes).to_hex();
+                // Out of room, or an answer `get` has to report: leave the rest to `get`.
+                if code != 200 || !kept.keep(key, &bytes, &tag, true) {
+                    return;
+                }
+            }
+        }
     }
 
     fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool> {
@@ -239,6 +332,9 @@ impl Bucket for ForgeBucket {
         }
         // Whoever loses a write compares with what the forge holds now, not with an earlier copy.
         self.kept.borrow_mut().forget(key);
+        if key == "manifest" {
+            self.kept.borrow_mut().forget_log();
+        }
         match self.request(key, Some(bytes), expected)?.0 {
             201 => Ok(Some(blake3::hash(bytes).to_hex().to_string())),
             412 => Ok(None),
@@ -290,7 +386,8 @@ mod tests {
 
     type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-    /// A forge that answers GETs from `Files` and lists the keys it was asked for.
+    /// A forge that answers GETs from `Files`. It lists the keys it was asked for, with an empty
+    /// line for every new connection.
     fn forge() -> (ForgeBucket, Files, Arc<Mutex<Vec<String>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bucket = ForgeBucket {
@@ -303,27 +400,25 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
+                log.lock().unwrap().push(String::new());
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-                let first = lines.next().unwrap().unwrap();
-                while !lines.next().unwrap().unwrap().is_empty() {}
-                let path = first.split(' ').nth(1).unwrap();
-                let name = hex::decode(path.rsplit('/').next().unwrap()).unwrap();
-                let key = String::from_utf8(name).unwrap();
-                let body = serve.lock().unwrap().get(&key).cloned();
-                log.lock().unwrap().push(key);
-                let code = if body.is_some() {
-                    "200 OK"
-                } else {
-                    "204 No Content"
-                };
-                let body = body.unwrap_or_default();
-                write!(
-                    stream,
-                    "HTTP/1.1 {code}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                )
-                .unwrap();
-                stream.write_all(&body).unwrap();
+                while let Some(Ok(first)) = lines.next() {
+                    while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                    let path = first.split(' ').nth(1).unwrap();
+                    let name = hex::decode(path.rsplit('/').next().unwrap()).unwrap();
+                    let key = String::from_utf8(name).unwrap();
+                    let body = serve.lock().unwrap().get(&key).cloned();
+                    log.lock().unwrap().push(key);
+                    let head = match &body {
+                        Some(b) => format!("200 OK\r\ncontent-length: {}", b.len()),
+                        None => "204 No Content".into(),
+                    };
+                    let mut answer = format!("HTTP/1.1 {head}\r\n\r\n").into_bytes();
+                    answer.extend(body.unwrap_or_default());
+                    if stream.write_all(&answer).is_err() || first.starts_with("PUT") {
+                        break;
+                    }
+                }
             }
         });
         (bucket, files, asked)
@@ -390,16 +485,105 @@ mod tests {
     }
 
     #[test]
+    fn files_fetched_ahead_share_a_connection_and_a_log_entry_is_used_once() {
+        if no_curl() {
+            return;
+        }
+        let (b, files, asked) = forge();
+        let count = |key: &str| asked.lock().unwrap().iter().filter(|k| *k == key).count();
+        let log = |i: u64| format!("log/{i:020}");
+        // A body can look like the line curl writes after each file.
+        let bodies: Vec<Vec<u8>> = [
+            &b"one"[..],
+            b"\n200 3\n",
+            b"three\n200 0\n",
+            b"",
+            b"\n",
+            b"x\n204 0\n\n200 99999\n",
+        ]
+        .map(Vec::from)
+        .into();
+        let packs: Vec<String> = bodies
+            .iter()
+            .map(|b| format!("packs/{}.pack", blake3::hash(b).to_hex()))
+            .collect();
+        for (key, body) in packs.iter().zip(&bodies) {
+            files.lock().unwrap().insert(key.clone(), body.clone());
+        }
+        // The history can name a pack twice.
+        let mut names = packs.clone();
+        names.insert(1, packs[0].clone());
+        b.prefetch(&names);
+        assert_eq!((count(""), asked.lock().unwrap().len()), (1, 7));
+        for (key, body) in packs.iter().zip(&bodies) {
+            assert_eq!(read(&b, key).as_ref(), Some(body));
+        }
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            7,
+            "nothing was asked for again"
+        );
+
+        // A log entry is used once, and never across a look at the manifest.
+        let slots = [1, 2, 3].map(log);
+        for key in &slots {
+            files.lock().unwrap().insert(key.clone(), b"old".to_vec());
+        }
+        b.prefetch(&slots);
+        files
+            .lock()
+            .unwrap()
+            .insert(slots[0].clone(), b"new".to_vec());
+        files
+            .lock()
+            .unwrap()
+            .insert(slots[1].clone(), b"new".to_vec());
+        assert_eq!(read(&b, &slots[0]).unwrap(), b"old");
+        assert_eq!(read(&b, &slots[0]).unwrap(), b"new");
+        assert_eq!(read(&b, "manifest"), None);
+        assert_eq!(read(&b, &slots[1]).unwrap(), b"new");
+
+        // A missing file ends the batch, and `get` reports it.
+        b.prefetch(&[log(4), slots[2].clone()]);
+        assert_eq!(read(&b, &log(4)), None);
+        assert_eq!((count(&log(4)), count(&slots[2])), (2, 2));
+        assert_eq!(read(&b, &slots[2]).unwrap(), b"old");
+        assert_eq!(count(&slots[2]), 3);
+
+        // A file too large to keep ends the batch before it is sent, and `get` still reads it.
+        let large = vec![7; Kept::EACH + 1];
+        let big = format!("packs/{}.pack", blake3::hash(&large).to_hex());
+        files.lock().unwrap().insert(big.clone(), large.clone());
+        b.prefetch(&[slots[0].clone(), big.clone(), slots[1].clone()]);
+        assert_eq!(count(&slots[1]), 2, "the batch stopped at the large file");
+        assert_eq!(read(&b, &big).as_ref(), Some(&large));
+
+        // Neither the manifest nor a checkpoint is ever kept, whoever asks.
+        let never = [
+            "manifest".to_string(),
+            "checkpoints/00000000000000000001".into(),
+        ];
+        for key in &never {
+            files.lock().unwrap().insert(key.clone(), b"v1".to_vec());
+        }
+        b.prefetch(&never);
+        for key in &never {
+            files.lock().unwrap().insert(key.clone(), b"v2".to_vec());
+            assert_eq!(read(&b, key).unwrap(), b"v2");
+        }
+    }
+
+    #[test]
     fn kept_files_stay_within_their_limits() {
         let mut kept = Kept::default();
         let idx = |i: usize| format!("packs/{i:064}.idx");
-        kept.keep(&idx(0), &vec![0; Kept::EACH + 1], "");
+        assert!(!kept.keep(&idx(0), &vec![0; Kept::EACH + 1], "", false));
         assert!(kept.files.is_empty());
         // Names count too, or many empty files would not.
         let file = vec![0; Kept::EACH - idx(0).len()];
         let full = Kept::TOTAL / Kept::EACH;
         for i in 0..=full {
-            kept.keep(&idx(i), &file, "");
+            assert_eq!(kept.keep(&idx(i), &file, "", false), i < full);
         }
         assert_eq!((kept.files.len(), kept.bytes), (full, Kept::TOTAL));
         kept.forget(&idx(0));
