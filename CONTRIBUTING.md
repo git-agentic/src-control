@@ -37,10 +37,20 @@ integration tests — if you touch a subsystem, run the relevant `demo/run_*.sh`
 
 ## The bar for a change
 
-CI (`ci.yml`) runs `fmt --check`, `clippy -D warnings`, `cargo test --workspace
---all-targets` (Linux, plus Linux Docker agent/forge tests
-`crates/forge/tests/agent_workflows.py` and `crates/cli/tests/sandbox.py`),
-`cargo doc --workspace --no-deps`, `forge-conformance`
+CI (`ci.yml`) checks Rust on Linux in three jobs that run side by side:
+
+- `lint and docs`: `fmt --check`, `clippy -D warnings` and
+  `cargo doc --workspace --no-deps`. It usually answers first.
+- `tests`: every test of `cargo test --workspace --all-targets`, run by
+  [cargo-nextest](https://nexte.st) with the settings in
+  [`.config/nextest.toml`](.config/nextest.toml). Each test gets its own process, and
+  tests of different crates run at the same time, so a test must not share a port, a
+  file or a directory with another one.
+- `agent workflows`: the Docker agent and forge tests
+  `crates/forge/tests/agent_workflows.py` and `crates/cli/tests/sandbox.py`.
+
+The required check `cargo test (ubuntu-latest)` passes only if all three did. CI also
+runs `forge-conformance`
 (`crates/forge/conformance/forge-check.sh`), and a `desktop` job (`npm ci`,
 `npm audit --audit-level=high`, typecheck, test, build, `release/frontend.py`,
 and `release` unit tests).
