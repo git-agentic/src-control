@@ -1,5 +1,7 @@
 //! Native sc-forge WAL store (ADR-0068). Only the manifest can be replaced.
 use crate::{Bucket, Error, Fetched, ObjectMeta, Result};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -32,9 +34,45 @@ pub fn forge_api(repo: &str) -> Result<String> {
     Ok(format!("{scheme}://{host}/api/v1/repos/{project}"))
 }
 
+/// Files this connection already downloaded, so that one command does not fetch them again.
+/// Callers still decode and verify the bytes on every use. Only files named by a hash are kept:
+/// the manifest changes, and a restored forge can reuse the number of a log entry or checkpoint.
+#[derive(Default)]
+struct Kept {
+    files: HashMap<String, (Vec<u8>, String)>,
+    bytes: usize,
+}
+
+impl Kept {
+    /// All kept files together. What does not fit is downloaded again.
+    const TOTAL: usize = 64 << 20;
+    /// One file, so a large pack does not take the room of many small ones.
+    const EACH: usize = 4 << 20;
+
+    fn keep(&mut self, key: &str, bytes: &[u8], tag: &str) {
+        let named_by_hash = match key.split_once('/') {
+            // An index is named by its pack, so its own hash says nothing.
+            Some(("packs", name)) => {
+                name.ends_with(".idx") || name.strip_suffix(".pack") == Some(tag)
+            }
+            Some(("attest", name)) => name == tag,
+            _ => false,
+        };
+        if named_by_hash
+            && bytes.len() <= Self::EACH
+            && self.bytes + bytes.len() <= Self::TOTAL
+            && !self.files.contains_key(key)
+        {
+            self.bytes += bytes.len();
+            self.files.insert(key.into(), (bytes.into(), tag.into()));
+        }
+    }
+}
+
 pub struct ForgeBucket {
     api: String,
     token: String,
+    kept: RefCell<Kept>,
 }
 
 impl ForgeBucket {
@@ -50,7 +88,11 @@ impl ForgeBucket {
             .ok()
             .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| Error::Backend("set SC_FORGE_TOKEN to a forge token".into()))?;
-        Ok(Self { api, token })
+        Ok(Self {
+            api,
+            token,
+            kept: RefCell::default(),
+        })
     }
 
     fn request(
@@ -128,6 +170,22 @@ impl ForgeBucket {
         bytes.truncate(end);
         Ok((code, bytes))
     }
+
+    /// Always asks the forge.
+    fn download(&self, key: &str, cached: Option<&str>) -> Result<Fetched> {
+        match self.request(key, None, None)? {
+            (204, _) => Ok(Fetched::Absent),
+            (200, bytes) => {
+                let tag = blake3::hash(&bytes).to_hex().to_string();
+                if Some(tag.as_str()) == cached {
+                    Ok(Fetched::Unchanged)
+                } else {
+                    Ok(Fetched::New { bytes, tag })
+                }
+            }
+            (code, _) => Err(Error::Backend(format!("forge GET HTTP {code}"))),
+        }
+    }
 }
 
 fn unsupported<T>() -> Result<T> {
@@ -142,18 +200,19 @@ impl Bucket for ForgeBucket {
     }
 
     fn get(&self, key: &str, cached: Option<&str>) -> Result<Fetched> {
-        match self.request(key, None, None)? {
-            (204, _) => Ok(Fetched::Absent),
-            (200, bytes) => {
-                let tag = blake3::hash(&bytes).to_hex().to_string();
-                if Some(tag.as_str()) == cached {
-                    Ok(Fetched::Unchanged)
-                } else {
-                    Ok(Fetched::New { bytes, tag })
-                }
+        if cached.is_none() {
+            if let Some((bytes, tag)) = self.kept.borrow().files.get(key) {
+                return Ok(Fetched::New {
+                    bytes: bytes.clone(),
+                    tag: tag.clone(),
+                });
             }
-            (code, _) => Err(Error::Backend(format!("forge GET HTTP {code}"))),
         }
+        let got = self.download(key, cached)?;
+        if let Fetched::New { bytes, tag } = &got {
+            self.kept.borrow_mut().keep(key, bytes, tag);
+        }
+        Ok(got)
     }
 
     fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool> {
@@ -177,8 +236,9 @@ impl Bucket for ForgeBucket {
         }
     }
 
+    // A push asks this right before it commits, so a kept copy is no answer.
     fn exists(&self, key: &str) -> Result<bool> {
-        Ok(!matches!(self.get(key, None)?, Fetched::Absent))
+        Ok(!matches!(self.download(key, None)?, Fetched::Absent))
     }
     fn list(&self, _: &str) -> Result<Vec<String>> {
         unsupported()
@@ -208,5 +268,106 @@ fn repository_boundary() {
         "https://host/a/b/c",
     ] {
         assert!(forge_api(repo).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::sync::{Arc, Mutex};
+
+    type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    /// A forge that answers GETs from `Files` and lists the keys it was asked for.
+    fn forge() -> (ForgeBucket, Files, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = ForgeBucket {
+            api: format!("http://{}", listener.local_addr().unwrap()),
+            token: "0".repeat(40),
+            kept: RefCell::default(),
+        };
+        let (files, asked) = (Files::default(), Arc::new(Mutex::new(Vec::new())));
+        let (serve, log) = (files.clone(), asked.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                let path = first.split(' ').nth(1).unwrap();
+                let name = hex::decode(path.rsplit('/').next().unwrap()).unwrap();
+                let key = String::from_utf8(name).unwrap();
+                let body = serve.lock().unwrap().get(&key).cloned();
+                log.lock().unwrap().push(key);
+                let code = if body.is_some() {
+                    "200 OK"
+                } else {
+                    "204 No Content"
+                };
+                let body = body.unwrap_or_default();
+                write!(
+                    stream,
+                    "HTTP/1.1 {code}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (bucket, files, asked)
+    }
+
+    fn read(b: &ForgeBucket, key: &str) -> Option<Vec<u8>> {
+        match b.get(key, None).unwrap() {
+            Fetched::New { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_files_named_by_a_hash_are_downloaded_once() {
+        let (b, files, asked) = forge();
+        let hash = blake3::hash(b"body").to_hex();
+        let once = ["packs/H.pack", "packs/H.idx", "attest/H"].map(|k| k.replace('H', &hash));
+        let always = [
+            "manifest",
+            "log/00000000000000000001",
+            "checkpoints/00000000000000000001",
+        ];
+        let wrong = format!("packs/{}.pack", "0".repeat(64));
+        for key in once
+            .iter()
+            .map(String::as_str)
+            .chain(always)
+            .chain([wrong.as_str()])
+        {
+            assert_eq!(read(&b, key), None);
+            files.lock().unwrap().insert(key.into(), b"body".to_vec());
+            assert_eq!(read(&b, key).unwrap(), b"body", "an absence is not kept");
+            files.lock().unwrap().insert(key.into(), b"other".to_vec());
+            let kept = once.iter().any(|k| k == key);
+            let want: &[u8] = if kept { b"body" } else { b"other" };
+            assert_eq!(read(&b, key).unwrap(), want, "{key}");
+            let times = asked.lock().unwrap().iter().filter(|k| *k == key).count();
+            assert_eq!(times, if kept { 2 } else { 3 }, "{key}");
+        }
+        // The last look before a commit must see that a pack is gone.
+        assert!(b.exists(&once[0]).unwrap());
+        files.lock().unwrap().clear();
+        assert!(!b.exists(&once[0]).unwrap());
+    }
+
+    #[test]
+    fn kept_files_stay_within_their_limits() {
+        let mut kept = Kept::default();
+        let idx = |i: usize| format!("packs/{i:064}.idx");
+        kept.keep(&idx(0), &vec![0; Kept::EACH + 1], "");
+        assert!(kept.files.is_empty());
+        let full = Kept::TOTAL / Kept::EACH;
+        for i in 0..=full {
+            kept.keep(&idx(i), &vec![0; Kept::EACH], "");
+        }
+        assert_eq!((kept.files.len(), kept.bytes), (full, Kept::TOTAL));
     }
 }
