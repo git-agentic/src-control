@@ -153,7 +153,8 @@ impl ForgeBucket {
     }
 
     /// Several GETs over one connection, in order: `(status, body)` per key. `None` when anything is
-    /// off or the answers exceed `room`, and the caller then asks for each file by itself.
+    /// off or the answers exceed `room`, and the caller then asks for each file by itself. Empty when
+    /// one of the files is too large to keep.
     fn batch(&self, keys: &[&String], room: usize) -> Option<Vec<(u16, Vec<u8>)>> {
         // curl writes this line after each body, so the output is read from its end.
         let mut child = self
@@ -177,8 +178,10 @@ impl ForgeBucket {
         if read.is_err() || out.len() > room {
             let _ = child.kill();
         }
-        if !child.wait().ok()?.success() || out.len() > room {
-            return None;
+        match child.wait().ok()?.code() {
+            Some(0) if out.len() <= room => {}
+            Some(63) => return Some(Vec::new()),
+            _ => return None,
         }
         let mut files = Vec::with_capacity(keys.len());
         for _ in keys {
@@ -296,6 +299,8 @@ impl Bucket for ForgeBucket {
     }
 
     fn prefetch(&self, keys: &[String]) {
+        // What an earlier call fetched and nobody read is not fresh for this one.
+        self.kept.borrow_mut().forget_log();
         let mut seen = HashSet::new();
         let mut missing: Vec<&String> = keys.iter().filter(|k| seen.insert(*k)).collect();
         missing.retain(|k| {
@@ -570,6 +575,32 @@ mod tests {
         b.prefetch(&[slots[0].clone(), big.clone(), slots[1].clone()]);
         assert_eq!(count(&slots[1]), 2, "the batch stopped at the large file");
         assert_eq!(read(&b, &big).as_ref(), Some(&large));
+
+        // It costs only its own batch.
+        let small: Vec<String> = (0..65u8)
+            .map(|i| {
+                let body = vec![i, 1];
+                let key = format!("packs/{}.pack", blake3::hash(&body).to_hex());
+                files.lock().unwrap().insert(key.clone(), body);
+                key
+            })
+            .collect();
+        let larger = vec![8; Kept::EACH + 1];
+        let first = format!("packs/{}.pack", blake3::hash(&larger).to_hex());
+        files.lock().unwrap().insert(first.clone(), larger);
+        let all: Vec<String> = std::iter::once(first).chain(small.clone()).collect();
+        b.prefetch(&all);
+        let fetched = |k: &&String| b.kept.borrow().files.contains_key(*k);
+        assert_eq!(small.iter().filter(fetched).count(), 2);
+
+        // A second look ahead does not reuse a log entry the first one left behind.
+        b.prefetch(&slots);
+        files
+            .lock()
+            .unwrap()
+            .insert(slots[2].clone(), b"newest".to_vec());
+        b.prefetch(&slots);
+        assert_eq!(read(&b, &slots[2]).unwrap(), b"newest");
 
         // Neither the manifest nor a checkpoint is ever kept, whoever asks.
         let never = [

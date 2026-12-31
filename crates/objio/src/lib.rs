@@ -63,7 +63,8 @@ pub trait Bucket: Send {
     /// [`Fetched::Unchanged`] without transferring bytes.
     fn get(&self, key: &str, cached_tag: Option<&str>) -> Result<Fetched>;
     /// The caller is about to [`Bucket::get`] these keys. A backend that pays for every request may
-    /// fetch them together. Only a hint: it reports nothing, and each `get` still answers for itself.
+    /// fetch them together and answer the next `get` from that, so call it right before the reads. Only a
+    /// hint: it reports nothing.
     fn prefetch(&self, _keys: &[String]) {}
     /// Create-only write (if-none-match). `Ok(false)` = key already exists;
     /// the existing value is never touched.
