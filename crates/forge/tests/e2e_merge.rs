@@ -1065,6 +1065,10 @@ impl Racer {
         symlink(scl_forge::gitproc::find_git().unwrap(), dir.join("git")).unwrap();
         let script = r#"#!/bin/sh
 if [ "$2 $3" = "update-ref --stdin" ]; then
+    if [ -e "$0.hold" ]; then
+        mv "$0.hold" "$0.held"
+        while [ -e "$0.held" ]; do sleep 0.01; done
+    fi
     for move in "$0.1" "$0.2" "$0.3"; do
         if [ -s "$move" ]; then
             read -r branch new old < "$move"
@@ -1272,6 +1276,15 @@ fn the_model_notices_every_broken_rule() {
     });
 }
 
+/// The merge commit the database records for a merged pull request.
+fn recorded_merge(w: &W, n: i64) -> Option<String> {
+    let conn = scl_forge::db::connect(&w.s.dir).unwrap();
+    let sql = "SELECT merge_commit_sha FROM pulls WHERE number = ?1 AND state = 'merged'";
+    let mut rows = conn.prepare(sql).unwrap();
+    let mut found = rows.query_map([n], |r| r.get(0)).unwrap();
+    found.next().map(|r| r.unwrap())
+}
+
 /// Every schedule of up to three moves, with every kind of result for both bases, gives the answer
 /// and the base branch the model predicts.
 #[test]
@@ -1375,7 +1388,7 @@ fn real_forge_agrees() {
                     let id = |c: &Commit| if *c == Commit::Start { &old } else { &new };
                     let tip = w.tip("main");
                     match model.base.split_last().unwrap() {
-                        (Commit::Merge(_), before) => {
+                        (Commit::Merge(..), before) => {
                             let base = id(before.last().unwrap());
                             let parents = w.git(&["log", "-1", "--format=%P", "main"]);
                             assert_eq!(parents, format!("{base} {head}"), "{case}");
@@ -1383,14 +1396,51 @@ fn real_forge_agrees() {
                         }
                         (last, _) => assert_eq!(&tip, id(last), "{case}"),
                     }
-                    let merged = pull_state(&w, n) == "merged";
-                    assert_eq!(merged, answer == Answer::Merged, "{case}");
+                    // Before anything reads the pull request, which could tidy up after a merge.
                     w.no_leftovers();
+                    let merged = answer == Answer::Merged;
+                    assert_eq!(recorded_merge(&w, n), merged.then(|| tip.clone()), "{case}");
                     w.git(&["update-ref", "refs/heads/main", &old, &tip]);
+                    if merged {
+                        // Also with its merge gone from the base, it does not merge again.
+                        assert_eq!(w.merge(n, json!({"Do": "merge"})).status, 405, "{case}");
+                        assert_eq!(w.tip("main"), old, "{case}");
+                    }
                 }
             }
         }
     }
     eprintln!("{cases} cases: {answers:?}");
     assert_eq!(answers.len(), 3, "every kind of answer was compared");
+}
+
+/// ADR-0080: a result counts from the next gate.
+#[test]
+fn a_failure_that_arrives_after_the_gate_does_not_stop_that_merge() {
+    let policy = "1".repeat(64);
+    let racer = Racer::new();
+    let (w, signer, dev) = signed_world(with_server(racer.server()), &policy);
+    let post = |r: &Value| {
+        let r = w.as_(&dev, "POST", "/sc/checks", Some(signer.sign(REPO, r)));
+        assert_eq!(r.status, 201, "{}", r.msg());
+    };
+    let head = w.commit("a", "a.txt", "a\n", Some("main"));
+    let n = w.open("a", "main");
+    let pass = w.result(&head, &policy, 100);
+    post(&pass);
+    let (hold, held) = (racer.0.join("racer.hold"), racer.0.join("racer.held"));
+    std::fs::write(&hold, "").unwrap();
+    let r = std::thread::scope(|scope| {
+        let merge = scope.spawn(|| w.merge(n, json!({"Do": "merge"})));
+        while !held.exists() && !merge.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(held.exists(), "the merge never got past its gate");
+        post(&with(&pass, json!({"issued": 101, "state": "failure"})));
+        std::fs::remove_file(&held).unwrap();
+        merge.join().unwrap()
+    });
+    assert_eq!(r.status, 200, "{}", r.msg());
+    assert_eq!(w.git(&["rev-parse", "main^{tree}"]), pass["tree"]);
+    w.no_leftovers();
 }

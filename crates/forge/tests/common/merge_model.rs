@@ -3,18 +3,22 @@
 //!
 //! The model is only as good as its rules. `real_forge_agrees` in `e2e_merge.rs` runs its schedules
 //! against the real server, and every [`Bug`] shows that breaking a rule is noticed.
+//!
+//! Left out: Git errors and timeouts, so also a Git process that still holds the base when recovery
+//! looks, rule changes during a merge, and other pull requests.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// Rounds of one merge request, as in `merges.rs`.
 const ATTEMPTS: u8 = 3;
 
-/// One commit on the base branch. A merge has its own number: a retry makes a new commit.
+/// One commit on the base branch. A merge has its own number, because a retry makes a new commit,
+/// and the version of the head it brought in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Commit {
     Start,
     Other(u8),
-    Merge(u8),
+    Merge(u8, u8),
 }
 
 /// The base branch is its history, so equal histories are the same commit.
@@ -41,10 +45,13 @@ pub struct Signed {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum At {
     Idle,
-    /// Read both tips.
+    /// About to read the pull request and both tips.
+    Start(u8),
     Read(u8, Head, Base),
     /// Passed the gates and wrote the journal row for this merge commit.
     Ready(u8, Head, Base, u8),
+    /// The ref transaction did not go through. Next the forge looks why.
+    Failed(u8, Head),
     /// The base moved to the merge commit.
     Published(u8),
     /// The marker that says so exists.
@@ -66,10 +73,11 @@ pub enum Bug {
     JournalKeepsFirstMerge,
     RecoveryAlwaysAborts,
     MergedBeforePublish,
+    MergedPullMergesAgain,
 }
 
 /// Each broken rule, whether the up-to-date rule is on, and what the search must report.
-pub const BUGS: [(Bug, bool, &str); 11] = [
+pub const BUGS: [(Bug, bool, &str); 12] = [
     (Bug::SignedGateOnlyFirstRound, false, UNSIGNED),
     (Bug::OutdatedGateOnlyFirstRound, true, OUTDATED),
     (Bug::FailureCounts, false, UNSIGNED),
@@ -81,12 +89,14 @@ pub const BUGS: [(Bug, bool, &str); 11] = [
     (Bug::JournalKeepsFirstMerge, false, JOURNAL),
     (Bug::RecoveryAlwaysAborts, false, JOURNAL),
     (Bug::MergedBeforePublish, false, JOURNAL),
+    (Bug::MergedPullMergesAgain, false, TWICE),
 ];
 
 const UNSIGNED: &str = "landed a merge its signer had not passed";
 const OUTDATED: &str = "landed an outdated head";
 const LOST: &str = "lost another writer's commit";
 const STALE: &str = "landed a commit the head branch had left";
+const TWICE: &str = "landed a pull request that was already merged";
 const JOURNAL: &str = "the pull request and the base branch disagree";
 
 /// How a request ended.
@@ -113,7 +123,8 @@ pub struct Forge {
     merged: Option<u8>,
     /// What really happened, kept apart from what the forge believes.
     delivered: BTreeMap<(Head, Base), (bool, bool, u8)>,
-    passed_meanwhile: BTreeSet<(Head, Base)>,
+    /// Whether the signer's newest word on this very merge was a pass when the gate looked.
+    passed_at_gate: bool,
     landed: BTreeSet<u8>,
     // How much of each has been used.
     commits: u8,
@@ -140,7 +151,7 @@ impl Forge {
             marker: None,
             merged: None,
             delivered: BTreeMap::new(),
-            passed_meanwhile: BTreeSet::new(),
+            passed_at_gate: false,
             landed: BTreeSet::new(),
             commits: 0,
             base_moves: 0,
@@ -184,8 +195,7 @@ impl Forge {
 
     pub fn request(&mut self) {
         self.requests += 1;
-        self.passed_meanwhile.clear();
-        self.at = At::Read(0, self.head.clone(), self.base.clone());
+        self.at = At::Start(0);
     }
 
     /// The forge's next step. `Some` when the request got its answer.
@@ -193,6 +203,18 @@ impl Forge {
         let is = |b: Bug| bug == Some(b);
         match self.at.clone() {
             At::Idle | At::Crashed => Ok(None),
+            At::Start(round) => {
+                if self.merged.is_some() && !is(Bug::MergedPullMergesAgain) {
+                    return Ok(self.end(Answer::Refused, bug));
+                }
+                // The base already has this head.
+                let old = |c: &Commit| matches!(c, Commit::Merge(_, v) if *v >= self.head.version);
+                if self.base.iter().any(old) {
+                    return Ok(self.end(Answer::Refused, bug));
+                }
+                self.at = At::Read(round, self.head.clone(), self.base.clone());
+                Ok(None)
+            }
             At::Read(round, head, base) => {
                 let current = head.contains.starts_with(&base);
                 let gate = self.outdated && !(is(Bug::OutdatedGateOnlyFirstRound) && round > 0);
@@ -209,6 +231,8 @@ impl Forge {
                 if !ok && !skipped {
                     return Ok(self.end(Answer::Refused, bug));
                 }
+                let said = self.delivered.get(&(head.clone(), base.clone()));
+                self.passed_at_gate = matches!(said, Some((true, true, _)));
                 self.commits += 1;
                 if self.journal.is_none() || !is(Bug::JournalKeepsFirstMerge) {
                     self.journal = Some(self.commits);
@@ -231,21 +255,28 @@ impl Forge {
                     if self.outdated && !head.contains.starts_with(&base) {
                         return Err(OUTDATED);
                     }
-                    if !self.passed_meanwhile.contains(&(head, base)) {
+                    if !self.passed_at_gate {
                         return Err(UNSIGNED);
                     }
-                    self.base.push(Commit::Merge(id));
+                    if self.merged.is_some() && !is(Bug::MergedBeforePublish) {
+                        return Err(TWICE);
+                    }
+                    self.base.push(Commit::Merge(id, head.version));
                     self.landed.insert(id);
                     self.at = At::Published(id);
                     return Ok(None);
                 }
-                if head_moved {
+                self.at = At::Failed(round, head);
+                Ok(None)
+            }
+            At::Failed(round, head) => {
+                if head != self.head {
                     return Ok(self.end(Answer::HeadChanged, bug));
                 }
                 if round + 1 == ATTEMPTS {
                     return Ok(self.end(Answer::Refused, bug));
                 }
-                self.at = At::Read(round + 1, self.head.clone(), self.base.clone());
+                self.at = At::Start(round + 1);
                 Ok(None)
             }
             At::Published(id) => {
@@ -271,7 +302,7 @@ impl Forge {
     /// What a request that did not land, and a restart, do with a journal row.
     fn settle(&mut self, bug: Option<Bug>) {
         if let Some(id) = self.journal.take() {
-            let landed = self.marker == Some(id) || self.base.contains(&Commit::Merge(id));
+            let landed = self.marker == Some(id) || self.has(id);
             if landed && bug != Some(Bug::RecoveryAlwaysAborts) {
                 self.merged = Some(id);
             }
@@ -280,11 +311,17 @@ impl Forge {
         self.at = At::Idle;
     }
 
+    fn has(&self, id: u8) -> bool {
+        self.base
+            .iter()
+            .any(|c| matches!(c, Commit::Merge(i, _) if *i == id))
+    }
+
     /// Everything that can happen next, by name.
     fn next(&self, bug: Option<Bug>) -> Vec<(&'static str, Result<Forge, &'static str>)> {
         let mut out = Vec::new();
         // No request is left that anything could still disturb.
-        if self.at == At::Idle && (self.merged.is_some() || self.requests == 2) {
+        if self.at == At::Idle && self.requests == 2 {
             return out;
         }
         let mut add = |name, change: &dyn Fn(&mut Forge) -> Result<(), &'static str>| {
@@ -374,18 +411,11 @@ impl Forge {
     }
 
     /// Holds after every step. The rules for a landing itself are checked where it happens.
-    fn check(&mut self) -> Result<(), &'static str> {
-        for (key, (tree, pass, _)) in &self.delivered {
-            if *tree && *pass {
-                self.passed_meanwhile.insert(key.clone());
-            } else if self.at == At::Idle {
-                self.passed_meanwhile.remove(key);
-            }
-        }
+    fn check(&self) -> Result<(), &'static str> {
         if self.at != At::Idle {
             return Ok(());
         }
-        let on_base = |id: &u8| self.base.contains(&Commit::Merge(*id));
+        let on_base = |id: &u8| self.has(*id);
         let agrees = match self.merged {
             Some(id) => self.landed.contains(&id),
             None => !self.landed.iter().any(on_base),
