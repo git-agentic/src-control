@@ -100,6 +100,8 @@ impl Hub {
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.join("hub.git");
         git_in(&root, &["init", "--bare", "-q", dir.to_str().unwrap()]);
+        // After a push Git tidies up in the background. Its lock file could vanish under `copy`.
+        git_in(&dir, &["config", "receive.autogc", "false"]);
         Hub { dir }
     }
 
