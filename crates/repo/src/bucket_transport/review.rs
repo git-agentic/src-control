@@ -1198,6 +1198,22 @@ mod tests {
     }
 
     #[test]
+    fn any_exit_but_zero_fails_the_check_and_blocks_the_merge() {
+        for code in [1, 2, 17, 255] {
+            let mut p = opened(json!({"reviewer": member("r")}));
+            let mut result = passed();
+            if let Action::Check { exit, .. } = &mut result {
+                *exit = code;
+            }
+            for action in [Action::CheckStarted, result, verdict("approve")] {
+                p.apply(event((Role::Reviewer, None), action)).unwrap();
+            }
+            assert_eq!(p.check(), Some(("failed", None)), "exit {code}");
+            assert!(p.apply(event((Role::Author, None), merge())).is_err());
+        }
+    }
+
+    #[test]
     fn interrupted_rerun_invalidates_even_an_approved_pass() {
         let mut p = opened(json!({"reviewer": member("r")}));
         let event = |role, action| event((role, None), action);

@@ -6,7 +6,7 @@ in-memory clones. This document covers the architecture as built — the two
 founding wedges, the full collaborative VCS, the self-hosted `sc-forge` server,
 isolated agent execution, and encrypted private pull requests built through
 Phase 59 (`v0.14.0`). The rationale behind each major decision is recorded as an
-ADR in [`docs/adr/`](docs/adr/) (0001–0079), and a compact per-phase appendix
+ADR in [`docs/adr/`](docs/adr/) (0001–0080), and a compact per-phase appendix
 closes this doc.
 
 ## Thesis and MVP scope
@@ -113,8 +113,8 @@ src-control/
 │   │             and MCP stdio server (`sc --help`; annotated reference in the
 │   │             `sc-cli-reference` skill)
 │   └── forge/    `sc-forge` binary (Unix only) — Gitea-compatible bare Git forge over
-│                 smart HTTP, bundled SQLite (schema 8), embedded browser dashboard,
-│                 resumable `/sc/events` + `/sc/reviews`, and `/sc/native/` WAL storage
+│                 smart HTTP, bundled SQLite (schema 9), embedded browser dashboard,
+│                 resumable `/sc/events` + `/sc/reviews`, `/sc/checks`, and `/sc/native/` WAL storage
 ├── apps/desktop/ Tauri v2 top-level adapter (`scl-desktop`) + bundled React/TypeScript
 │                 renderer; keyless read-only repository browser (`Inspection::query`)
 │                 plus three incognito stdin-piped viewers (`--agent-review`,
@@ -1501,7 +1501,7 @@ Git repositories over smart HTTP (`git http-backend` CGI with strict path
 allowlists and process supervision), a recorded Gitea-compatible REST API subset
 under `/api/v1` (users, orgs, tokens, repos, collaborators, contents, branches,
 branch protections, commit statuses, pulls, reviews, comments, protected merges,
-maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 8).
+maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 9).
 Ordinary Git branches carry no native `.sc/` encryption; `sc-forge` accepts
 `refs/sc/*` for P39 carriers and keeps native WAL storage separate in P50.
 

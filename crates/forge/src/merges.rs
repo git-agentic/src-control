@@ -636,6 +636,20 @@ fn attempt_loop(
             Ok(Tree::Conflict(paths)) => return conflict(ctx, &paths),
             Err(e) => return crate::content_api::read_err(ctx, a, e),
         };
+        // `tree` is what this round publishes, and `publish` pins both tips it came from.
+        for pin in rules
+            .for_branch(&p.base_ref)
+            .map_or(&[][..], |r| &r.signed_checks)
+        {
+            match crate::signed_checks::refusal(ctx.conn, a, pin, &head_oid, &base_oid, &tree) {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    let text = format!("not allowed to merge [reason: {why}]");
+                    return error(&ctx.app.base, 405, &text);
+                }
+                Err(e) => return internal(ctx, e),
+            }
+        }
         let when = now();
         let email = crate::content_write::commit_email(user);
         let Some(identity) = Identity::new(&user.login, &email).map(|i| i.at(when)) else {
