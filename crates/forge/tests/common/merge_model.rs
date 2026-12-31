@@ -56,6 +56,8 @@ enum At {
     Published(u8),
     /// The marker that says so exists.
     Marked(u8),
+    /// The database says so too. The marker is still there.
+    Recorded,
     Crashed,
 }
 
@@ -74,10 +76,11 @@ pub enum Bug {
     RecoveryAlwaysAborts,
     MergedBeforePublish,
     MergedPullMergesAgain,
+    RestartKeepsStrayMarker,
 }
 
 /// Each broken rule, whether the up-to-date rule is on, and what the search must report.
-pub const BUGS: [(Bug, bool, &str); 12] = [
+pub const BUGS: [(Bug, bool, &str); 13] = [
     (Bug::SignedGateOnlyFirstRound, false, UNSIGNED),
     (Bug::OutdatedGateOnlyFirstRound, true, OUTDATED),
     (Bug::FailureCounts, false, UNSIGNED),
@@ -90,6 +93,7 @@ pub const BUGS: [(Bug, bool, &str); 12] = [
     (Bug::RecoveryAlwaysAborts, false, JOURNAL),
     (Bug::MergedBeforePublish, false, JOURNAL),
     (Bug::MergedPullMergesAgain, false, TWICE),
+    (Bug::RestartKeepsStrayMarker, false, LEFT),
 ];
 
 const UNSIGNED: &str = "landed a merge its signer had not passed";
@@ -97,6 +101,7 @@ const OUTDATED: &str = "landed an outdated head";
 const LOST: &str = "lost another writer's commit";
 const STALE: &str = "landed a commit the head branch had left";
 const TWICE: &str = "landed a pull request that was already merged";
+const LEFT: &str = "left a journal row or a marker behind";
 const JOURNAL: &str = "the pull request and the base branch disagree";
 
 /// How a request ended.
@@ -287,6 +292,10 @@ impl Forge {
             At::Marked(id) => {
                 self.merged = Some(id);
                 self.journal = None;
+                self.at = At::Recorded;
+                Ok(None)
+            }
+            At::Recorded => {
                 self.marker = None;
                 self.at = At::Idle;
                 Ok(Some(Answer::Merged))
@@ -307,7 +316,10 @@ impl Forge {
                 self.merged = Some(id);
             }
         }
-        self.marker = None;
+        // Also a marker without a journal row: a crash can fall between the two.
+        if bug != Some(Bug::RestartKeepsStrayMarker) {
+            self.marker = None;
+        }
         self.at = At::Idle;
     }
 
@@ -414,6 +426,9 @@ impl Forge {
     fn check(&self) -> Result<(), &'static str> {
         if self.at != At::Idle {
             return Ok(());
+        }
+        if self.journal.is_some() || self.marker.is_some() {
+            return Err(LEFT);
         }
         let on_base = |id: &u8| self.has(*id);
         let agrees = match self.merged {
