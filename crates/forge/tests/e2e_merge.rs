@@ -800,8 +800,8 @@ fn with(result: &Value, changes: Value) -> Value {
 
 /// A repository whose `main` needs the signed check `ci`, its signer, and a write collaborator's
 /// authorization. `block_on_outdated_branch` stays off, so only the signature binds the base.
-fn signed_world(policy: &str) -> (W, Signer, String) {
-    let (w, signer) = (world(), Signer::new());
+fn signed_world(w: W, policy: &str) -> (W, Signer, String) {
+    let signer = Signer::new();
     let pw = w.s.mk_user("dev");
     let dev = token(&w.s.mk_token("dev", &pw, "t", &["all"]));
     let r = w.api(
@@ -837,7 +837,7 @@ impl W {
 #[test]
 fn only_the_pinned_signer_can_vouch_for_a_merge() {
     let policy = "1".repeat(64);
-    let (w, signer, dev) = signed_world(&policy);
+    let (w, signer, dev) = signed_world(world(), &policy);
     let head = w.commit("a", "a.txt", "a\n", Some("main"));
     // The change's author can write to the repository but holds no pinned key.
     let r = w.as_(
@@ -933,7 +933,7 @@ fn only_the_pinned_signer_can_vouch_for_a_merge() {
 #[test]
 fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
     let policy = "1".repeat(64);
-    let (w, signer, dev) = signed_world(&policy);
+    let (w, signer, dev) = signed_world(world(), &policy);
     let post = |r: &Value| {
         w.as_(&dev, "POST", "/sc/checks", Some(signer.sign(REPO, r)))
             .status
@@ -1030,4 +1030,150 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
     assert_eq!(w.merge(pc, json!({"Do": "merge"})).status, 500);
     assert_eq!(w.tip("main"), before);
     w.no_leftovers();
+}
+
+/// The git a server runs, which can move `main` at the one moment that matters: the gate has
+/// passed and the merge's ref transaction is about to start. Each armed move happens once.
+struct Racer(std::path::PathBuf);
+
+impl Racer {
+    fn new() -> Racer {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "scl-forge-racer-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        symlink(scl_forge::gitproc::find_git().unwrap(), dir.join("git")).unwrap();
+        let bin = dir.join("racer");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+if [ "$2 $3" = "update-ref --stdin" ]; then
+    for move in "$0.1" "$0.2"; do
+        if [ -s "$move" ]; then
+            read -r new old < "$move"
+            : > "$move"
+            "${0%/*}/git" "$1" update-ref refs/heads/main "$new" "$old" < /dev/null || exit 99
+            break
+        fi
+    done
+fi
+exec "${0%/*}/git" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Racer(dir)
+    }
+    fn server(&self) -> Srv {
+        let extra = Extra {
+            git_bin: Some(self.0.join("racer")),
+            ..Default::default()
+        };
+        Srv::start_full(Default::default(), None, None, None, extra)
+    }
+    /// Merge `n` while `main` makes `moves` (new, old), one per attempt to publish.
+    fn merge(&self, w: &W, n: i64, moves: &[(&str, &str)]) -> Resp {
+        let file = |i: usize| self.0.join(format!("racer.{}", i + 1));
+        for (i, (new, old)) in moves.iter().enumerate() {
+            std::fs::write(file(i), format!("{new} {old}\n")).unwrap();
+        }
+        let r = w.merge(n, json!({"Do": "merge"}));
+        for i in 0..moves.len() {
+            let left = std::fs::read_to_string(file(i)).unwrap();
+            assert_eq!(left, "", "move {i} did not happen, status {}", r.status);
+        }
+        r
+    }
+}
+
+impl Drop for Racer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree() {
+    let policy = "1".repeat(64);
+    let racer = Racer::new();
+    let (w, signer, dev) = signed_world(with_server(racer.server()), &policy);
+    let post = |r: &Value, changes: Value| {
+        let body = signer.sign(REPO, &with(r, changes));
+        w.as_(&dev, "POST", "/sc/checks", Some(body)).status
+    };
+    let head = w.commit("a", "a.txt", "a\n", Some("main"));
+    let n = w.open("a", "main");
+    let old = w.tip("main");
+    let new = w.commit("next", "next.txt", "next\n", Some("main"));
+    let on_old = w.result(&head, &policy, 100);
+    let tree = w.git(&["merge-tree", "--write-tree", &new, &head]);
+    let on_new = with(&on_old, json!({"base": new, "tree": tree}));
+    assert_ne!(on_old["tree"], on_new["tree"]);
+    let roll_back = || w.git(&["update-ref", "refs/heads/main", &old, &new]);
+    // The gate accepts the pass for the old base, then the base moves. The merge must neither land
+    // the old tree over the new commit nor take the pass for the tree it builds next.
+    let refused = |why: &str| {
+        assert_eq!(w.tip("main"), old);
+        let r = racer.merge(&w, n, &[(&new, &old)]);
+        assert_ne!(r.status, 200, "merged, but wanted {why:?}");
+        assert_eq!(r.status, 405, "{}", r.msg());
+        assert!(r.msg().contains(why), "wanted {why:?}, got {}", r.msg());
+        assert_eq!(w.tip("main"), new, "only the other writer moved main");
+        w.no_leftovers();
+        roll_back();
+    };
+    assert_eq!(post(&on_old, json!({})), 201);
+    refused("has no result from its signer for this head, base and policy");
+    assert_eq!(post(&on_new, json!({"tree": on_old["tree"]})), 201);
+    refused("was signed for another tree");
+    assert_eq!(post(&on_new, json!({"issued": 101})), 201);
+    let failure = json!({"issued": 102, "state": "failure"});
+    assert_eq!(post(&on_new, failure.clone()), 201);
+    assert_eq!(post(&on_new, json!({"issued": 101})), 409);
+    refused("did not succeed");
+
+    // With both gates on, a signed pass for the new merge does not excuse an outdated head.
+    assert_eq!(post(&on_new, json!({"issued": 103})), 201);
+    let outdated = |on: bool| {
+        let body = json!({ "block_on_outdated_branch": on });
+        let r = w.api("PATCH", "/branch_protections/main", Some(body));
+        assert_eq!(
+            (r.status, &r.json()["block_on_outdated_branch"]),
+            (200, &json!(on))
+        );
+        assert_eq!(r.json()["sc_signed_checks"][0]["signer"], signer.key());
+    };
+    outdated(true);
+    refused("The head branch is behind the base branch");
+    outdated(false);
+
+    // Rolling the base back does not bring back a pass that a failure replaced.
+    assert_eq!(post(&on_old, failure), 201);
+    assert_eq!(post(&on_old, json!({})), 409);
+    w.refused(n, "did not succeed");
+    assert_eq!(post(&on_old, json!({"issued": 103})), 201);
+
+    let landed = |base: &str, result: &Value| {
+        assert_eq!(w.git(&["rev-parse", "main^{tree}"]), result["tree"]);
+        let parents = w.git(&["log", "-1", "--format=%P", "main"]);
+        assert_eq!(parents, format!("{base} {head}"));
+        w.no_leftovers();
+    };
+    // Forward and back within one merge: what lands is the tree signed for the base it lands on.
+    let r = racer.merge(&w, n, &[(&new, &old), (&old, &new)]);
+    assert_eq!(r.status, 200, "{}", r.msg());
+    landed(&old, &on_old);
+
+    // The control: the base moves and stays, and the pass signed for the new merge lands it.
+    let merged = w.tip("main");
+    w.git(&["update-ref", "refs/heads/main", &old, &merged]);
+    let n = w.open("a", "main");
+    let r = racer.merge(&w, n, &[(&new, &old)]);
+    assert_eq!(r.status, 200, "{}", r.msg());
+    landed(&new, &on_new);
 }

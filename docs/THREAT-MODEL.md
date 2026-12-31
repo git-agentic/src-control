@@ -1657,7 +1657,9 @@ SIGKILL during merges, restarted and checked), and the `bypass_matrix_*` tests i
 - **A signed check is an attestation by one pinned key (ADR-0080).** With `sc_signed_checks` on a rule, a merge needs that
   key's signature over the repository, head, base, landed tree, check, policy, state and time. Writers can deliver a result
   but not make, alter or replay one, and plain statuses never count
-  (`only_the_pinned_signer_can_vouch_for_a_merge`, `a_signed_result_lands_only_its_own_tree_policy_and_base`). Trusted:
+  (`only_the_pinned_signer_can_vouch_for_a_merge`, `a_signed_result_lands_only_its_own_tree_policy_and_base`). A base that
+  moves after the gate passed makes the merge start over
+  (`a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree`). Trusted:
   repository administrators, who choose the key, the forge host, and whoever can use the key. It proves nothing if the
   authors can reach that key. It is not a human approval; `sc-forge` cannot require one yet.
 - **A merge cannot publish a stale decision.** Rule changes, PR changes and merges serialize on the gate and every merge round

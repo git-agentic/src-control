@@ -81,6 +81,38 @@ stale, and the new result covers the new merge.
 
 There is no signer program yet. The tests sign directly.
 
+## What a signer host must guarantee
+
+Not built. These are the conditions for calling a signed result independent of the
+people and agents who write the code.
+
+| Condition | Meaning | Test before use |
+|---|---|---|
+| It observes the check itself | The signer reads both tips from the forge, builds the merge tree, runs the check and signs the exit status it saw | A trigger that carries a state, tree, command or image is refused |
+| The policy is its own | Image, command and limits come from the host's configuration and hash to `policy`. Nothing is read from the candidate | A candidate that edits its check script or workflow changes nothing about what runs |
+| It signs nothing on request | No interface takes a digest or a result. A trigger names at most a pull request in a configured repository | There is no such call, and an unknown repository is refused |
+| The candidate cannot reach the key | Candidate code runs only in the sandbox: no network (so no cloud metadata service), no mount, no Docker socket, another user | A candidate that looks for the key, the forge token and the metadata address finds none |
+| Authors cannot reach the host | No account that writes code or runs agents may log in, change its metadata or startup script, read its serial console, copy or attach its disk, act as its service account, or change those permissions | Each is tried with the agents' accounts and denied |
+| Starting it grants nothing else | Whoever starts the machine can only start it | The same account cannot edit or read the machine |
+| Runs leave nothing behind | A fresh disk from a pinned image for every run | A file left by one run is absent in the next |
+| Unclear means no pass | A timeout, crash or lost connection signs no success | Killing it at each step leaves the merge refused |
+
+Limits that remain when all of these hold:
+
+- **One host means one kernel.** A candidate that escapes the container reaches the
+  key. Keeping the key in a key service stops it from being copied, not from being
+  used during the escape. Separating them takes a second machine that the signer
+  starts for each run.
+- **The candidate supplies the tests.** Its build scripts and tests run as the same
+  user as the check, so a hostile author can make their own check exit 0. A pass
+  means the policy's command exited 0 on this tree. That is why review by a person
+  is a separate gate.
+- **The delivery token can write.** Posting a result needs write access, so the
+  signer's token can also push to unprotected branches. Keep it out of the sandbox.
+- **The forge and its administrators come first.** Whoever can edit the forge's
+  files, replace its binary or use an administrator token can drop the rule. A
+  separate signer adds nothing while agents can do that.
+
 ## Next gate: approval by a named person
 
 This is separate, and a signed check never replaces it. Today `sc-forge` refuses
@@ -117,8 +149,13 @@ Acceptance tests, each differing from a passing case in one thing:
 
 ## Verification
 
-`only_the_pinned_signer_can_vouch_for_a_merge` and
-`a_signed_result_lands_only_its_own_tree_policy_and_base` in
-`crates/forge/tests/e2e_merge.rs`, and the unit tests in `signed_checks.rs` and
-`protection.rs`. Schema 9 adds one column and one table; older binaries refuse the
-upgraded directory. See [operations](../FORGE-OPERATIONS.md#require-a-signed-check).
+- `crates/forge/tests/e2e_merge.rs`:
+  `only_the_pinned_signer_can_vouch_for_a_merge`,
+  `a_signed_result_lands_only_its_own_tree_policy_and_base` and
+  `a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree`. The last
+  one moves the base after the gate has passed and before the ref transaction, with
+  and without `block_on_outdated_branch`.
+- The unit tests in `signed_checks.rs` and `protection.rs`.
+
+Schema 9 adds one column and one table; older binaries refuse the upgraded
+directory. See [operations](../FORGE-OPERATIONS.md#require-a-signed-check).
