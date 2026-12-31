@@ -632,11 +632,17 @@ impl Repo {
         let done = std::path::absolute(ws_dir(self.layout(), name))?
             .join(format!("setup-{}", opened.entry.index));
         let id = blake3::hash(command.as_bytes()).to_hex().to_string();
-        if std::fs::read_to_string(&done).is_ok_and(|was| was == id) {
+        let succeeded = || std::fs::read_to_string(&done).is_ok_and(|was| was == id);
+        if succeeded() {
+            return Ok(None);
+        }
+        let plan = self.ws_run_plan(name, opened.entry.index, false, identity)?;
+        // Another open may have finished the same setup just before this one got the workspace.
+        if succeeded() {
             return Ok(None);
         }
         Ok(Some(WsSetup {
-            plan: self.ws_run_plan(name, opened.entry.index, false, identity)?,
+            plan,
             command: command.to_string(),
             done,
             id,

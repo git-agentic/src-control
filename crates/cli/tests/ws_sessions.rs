@@ -471,12 +471,18 @@ fn open_runs_setup_until_it_succeeds_once() {
          > /dev/null 2>&1 &",
         seen.display()
     );
-    let before = std::fs::read_to_string(root.join(".sc/ws-fix/setup-1")).unwrap();
+    let done = root.join(".sc/ws-fix/setup-1");
+    let before = std::fs::read_to_string(&done).unwrap();
     assert_eq!(open(&watch).0, Some(0));
-    while !seen.exists() {
+    for _ in 0..2000 {
+        if seen.exists() {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_ne!(std::fs::read_to_string(&seen).unwrap().trim(), before);
+    let after = std::fs::read_to_string(&done).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), after);
 
     // Another command does run, and files a harvest would take are pointed out.
     let (code, _, stderr) = open("echo x > generated");
