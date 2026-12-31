@@ -49,8 +49,9 @@ CI (`ci.yml`) checks Rust on Linux in three jobs that run side by side:
 - `agent workflows`: the Docker agent and forge tests
   `crates/forge/tests/agent_workflows.py` and `crates/cli/tests/sandbox.py`.
 
-The required check `cargo test (ubuntu-latest)` passes only if all three did. CI also
-runs `forge-conformance`
+The required check `cargo test (ubuntu-latest)` passes only if all three did, or if the
+PR changes nothing that Rust checks cover and all three were skipped. CI also runs
+`forge-conformance`
 (`crates/forge/conformance/forge-check.sh`), and a `desktop` job (`npm ci`,
 `npm audit --audit-level=high`, typecheck, test, build, `release/frontend.py`,
 and `release` unit tests).

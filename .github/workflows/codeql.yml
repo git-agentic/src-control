@@ -55,7 +55,8 @@ jobs:
             fi
           fi
 
-          if ! files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}" HEAD)"; then
+          # Without --no-renames, a Rust file moved to a .md name would count as docs only.
+          if ! files="$(git -c core.quotepath=false diff --no-renames --name-only "${BASE_SHA}" HEAD)"; then
             emit true true true
             exit 0
           fi
