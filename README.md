@@ -214,8 +214,8 @@ cd "$(sc ws open login-fix --setup "npm ci")"   # setup runs until it has succee
 sc ws list                                      # what is open, and what changed
 ```
 
-Back in the main checkout, `sc ws harvest --session login-fix` merges the result into the current branch. List
-generated folders such as `node_modules` in `.scignore`, because harvest commits everything else.
+Back in the main checkout, on the branch you started from, `sc ws harvest --session login-fix` merges the result.
+List generated folders such as `node_modules` in `.scignore`, because harvest commits everything else.
 
 ## Check a project locally
 

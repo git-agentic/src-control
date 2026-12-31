@@ -1474,6 +1474,11 @@ impl WsRunPlan {
     /// Spawn `cmd` in the workspace dir with `SC_WORKSPACE` and
     /// `SC_WORKSPACE_DIR` set and return its exit code.
     pub fn run(mut self, cmd: &[String]) -> Result<i32> {
+        self.run_reserved(cmd)
+    }
+
+    /// Like [`Self::run`], but the workspace stays marked busy until the plan is dropped.
+    fn run_reserved(&mut self, cmd: &[String]) -> Result<i32> {
         let (exe, args) = cmd
             .split_first()
             .ok_or_else(|| Error::InvalidArgument("empty command".into()))?;
@@ -1531,10 +1536,13 @@ pub struct WsSetup {
 impl WsSetup {
     /// Run the command with `sh` and return its exit code. Its output goes to standard error,
     /// because `sc ws open` prints only the workspace path on standard output.
-    pub fn run(self) -> Result<i32> {
+    pub fn run(mut self) -> Result<i32> {
         let script = format!("exec 1>&2\n{}", self.command);
-        let code = self.plan.run(&["sh".into(), "-c".into(), script])?;
+        let code = self
+            .plan
+            .run_reserved(&["sh".into(), "-c".into(), script])?;
         if code == 0 {
+            // Still busy here, so nobody can remove the workspace or repeat the setup first.
             scl_core::fsutil::atomic_write_durable(&self.done, self.id.as_bytes())?;
         }
         Ok(code)

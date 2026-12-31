@@ -464,6 +464,20 @@ fn open_runs_setup_until_it_succeeds_once() {
     assert_eq!(open(&setup).0, Some(0));
     assert_eq!(runs(), "fix-1\nfix-1\n");
 
+    // The workspace counts as busy until the success is on record.
+    let seen = root.join("seen");
+    let watch = format!(
+        "(while [ -e ../running-1 ]; do :; done; read id < ../setup-1; echo \"$id\" > '{0}.tmp'; mv '{0}.tmp' '{0}') \
+         > /dev/null 2>&1 &",
+        seen.display()
+    );
+    let before = std::fs::read_to_string(root.join(".sc/ws-fix/setup-1")).unwrap();
+    assert_eq!(open(&watch).0, Some(0));
+    while !seen.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_ne!(std::fs::read_to_string(&seen).unwrap().trim(), before);
+
     // Another command does run, and files a harvest would take are pointed out.
     let (code, _, stderr) = open("echo x > generated");
     assert_eq!(code, Some(0));
