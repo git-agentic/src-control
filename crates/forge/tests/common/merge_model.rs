@@ -310,6 +310,7 @@ impl Forge {
 
     /// What a request that did not land, and a restart, do with a journal row.
     fn settle(&mut self, bug: Option<Bug>) {
+        let stray = self.journal.is_none();
         if let Some(id) = self.journal.take() {
             let landed = self.marker == Some(id) || self.has(id);
             if landed && bug != Some(Bug::RecoveryAlwaysAborts) {
@@ -317,7 +318,7 @@ impl Forge {
             }
         }
         // Also a marker without a journal row: a crash can fall between the two.
-        if bug != Some(Bug::RestartKeepsStrayMarker) {
+        if !(stray && bug == Some(Bug::RestartKeepsStrayMarker)) {
             self.marker = None;
         }
         self.at = At::Idle;
