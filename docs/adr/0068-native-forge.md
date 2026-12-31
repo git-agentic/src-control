@@ -45,12 +45,13 @@ for: a restored forge can reuse a log number. So is the check for uploaded
 packs right before a push commits. A write drops the kept copy first.
 Nothing outlives the connection.
 
-Before it reads log entries, indexes or packs, a client asks for up to 64
-files in one `curl` process and over one connection. This is only a guess at
-what comes next: the log walk still follows the parent links, and a batch
-that fails, misses a file or looks wrong is dropped for one request per file.
-A log entry fetched this way is used once, and never after the manifest was
-read or written again. Nothing else changes about what is kept.
+Before it reads log entries, indexes or small packs, a client asks for up to
+64 files in one `curl` process, which reuses its connection when it can. This
+is only a guess at what comes next: the log walk still follows the parent
+links. A file that was missing, too large to keep, or part of a failed batch
+is asked for by itself. A log entry fetched this way is used once, and never
+after the manifest was read or written again. Nothing else changes about what
+is kept.
 
 The forge keeps the encoded files under `repos/<id>.git/.sc-native/`,
 outside the Git ref namespace. They follow repository deletion, storage

@@ -1127,14 +1127,14 @@ impl Transport for BucketTransport {
             ));
         }
         self.refresh()?;
-        // The scan for signatures and transcripts below reads every pack once. A connection per file
-        // only matters for the small ones.
+        // The scan for signatures and transcripts below reads every pack once. For a large one the
+        // extra connection does not matter, and it would crowd out many small ones.
         if let Some(v) = self.view.borrow().as_ref() {
             let known = self.leaf_cache.borrow();
             let packs: Vec<String> = v
                 .pack_sizes
                 .iter()
-                .filter(|(h, size)| **size <= 1 << 20 && !known.contains_key(*h))
+                .filter(|(h, size)| **size <= 256 << 10 && !known.contains_key(*h))
                 .map(|(h, _)| pack_key(h))
                 .collect();
             self.bucket.prefetch(&packs);

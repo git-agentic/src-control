@@ -153,8 +153,8 @@ impl ForgeBucket {
     }
 
     /// Several GETs over one connection, in order: `(status, body)` per key. `None` when anything is
-    /// off, and the caller then asks for each file by itself.
-    fn batch(&self, keys: &[&String]) -> Option<Vec<(u16, Vec<u8>)>> {
+    /// off or the answers exceed `room`, and the caller then asks for each file by itself.
+    fn batch(&self, keys: &[&String], room: usize) -> Option<Vec<(u16, Vec<u8>)>> {
         // curl writes this line after each body, so the output is read from its end.
         let mut child = self
             .curl("\n%{http_code} %{size_download}\n")
@@ -172,12 +172,12 @@ impl ForgeBucket {
         let read = child
             .stdout
             .take()?
-            .take(Kept::TOTAL as u64 + 1)
+            .take(room as u64 + 1)
             .read_to_end(&mut out);
-        if read.is_err() || out.len() > Kept::TOTAL {
+        if read.is_err() || out.len() > room {
             let _ = child.kill();
         }
-        if !child.wait().ok()?.success() || out.len() > Kept::TOTAL {
+        if !child.wait().ok()?.success() || out.len() > room {
             return None;
         }
         let mut files = Vec::with_capacity(keys.len());
@@ -303,15 +303,21 @@ impl Bucket for ForgeBucket {
         });
         // One file gains nothing.
         for part in missing.chunks(64).filter(|p| p.len() > 1) {
-            let Some(files) = self.batch(part) else {
+            let room = Kept::TOTAL - self.kept.borrow().bytes;
+            if room < Kept::EACH {
+                return;
+            }
+            let Some(files) = self.batch(part, room) else {
                 return;
             };
             let mut kept = self.kept.borrow_mut();
             for (key, (code, bytes)) in part.iter().zip(files) {
                 let tag = blake3::hash(&bytes).to_hex();
-                // Out of room, or an answer `get` has to report: leave the rest to `get`.
-                if code != 200 || !kept.keep(key, &bytes, &tag, true) {
-                    return;
+                match code {
+                    // `get` asks again, so an absence is never remembered.
+                    204 => {}
+                    200 if kept.keep(key, &bytes, &tag, true) => {}
+                    _ => return,
                 }
             }
         }
@@ -543,12 +549,19 @@ mod tests {
         assert_eq!(read(&b, "manifest"), None);
         assert_eq!(read(&b, &slots[1]).unwrap(), b"new");
 
-        // A missing file ends the batch, and `get` reports it.
+        // A missing file is asked for again. The one after it is not.
         b.prefetch(&[log(4), slots[2].clone()]);
         assert_eq!(read(&b, &log(4)), None);
-        assert_eq!((count(&log(4)), count(&slots[2])), (2, 2));
         assert_eq!(read(&b, &slots[2]).unwrap(), b"old");
-        assert_eq!(count(&slots[2]), 3);
+        assert_eq!((count(&log(4)), count(&slots[2])), (2, 2));
+
+        // Without room, nothing is asked for ahead.
+        let before = asked.lock().unwrap().len();
+        let used = std::mem::replace(&mut b.kept.borrow_mut().bytes, Kept::TOTAL);
+        b.prefetch(&slots);
+        b.kept.borrow_mut().bytes = used;
+        assert_eq!(asked.lock().unwrap().len(), before);
+        assert!(b.batch(&[&slots[0], &slots[2]], 10).is_none());
 
         // A file too large to keep ends the batch before it is sent, and `get` still reads it.
         let large = vec![7; Kept::EACH + 1];
