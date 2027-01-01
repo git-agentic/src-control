@@ -143,18 +143,24 @@ jobs:
         id: analyze
         env:
           CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET_DIR: ${{ github.workspace }}/../codeql-target
+          CODEQL_ACTION_EXPORT_DIAGNOSTICS: "true" # the check below reads them
         with:
           category: "/language:rust"
       # CodeQL stays green when it cannot expand macros, and then misses findings. A sound
-      # read of this repository has no such warnings; a broken one has thousands.
+      # read covers every Rust file without such warnings; a broken one has thousands.
       - name: check that CodeQL understood the code
         env:
           SARIF: ${{ steps.analyze.outputs.sarif-output }}/rust.sarif
         run: |
           set -euo pipefail
-          n="$(jq '[.runs[].invocations[].toolExecutionNotifications[]? | select(.descriptor.id == "rust/diagnostics/extraction-warnings")] | length' "$SARIF")"
-          echo "extraction warnings: $n"
-          [ "$n" -lt 100 ]
+          count() {
+            jq --arg id "rust/diagnostics/$1" '[.runs[].invocations[].toolExecutionNotifications[] | select(.descriptor.id == $id)] | length' "$SARIF"
+          }
+          read="$(count successfully-extracted-files)"
+          warnings="$(count extraction-warnings)"
+          files="$(git ls-files '*.rs' | wc -l)"
+          echo "read $read of $files Rust files, $warnings extraction warnings"
+          [ "$read" -ge "$files" ] && [ "$warnings" -lt 100 ]
 
   analyze-actions:
     name: analyze (actions)
