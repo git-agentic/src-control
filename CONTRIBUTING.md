@@ -76,7 +76,9 @@ Your PR must be green on all required jobs. Changes to `Cargo.toml` or
 CodeQL, Scorecard, SBOM generation, Linux candidate staging (`candidate.yml`,
 manual dispatch), and a nightly 6-target fuzz matrix (`wire_decode`,
 `pack_decode`, `pack_stream`, `walfmt_decode`, `http_opening`, `text_files`;
-also on PRs that touch `fuzz/`) live in their own workflows. In addition:
+also on PRs that touch `fuzz/`) live in their own workflows. The CodeQL Rust scan
+adds `fuzz/` to the main workspace on the runner only, and fails when CodeQL could
+not read the code properly. In addition:
 
 1. **Every new behavior ships with a test.** Tests live in `#[cfg(test)] mod
    tests` next to the code. A test that materializes to disk must clean up after
