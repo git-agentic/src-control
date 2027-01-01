@@ -117,6 +117,21 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # fuzz/ is its own workspace without a lock file, so CodeQL would resolve, compile and
+      # read a second set of libraries for its few files. For this scan only, it joins the
+      # main workspace: the same files are scanned, with one set of libraries.
+      - name: scan fuzz with the main workspace
+        run: |
+          set -euo pipefail
+          sed -i 's/^exclude = \["fuzz"\]$//; s/^members = \[/members = ["fuzz", /' Cargo.toml
+          sed -i 's/^\[workspace\]$//' fuzz/Cargo.toml
+          cargo metadata --format-version 1 --no-deps | jq -e '[.packages[].name] | index("scl-fuzz") and index("scl-cli")'
+      # Outside the checkout, so generated .rs files are not scanned.
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
+        # PR caches are scoped to one merge ref. Let main populate the shared cache.
+        with:
+          workspaces: ". -> ../codeql-target"
+          save-if: ${{ github.event_name == 'push' }}
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: rust
@@ -125,8 +140,21 @@ jobs:
           # file so they are reviewable in one place.
           config-file: ./.github/codeql/codeql-config.yml
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        id: analyze
+        env:
+          CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET_DIR: ${{ github.workspace }}/../codeql-target
         with:
           category: "/language:rust"
+      # CodeQL stays green when it cannot expand macros, and then misses findings. A sound
+      # read of this repository has no such warnings; a broken one has thousands.
+      - name: check that CodeQL understood the code
+        env:
+          SARIF: ${{ steps.analyze.outputs.sarif-output }}/rust.sarif
+        run: |
+          set -euo pipefail
+          n="$(jq '[.runs[].invocations[].toolExecutionNotifications[]? | select(.descriptor.id == "rust/diagnostics/extraction-warnings")] | length' "$SARIF")"
+          echo "extraction warnings: $n"
+          [ "$n" -lt 100 ]
 
   analyze-actions:
     name: analyze (actions)
