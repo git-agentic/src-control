@@ -154,13 +154,13 @@ jobs:
         run: |
           set -euo pipefail
           count() {
-            jq --arg id "rust/diagnostics/$1" '[.runs[].invocations[].toolExecutionNotifications[] | select(.descriptor.id == $id)] | length' "$SARIF"
+            jq --arg id "^rust/diagnostics/($1)$" '[.runs[].invocations[].toolExecutionNotifications[] | select(.descriptor.id | test($id))] | length' "$SARIF"
           }
           read="$(count successfully-extracted-files)"
-          warnings="$(count extraction-warnings)"
+          problems="$(count 'extraction-(warnings|errors)')"
           files="$(git ls-files '*.rs' | wc -l)"
-          echo "read $read of $files Rust files, $warnings extraction warnings"
-          [ "$read" -ge "$files" ] && [ "$warnings" -lt 100 ]
+          echo "read $read of $files Rust files, $problems extraction warnings and errors"
+          [ "$read" -ge "$files" ] && [ "$problems" -lt 100 ]
 
   analyze-actions:
     name: analyze (actions)
