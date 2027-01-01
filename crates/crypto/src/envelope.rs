@@ -363,6 +363,11 @@ fn derive_wrap_key(
     okm
 }
 
+/// Planted problem, never merged.
+pub fn planted_leak(password: &str) {
+    println!("password is {password}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

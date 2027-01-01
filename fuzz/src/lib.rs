@@ -53,6 +53,11 @@ pub fn text_files(data: &[u8]) {
     let _ = scl_repo::serve_tokens::parse_tokens(&text);
 }
 
+/// Planted problem, never merged.
+pub fn planted_leak(password: &str) {
+    println!("password is {password}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
