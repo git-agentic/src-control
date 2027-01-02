@@ -1137,6 +1137,7 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
     offline `sc forge-storage`, ADR-0068/0069).
   - Multi-worker check quorum / agreement beyond a single trusted worker passing
     result (ADR-0077).
+  - `sc-forge`: a repository delete answered "busy" finishes at the next restart if the database also refused to undo it.
   - Hosted `sc-forge` deployment / production migration acceptance (F6) and
     reproducible release builds / public package publication (T-22…T-24).
 

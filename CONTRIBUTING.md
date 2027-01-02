@@ -109,6 +109,28 @@ not read the code properly. In addition:
 5. **Keep the demos honest.** `sc demo` must still end by proving zero residue, and
    any new capability that warrants it gets a `demo/run_*.sh` proof.
 
+## Forge database
+
+`sc-forge` keeps its metadata in SQLite (`crates/forge/src/db.rs`). These rules come from
+reviewing it against the SQLite part of
+[Database Deslop](https://github.com/reylosql/database-deslop) (#546). The tests named
+here check them.
+
+- **Migrations only get appended.** One that shipped never changes. Add its digest to
+  `shipped_migrations_never_change` and a row for each new table to `ROWS`, so that the
+  upgrade tests cover it. Say in the PR that older binaries will refuse the directory.
+- **An upgrade happens completely or not at all**, in one transaction. Do not rebuild a
+  table that others reference: foreign keys stay on, so dropping it deletes their rows.
+- **A transaction that reads before it writes starts with `TransactionBehavior::Immediate`.**
+  A deferred one fails at once, without waiting, if someone else wrote in between. What
+  decides the write is read inside the transaction.
+- **No Git command, network call or password hash runs inside a transaction.** Git and
+  SQLite cannot commit together: write down the intent, move the ref, then finish the
+  rows, and make finishing safe to repeat (`merges.rs`).
+- **A failed read is not an empty answer.** Code that protects something returns the error.
+- **Tests decide the order themselves**, with a trigger, a busy handler or a held lock,
+  never with a sleep. `crates/forge/tests/e2e_db.rs` has examples.
+
 ## Security-review triggers
 
 Some changes get a security pass before merge as standing policy, not ad-hoc

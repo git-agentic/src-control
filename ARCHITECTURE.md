@@ -1507,7 +1507,8 @@ Git repositories over smart HTTP (`git http-backend` CGI with strict path
 allowlists and process supervision), a recorded Gitea-compatible REST API subset
 under `/api/v1` (users, orgs, tokens, repos, collaborators, contents, branches,
 branch protections, commit statuses, pulls, reviews, comments, protected merges,
-maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 9).
+maintenance), and a bundled SQLite metadata store (`forge.db`, schema version 9;
+a schema upgrade is one transaction, after the Git check at startup).
 Ordinary Git branches carry no native `.sc/` encryption; `sc-forge` accepts
 `refs/sc/*` for P39 carriers and keeps native WAL storage separate in P50.
 

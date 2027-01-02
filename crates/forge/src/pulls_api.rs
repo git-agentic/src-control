@@ -243,9 +243,7 @@ pub(crate) fn gated(ctx: &Ctx, a: &Access, f: impl FnOnce() -> Resp) -> Resp {
         // the pull request (a close or retarget would otherwise outrun its finalization). If it
         // cannot be settled right now, nothing proceeds.
         let (git, dir) = (&ctx.app.life.git, dir(ctx, a));
-        let settled = crate::merges::recover_locked(ctx.conn, git, &dir, a.repo.id)
-            .map(|_| !crate::merges::has_pending(ctx.conn, a.repo.id));
-        match settled {
+        match pulls::merges_settled(ctx.conn, git, &dir, a.repo.id) {
             Ok(true) => f(),
             Ok(false) => error(
                 &ctx.app.base,
