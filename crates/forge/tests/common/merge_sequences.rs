@@ -543,7 +543,7 @@ impl<'a> Case<'a> {
     /// `e2e_approvals.rs` tests the hook.
     fn pushed(&self, user: i64, commit: &Oid) {
         let conn = scl_forge::db::connect(&self.w().s.dir).unwrap();
-        scl_forge::pushed::record(&conn, self.w().id, user, [commit.as_str()], &[]).unwrap();
+        scl_forge::pushed::record(&conn, self.w().id, user, &[commit.as_str()], &[]).unwrap();
     }
 
     fn decide(&mut self, pull: usize) -> Checked {

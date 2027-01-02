@@ -881,9 +881,9 @@ fn a_decision_is_plain_text_that_its_reader_can_see() {
     assert_eq!(put("alice", json!("d"), json!(["c"])), 422);
 }
 
-/// An import is too large to record commit by commit. It goes through, and cannot be approved.
+/// A large import is recorded commit by commit, so nobody can pass a part of it off as a colleague's work.
 #[test]
-fn a_huge_push_is_accepted_but_its_commits_stay_unknown() {
+fn every_commit_of_a_large_push_keeps_its_pusher() {
     let w = World::new();
     w.fetch();
     let start = w.local(&["rev-parse", "origin/main"]);
@@ -910,9 +910,30 @@ fn a_huge_push_is_accepted_but_its_commits_stay_unknown() {
         conn.query_row(sql, [oid], |r| r.get(0)).unwrap()
     };
     let parent = w.local(&["rev-parse", "import~1"]);
-    assert_eq!((recorded(&w.tip("import")), recorded(&parent)), (0, 0));
+    assert_eq!((recorded(&w.tip("import")), recorded(&parent)), (1, 1));
     let n = w.open("alice", "import", "main");
     w.check(n, "success");
     w.approve(&w.carol, n);
     w.refused(n, "It cannot be approved: it has more than 10000 commits");
+
+    // Bob takes his branch away again. Alice puts one of its commits on hers, where it is new.
+    let r = w.api(
+        "alice",
+        "PATCH",
+        &format!("/pulls/{n}"),
+        Some(json!({"state": "closed"})),
+    );
+    assert_eq!(r.status, 201, "{}", r.msg());
+    w.push("bob", ":refs/heads/import");
+    let first = w.local(&["rev-parse", "import~10000"]);
+    w.s.git(
+        w.id,
+        &["update-ref", "-d", &format!("refs/forge/pull/{n}/head")],
+        None,
+    );
+    w.push("alice", &format!("{first}:refs/heads/part"));
+    let n = w.open("alice", "part", "main");
+    w.check(n, "success");
+    w.approve(&w.bob, n);
+    w.refused(n, PUSHED);
 }

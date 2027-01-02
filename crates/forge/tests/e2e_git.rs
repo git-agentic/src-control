@@ -1216,6 +1216,7 @@ fn the_hook_binary_fails_closed() {
             .env("FORGE_USER_ID", "1")
             .env("FORGE_GIT_BIN", &git)
             .env_remove(missing)
+            .env("FORGE_TEST_MAX_PUSH", "1")
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1238,6 +1239,11 @@ fn the_hook_binary_fails_closed() {
     let ok_line = format!("{z} {commit} refs/heads/feature\n");
     let (code, err) = run("1", &s.dir, &ok_line);
     assert_eq!(code, Some(0), "{err}");
+    let second = s.commit_on(1, "other", Some(&commit));
+    s.git(1, &["update-ref", "-d", "refs/heads/other"], None);
+    let (code, err) = run("1", &s.dir, &format!("{z} {second} refs/heads/feature\n"));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("push them in steps"), "{err}");
     // A push is let through only if it can be recorded who made it.
     for missing in ["FORGE_USER_ID", "FORGE_GIT_BIN"] {
         let (code, err) = run_without(missing, "1", &s.dir, &ok_line);

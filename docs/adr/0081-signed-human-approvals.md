@@ -94,8 +94,11 @@ new to the repository, under any name a push may write. It also records who move
 back is a choice too. That does not say where the commit is from, so it never makes a commit of unknown origin known.
 Creating another branch at a commit counts as moving, so an approver should not do that with a commit they still have to approve.
 
-A commit that nobody is recorded to have brought stops approval. That is the case for commits pushed before the upgrade to schema 10, and for a push of more
-than 10,000 new commits, which is taken for an import. Rebasing gives them new ids and a pusher.
+A commit that nobody is recorded to have brought stops approval. That is the case for commits pushed before the upgrade to schema 10. Rebasing gives them
+new ids and a pusher. So does deleting every branch that holds them and pushing them again, and then the forge only knows the second pusher.
+
+Every commit of a push is recorded, also of a large import. A push of more than 1,000,000 new commits is refused and has to go in steps. A
+pull request with more than 10,000 commits cannot be approved.
 
 ### Order, withdrawal and change
 

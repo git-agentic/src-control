@@ -159,12 +159,19 @@ fn record_pusher(
     let repo = git.data_dir().join("repos").join(format!("{repo_id}.git"));
     let quarantine = quarantine(&repo)?;
     let extra: Vec<(&str, &str)> = quarantine.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let new = crate::pushed::introduced(&git, &repo, &tips, &extra)
+    let max = crate::pushed::MAX_PUSH;
+    // Test-only: nobody wants to wait for a push that is really too large. Debug builds only.
+    #[cfg(debug_assertions)]
+    let max = std::env::var("FORGE_TEST_MAX_PUSH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(max);
+    let new = crate::pushed::introduced(&git, &repo, &tips, &extra, max)
         .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+        .ok_or_else(|| format!("more than {max} new commits, push them in steps"))?;
     let conn = db::open_for_hook(data_dir).map_err(|e| e.to_string())?;
-    let new = new.iter().map(String::as_str);
-    crate::pushed::record(&conn, repo_id, user_id, new, &moved).map_err(|e| e.to_string())
+    let new: Vec<&str> = new.iter().map(String::as_str).collect();
+    crate::pushed::record(&conn, repo_id, user_id, &new, &moved).map_err(|e| e.to_string())
 }
 
 /// Is `new` a descendant of `old`? Runs `git merge-base --is-ancestor` with the sanitized runner

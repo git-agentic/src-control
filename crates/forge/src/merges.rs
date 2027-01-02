@@ -718,7 +718,7 @@ fn attempt_loop(
         };
         // The base may be the head of another pull request, which its merger must not approve then.
         if let Err(e) =
-            crate::pushed::record(ctx.conn, a.repo.id, user.id, [merge_oid.as_str()], &[])
+            crate::pushed::record(ctx.conn, a.repo.id, user.id, &[merge_oid.as_str()], &[])
         {
             return internal(ctx, e);
         }

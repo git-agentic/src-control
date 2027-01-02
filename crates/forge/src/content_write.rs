@@ -405,7 +405,7 @@ fn run(ctx: &Ctx, a: &Access, row: &Repo, w: &Write) -> Resp {
             return denied(ctx);
         }
         let user = ctx.who.user.id;
-        if let Err(e) = crate::pushed::record(ctx.conn, a.repo.id, user, [commit.as_str()], &[]) {
+        if let Err(e) = crate::pushed::record(ctx.conn, a.repo.id, user, &[commit.as_str()], &[]) {
             return ctx.app.internal(&e);
         }
         let failure = match gw::update_ref(git, &d, &full, &commit, &expected) {

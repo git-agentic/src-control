@@ -221,7 +221,8 @@ request they opened or pushed to. Send `{}` to turn it off. [ADR-0081](adr/0081-
 - **Fix the host name first.** Keys belong to the host name in `--public-url`, which has to be a DNS name with https. An IP address does not work.
 - **List a spare key.** It counts as the same person. Without it, a lost key leaves that person unable to approve.
 - **Pull requests from before schema 10** cannot be approved, because nobody recorded who pushed them. Rebase them and push again.
-- **The record of pushes grows** with one short row per commit, for as long as the repository exists.
+- **The record of pushes grows** with one short row per commit, for as long as the repository exists. This also applies without the setting.
+- **Import very large repositories in steps.** A push of more than 1,000,000 new commits is refused.
 
 To rehearse on a disposable forge, use a key in software. It proves nothing about a person, so never list one on a rule
 that matters. The program is an example in the source tree and not part of a release:
