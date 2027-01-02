@@ -163,8 +163,40 @@ A merge then needs a result signed by that key for the current head and base, th
 that policy digest. Otherwise it answers 405 and names the check and the reason. Send `[]` to turn it off.
 [ADR-0080](adr/0080-signed-forge-checks.md) describes the signed statement and what it does not prove.
 
-This is a prototype. No program signs results yet, so turning it on blocks every merge until you supply one. Keep the
-private key on a machine that the people and agents who write the code cannot reach.
+This is a prototype. Turning it on blocks every merge until something signs results.
+
+#### Sign results
+
+`sc forge-signer` runs the check and signs what it saw. It needs Linux, the
+[sandbox requirements](adr/0062-isolated-agent-execution.md), curl and the Git version the forge runs. Another
+version can build another tree, which the forge then refuses. Describe the check in a file that is not in the repository:
+
+```json
+{"context": "ci", "image": "example/ci@sha256:<digest>", "command": ["sh", "-ec", "make test"], "seconds": 300, "profile": "standard"}
+```
+
+```sh
+sc keygen --out /etc/sc-signer/identity
+export SC_IDENTITY=/etc/sc-signer/identity
+export SC_FORGE_REPO=https://git.example.com/team/project SC_FORGE_TOKEN=…   # write:repository
+sc forge-signer --policy /etc/sc-signer/ci.json       # print the entry for sc_signed_checks
+sc forge-signer --policy /etc/sc-signer/ci.json 42    # check pull request 42 as it would merge now
+```
+
+Exit status 0 means the forge recorded a result; read `check.state` for which one. Any other status means the command
+could not confirm one. Treat "the check FAILED but the forge did not confirm it" as an alarm, because an earlier pass for
+the same merge may still count. Run it again when a branch moves, and under a time limit, since only the check itself
+has one. A killed run can leave `sc-signer-*` in the temporary directory. After an `sc` upgrade that raises the sandbox
+revision, print the entry again and update the rule.
+
+The printed receipt holds the check's output, which can contain repository content. Keep it as private as the repository.
+The fetch has no size or total time limit, so give the temporary directory a quota.
+
+**Where it runs decides what it proves.** The command builds the merge, runs the check and signs the outcome without
+taking any of them from the pull request. That is independent evidence only on a machine that the people and agents
+who write the code cannot log in to, change or read, with a forge they do not administer. Under their own account they can
+sign anything with the same key. ADR-0080 lists the conditions. The command does not meet them by itself, and it does
+not show that a person approved the change.
 
 ## Native collaboration
 

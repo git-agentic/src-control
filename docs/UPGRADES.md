@@ -50,7 +50,8 @@ raises the sandbox revision, `--proofs` runs each check once more.
 - **`sc-forge` database schema (currently schema 9):** schema 6 added
   `pull_floor`, schema 7 added `repo_events` for `/sc/events`, schema 8
   added the `block_on_outdated_branch` protection setting and schema 9 added
-  signed checks (ADR-0080). Older
+  signed checks (ADR-0080). `sc forge-signer` needs a forge that answers
+  `GET /sc/checks`, so upgrade the forge first. Older
   `sc-forge` binaries refuse an upgraded data directory. See
   [Forge operations — Upgrades](FORGE-OPERATIONS.md#upgrades) and
   [Compose backup and upgrade](FORGE-OPERATIONS.md#compose-backup-and-upgrade).

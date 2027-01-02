@@ -2,12 +2,14 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -810,6 +812,232 @@ def check_native(root, port, env, reader, alice, bob, signer, recipient):
     return restore, public, (protected.encode(), secret.encode(), private.encode())
 
 
+def check_signer(root, port, env, data):
+    """sc forge-signer against a branch that needs its result. `data` is None for a container forge."""
+    fixture.api(port, "/api/v1/user/repos", "POST", {"name": "gated", "private": True})
+    base = "/api/v1/repos/siteadmin/gated/"
+    url = f"http://127.0.0.1:{port}/siteadmin/gated"
+    private_tmp = root / "signer-tmp"
+    private_tmp.mkdir()
+    key = root / "signer-key"
+    env = dict(env, SC_FORGE_REPO=url, SC_IDENTITY=str(key), TMPDIR=str(private_tmp))
+    signer = next(w for w in run("sc", "keygen", "--out", key, env=env).split() if w.startswith("scl-sig-"))
+    work = root / "gated"
+    git_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_COUNT="3",
+                   GIT_CONFIG_KEY_0="http.extraHeader",
+                   GIT_CONFIG_VALUE_0="Authorization: token " + fixture.token,
+                   GIT_CONFIG_KEY_1="user.name", GIT_CONFIG_VALUE_1="Test",
+                   GIT_CONFIG_KEY_2="user.email", GIT_CONFIG_VALUE_2="test@example.invalid")
+
+    def git(*args):
+        return run("git", "-C", work, *args, env=git_env)
+
+    def propose(name, files, start="origin/main", index=()):
+        """Push a branch with `files` and open a pull request for it."""
+        git("fetch", "-q", "origin")
+        git("checkout", "-q", "-B", name, start)
+        for path, text in files.items():
+            (work / path).write_text(text)
+        git("add", "-A")
+        for entry in index:
+            git("update-index", "--add", "--cacheinfo", entry)
+        git("commit", "-q", "-m", name)
+        git("push", "-q", "origin", name)
+        body = {"title": name, "head": name, "base": "main"}
+        return fixture.api(port, base + "pulls", "POST", body)["number"]
+
+    work.mkdir()
+    git("init", "-q", "-b", "main")
+    git("remote", "add", "origin", url + ".git")
+    # Rules that a checkout or `git archive` would follow must not change what the check sees.
+    (work / ".gitattributes").write_text("* text eol=crlf ident\nhidden export-ignore\nstamp export-subst\n")
+    for path, text in {"value": "good", "hidden": "kept\n", "stamp": "$Format:%H$ $Id$\n"}.items():
+        (work / path).write_text(text)
+    (work / "run.sh").write_text("#!/bin/sh\n")
+    (work / "run.sh").chmod(0o755)
+    for name, target in {"link": "run.sh", "up": "../../outside", "root": "/etc/passwd"}.items():
+        (work / name).symlink_to(target)
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("push", "-q", "origin", "main")
+
+    def policy(name, script, *args, seconds=30):
+        path = root / (name + ".json")
+        path.write_text(json.dumps({"context": "ci", "image": image, "seconds": seconds,
+                                    "command": ["sh", "-ec", script, "sh", *args]}))
+        return path
+
+    listing = """
+        test -z "$SC_FORGE_TOKEN$SC_IDENTITY" && test ! -e "$1" && test ! -e .git
+        find . ! -type d | sort | while read -r f; do
+            if test -L "$f"; then echo "link $f $(readlink "$f" | tr -d '\\n' | sha256sum)"
+            else test -x "$f" && m=exec || m=file; echo "$m $f $(sha256sum <"$f")"; fi
+        done
+        test "$(cat value)" = good
+    """
+    ci = policy("ci", listing, str(key))
+
+    def sign(number, policy=ci, **extra):
+        return subprocess.run(["sc", "forge-signer", "--policy", policy, *([str(number)] if number else [])],
+                              env=dict(env, **extra), cwd=root, capture_output=True, text=True, timeout=60)
+
+    def signed(number, state, policy=ci, **extra):
+        result = sign(number, policy, **extra)
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert report["check"]["state"] == state and report["pull"] == number, report
+        assert key.read_text().strip() not in result.stdout + result.stderr
+        assert fixture.token not in result.stdout + result.stderr
+        return report
+
+    def recorded(number):
+        pull = fixture.api(port, f"{base}pulls/{number}")
+        return fixture.api(port, f"{base}sc/checks?head={pull['head']['sha']}&base={pull['base']['sha']}")
+
+    def nothing(number, why, policy=ci, **extra):
+        before = recorded(number)
+        result = sign(number, policy, **extra)
+        assert result.returncode and not result.stdout and why in result.stderr, result
+        assert recorded(number) == before
+
+    def merge(number, why=None):
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+            conn.request("POST", f"{base}pulls/{number}/merge", json.dumps({"Do": "merge"}),
+                         {"Authorization": "token " + fixture.token, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            text = response.read().decode()
+        assert response.status == (405 if why else 200) and (why or "") in text, (response.status, text)
+
+    pin = json.loads(sign(None).stdout)
+    assert pin["context"] == "ci" and pin["signer"] == signer, pin
+    fixture.api(port, base + "branch_protections", "POST", {"branch_name": "main", "sc_signed_checks": [pin]})
+
+    # A pass lands exactly the tree the check saw.
+    first = propose("first", {"first": "1\r\n"})
+    second = propose("second", {"second": "2\n"})
+    merge(first, "has no result from its signer")
+    report = signed(first, "success")
+    tree = report["check"]["tree"]
+    assert recorded(first) == [report["check"]]
+    receipt = root / "signer-receipt"
+    receipt.write_text(json.dumps(report["receipt"]))
+    run("sc", "verify-execution", receipt, "--signer", signer, env=env)
+    signed(second, "success")
+    merge(first)
+    git("fetch", "-q", "origin")
+    assert git("rev-parse", "origin/main^{tree}") == tree
+    expected = []
+    for entry in git("ls-tree", "-r", tree).splitlines():
+        mode, _, oid, path = entry.split(maxsplit=3)
+        blob = subprocess.check_output(["git", "-C", work, "cat-file", "blob", oid])
+        kind = {"120000": "link", "100755": "exec", "100644": "file"}[mode]
+        expected.append(f"{kind} ./{path} {hashlib.sha256(blob).hexdigest()}  -")
+    output = bytes.fromhex(report["receipt"]["execution"]["output_hex"]).decode().splitlines()
+    assert sorted(output) == sorted(expected), (output, expected)
+    # The other pass was for the old base. Checked again as the new merge, it lands.
+    merge(second, "has no result from its signer")
+    signed(second, "success")
+    merge(second)
+
+    # A commit pushed after the pass was not checked.
+    third = propose("third", {"third": "3\n"})
+    signed(third, "success")
+    (work / "third").write_text("changed\n")
+    git("commit", "-q", "-a", "-m", "later")
+    git("push", "-q", "origin", "third")
+    merge(third, "has no result from its signer")
+
+    # The candidate decides neither what runs nor what the result is.
+    bad = propose("bad", {"value": "bad", "ci.json": '{"command": ["true"]}'})
+    signed(bad, "failure")
+    merge(bad, "did not succeed")
+    # Another check on this host is another policy, and another key is not the pinned one.
+    easy = policy("easy", "true")
+    signed(bad, "success", easy)
+    merge(bad, "did not succeed")
+    stranger = root / "signer-stranger"
+    run("sc", "keygen", "--out", stranger, env=env)
+    nothing(bad, "the forge did not confirm it", SC_IDENTITY=str(stranger))
+
+    # Unclear results, and trees the sandbox could not hold exactly, are not signed.
+    nothing(bad, "sandbox", policy("slow", "sleep 30", seconds=2))
+    nothing(bad, "sandbox", policy("noisy", "yes"))
+    blob = git("rev-parse", "origin/main:value")
+    commit = git("rev-parse", "origin/main")
+    module = propose("module", {}, index=[f"160000,{commit},module"])
+    nothing(module, "submodule")
+    control = propose("control", {}, index=[f"100644,{blob},.sc/config"])
+    nothing(control, "reserved or unsafe")
+    clash = propose("clash", {"first": "other"}, start="origin/main~2")
+    nothing(clash, "do not merge cleanly")
+    for number in (module, control):
+        merge(number, "has no result from its signer")
+
+    # A failure is sent again until the forge has it, and says so if that never works.
+    shim = root / "signer-shim"
+    shim.mkdir()
+    (shim / "curl").write_text("""#!/bin/sh
+for arg do
+    case "$arg" in
+        *'"signature"'*) if mkdir "$LOST/$$" && test "$(ls "$LOST" | wc -l)" -le "$LOSE"; then exit 7; fi ;;
+    esac
+done
+if [ -n "$RENAME" ]; then "$REAL_CURL" "$@" | sed 's#"siteadmin/gated"#"siteadmin/other"#g'; exit; fi
+exec "$REAL_CURL" "$@"
+""")
+    (shim / "curl").chmod(0o700)
+
+    def losing(count):
+        lost = Path(tempfile.mkdtemp(dir=root))
+        return dict(PATH=f"{shim}:{env['PATH']}", REAL_CURL=shutil.which("curl"), LOST=str(lost), LOSE=str(count))
+
+    stuck = propose("stuck", {"value": "bad"})
+    nothing(stuck, "the check FAILED but the forge did not confirm it", **losing(9))
+    assert recorded(stuck) == []
+    signed(stuck, "failure", **losing(2))
+    nothing(stuck, "answered for another repository", RENAME="1", **losing(0))
+    nothing(first, "not open")
+
+    if data:
+        db = data / "forge.db"
+        assert db.exists(), list(data.iterdir())
+
+        def rewrite(number, state, issued):
+            head = fixture.api(port, f"{base}pulls/{number}")["head"]["sha"]
+            with contextlib.closing(sqlite3.connect(db, timeout=10)) as conn, conn:
+                changed = conn.execute("UPDATE signed_checks SET state = ?, issued = ? WHERE head = ? AND policy = ?",
+                                       (state, issued, head, pin["policy"]))
+                assert changed.rowcount == 1
+
+        # An earlier pass from a faster clock must not outlive this failure.
+        ahead = int(time.time()) + 200
+        rewrite(stuck, "success", ahead)
+        assert signed(stuck, "failure")["check"]["issued"] == ahead + 1
+        merge(stuck, "did not succeed")
+
+        # A pass must not replace a failure that was recorded while its check ran.
+        good = propose("good", {"good": "1"})
+        wait = policy("wait", "sleep 4")
+        patch = {"sc_signed_checks": [json.loads(sign(None, wait).stdout)]}
+        fixture.api(port, base + "branch_protections/main", "PATCH", patch)
+        pin["policy"] = patch["sc_signed_checks"][0]["policy"]
+        signed(good, "success", wait)
+        with subprocess.Popen(["sc", "forge-signer", "--policy", wait, str(good)], env=env, cwd=root,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+            deadline = time.monotonic() + 15
+            while not run("docker", "ps", "-q", "--filter", f"label=sc.sandbox.pid={child.pid}"):
+                assert child.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            time.sleep(1.1)
+            rewrite(good, "failure", int(time.time()))
+            out, err = child.communicate(timeout=30)
+        assert child.returncode and not out and "the forge did not confirm the pass" in err, (out, err)
+        merge(good, "did not succeed")
+
+    assert not list(private_tmp.iterdir())
+    print("PASS signed checks: exact tree, moved base, failure delivery, wrong policy or key, unclear runs unsigned")
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--forge-image")
 args = parser.parse_args()
@@ -848,6 +1076,7 @@ with tempfile.TemporaryDirectory() as tmp:
         bob_signer = next(w for w in reviewer.split() if w.startswith("scl-sig-"))
         sentinels += check_private_pulls(Path(tmp), port, env, alice, bob, signer, bob_signer)
         sentinels += check_team(Path(tmp), port, env)
+        check_signer(Path(tmp), port, env, None if container else data)
         if not container:
             busy = subprocess.run([*maintenance, "--apply"], capture_output=True, timeout=15)
             assert busy.returncode and b"stop sc-forge" in busy.stderr

@@ -1,9 +1,11 @@
 //! System-git mirror bridge (P18, ADR-0028): the spawned `git` binary is
 //! TRANSPORT ONLY — it moves bytes between a local bare mirror and the
-//! network. All object translation stays in-process (import/export in this
+//! network. The one exception is [`fetch_candidate`], which must merge exactly
+//! as `sc-forge` does. All object translation stays in-process (import/export in this
 //! crate). Auth is entirely git's (ssh-agent, credential helpers); its
 //! stderr passes through so failures read like git's own.
 
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -67,11 +69,15 @@ fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
 
 /// As `run_git`, but captures stdout (for rev-parse / ls-remote parsing).
 fn run_git_capture(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let (prog, mut cmd) = git_command(dir, args);
-    let out = cmd.output().map_err(|e| spawn_error(&prog, e))?;
+    let (prog, cmd) = git_command(dir, args);
+    capture(&prog, cmd, args)
+}
+
+fn capture(prog: &str, mut cmd: Command, args: &[&str]) -> anyhow::Result<String> {
+    let out = cmd.output().map_err(|e| spawn_error(prog, e))?;
     if !out.status.success() {
         std::io::Write::write_all(&mut std::io::stderr(), &out.stderr).ok();
-        return Err(exit_error(&prog, args, out.status));
+        return Err(exit_error(prog, args, out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -121,6 +127,88 @@ pub fn remote_default_branch(mirror: &Path) -> anyhow::Result<String> {
         .and_then(|rest| rest.split_whitespace().next())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("could not determine the remote's default branch (ls-remote --symref gave no HEAD symref)"))
+}
+
+/// The merge a pull request would make: both branch tips and the tree Git builds from them.
+pub struct Candidate {
+    pub base: String,
+    pub head: String,
+    pub tree: String,
+}
+
+/// Fetch two branches into a new bare repository at the existing empty directory `dir` and merge
+/// them there, the way `sc-forge` does. What the branches hold is hostile, so Git gets an
+/// environment and configuration made here and nothing from the caller's. Only the fetch sees the token.
+pub fn fetch_candidate(
+    dir: &Path,
+    url: &str,
+    token: &str,
+    base: &str,
+    head: &str,
+) -> anyhow::Result<Candidate> {
+    let scheme = url.split("://").next().unwrap_or_default();
+    let allow = format!("protocol.{scheme}.allow");
+    let header = format!("Authorization: token {token}");
+    let git = |args: &[&str], secret: &[(&str, &str)]| -> anyhow::Result<String> {
+        let (prog, mut cmd) = git_command(dir, args);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("LC_ALL", "C")
+            .env("GIT_DIR", dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let config = [
+            ("core.hooksPath", "/dev/null"),
+            ("maintenance.auto", "false"),
+            ("fetch.fsckObjects", "true"),
+            ("http.followRedirects", "false"),
+            ("http.lowSpeedLimit", "1"),
+            ("http.lowSpeedTime", "60"),
+            ("protocol.allow", "never"),
+            (&allow, "always"),
+        ];
+        let config = config.iter().chain(secret);
+        cmd.env("GIT_CONFIG_COUNT", config.clone().count().to_string());
+        for (i, (key, value)) in config.enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
+        capture(&prog, cmd, args)
+    };
+    git(&["init", "--bare", "--quiet", "--template="], &[])?;
+    let refspecs = [
+        format!("+refs/heads/{base}:refs/sc/base"),
+        format!("+refs/heads/{head}:refs/sc/head"),
+    ];
+    git(
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            url,
+            &refspecs[0],
+            &refspecs[1],
+        ],
+        &[("http.extraHeader", &header)],
+    )?;
+    // shortcut: neither total size nor time is bounded here, so the host limits both. Add a watchdog
+    // like `objio::GitBucket`'s when one signer serves forges it does not trust.
+    let tips = git(&["rev-parse", "refs/sc/base", "refs/sc/head"], &[])?;
+    let (base, head) = tips.trim().split_once('\n').context("expected two tips")?;
+    let tree = git(
+        &["merge-tree", "--write-tree", "--no-messages", base, head],
+        &[],
+    )
+    .context("the branches do not merge cleanly")?;
+    Ok(Candidate {
+        base: base.into(),
+        head: head.into(),
+        tree: tree.trim().into(),
+    })
 }
 
 #[cfg(test)]

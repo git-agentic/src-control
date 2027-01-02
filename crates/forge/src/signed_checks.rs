@@ -1,4 +1,4 @@
-//! Signed check results: `POST /sc/checks` and the merge gate that reads them.
+//! Signed check results: `/sc/checks` and the merge gate that reads them.
 //!
 //! A commit status says what any repository writer chose to post. A signed result is a statement by
 //! one key that a repository administrator pinned on the branch rule: this check, under this
@@ -242,6 +242,38 @@ pub fn post(ctx: &mut Ctx) -> Resp {
             "a result issued at the same time or later is already recorded",
         ),
         Ok(_) => Resp::json(201, &json!({"context": s.context, "state": s.state})),
+        Err(e) => ctx.app.internal(&e),
+    }
+}
+
+/// `GET /repos/{o}/{r}/sc/checks?head=…&base=…`: the recorded results for one merge, each as it was
+/// posted. A signer needs the stored `issued`, because only a later one replaces it.
+pub fn list(ctx: &mut Ctx) -> Resp {
+    let repo = match crate::repo_api::acc(ctx) {
+        Ok(a) => a.repo.id,
+        Err(r) => return r,
+    };
+    let of = |k: &str| ctx.req.param(k).filter(|v| id(v, &[40, 64]));
+    let (Some(head), Some(base)) = (of("head"), of("base")) else {
+        return error(&ctx.app.base, 422, "expected head and base commit ids");
+    };
+    let rows = (|| -> rusqlite::Result<Vec<Value>> {
+        let mut st = ctx.conn.prepare(
+            "SELECT tree, context, policy, state, issued, signer, signature FROM signed_checks \
+             WHERE repo_id = ?1 AND head = ?2 AND base = ?3 ORDER BY context, signer, policy",
+        )?;
+        let rows = st.query_map(params![repo, head, base], |r| {
+            Ok(json!({
+                "head": head, "base": base, "tree": r.get::<_, String>(0)?,
+                "context": r.get::<_, String>(1)?, "policy": r.get::<_, String>(2)?,
+                "state": r.get::<_, String>(3)?, "issued": r.get::<_, i64>(4)?,
+                "signer": r.get::<_, String>(5)?, "signature": r.get::<_, String>(6)?,
+            }))
+        })?;
+        rows.collect()
+    })();
+    match rows {
+        Ok(rows) => Resp::json(200, &Value::Array(rows)).with("cache-control", "no-store".into()),
         Err(e) => ctx.app.internal(&e),
     }
 }

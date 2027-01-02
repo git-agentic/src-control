@@ -15,6 +15,8 @@ const MAX_SANDBOX_OUTPUT_BYTES: usize = 1 << 20;
 const MAX_OUTPUT_HEX_BYTES: usize = MAX_SANDBOX_OUTPUT_BYTES * 2;
 const MAX_KEY_STRING_BYTES: usize = 128;
 const SIGNATURE_HEX_BYTES: usize = 128;
+/// Largest input one job can receive.
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
 /// Raise this whenever a container flag, script or [`Profile`] limit in [`execute`] changes,
 /// so that results from the earlier sandbox are not reused.
 const SANDBOX_REVISION: u32 = 1;
@@ -486,6 +488,26 @@ impl Job<'_> {
     }
 }
 
+/// What a check runs under, whatever files it gets. A branch rule pins this digest (ADR-0080), so
+/// a new [`SANDBOX_REVISION`] needs a new pin.
+#[cfg(unix)]
+pub(crate) fn policy_digest(
+    image: &str,
+    command: &[String],
+    seconds: u32,
+    profile: Profile,
+) -> Result<ObjectId> {
+    let fields = (
+        "sc-forge-policy-v1",
+        image,
+        command,
+        seconds,
+        profile,
+        SANDBOX_REVISION,
+    );
+    Ok(ObjectId::of(&serde_json::to_vec(&fields)?))
+}
+
 pub(crate) fn validate_image(image: &str) -> Result<()> {
     ensure!(
         cfg!(target_os = "linux"),
@@ -525,7 +547,7 @@ pub(crate) fn archive(dir: &Path, snapshot: bool) -> Result<Vec<u8>> {
             ".",
         ]),
         &[],
-        64 << 20,
+        MAX_ARCHIVE_BYTES,
     )?;
     ensure!(status == 0, "could not archive workspace");
     Ok(archive)

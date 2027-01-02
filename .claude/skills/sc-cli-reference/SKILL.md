@@ -499,6 +499,14 @@ cargo run --bin sc -- forge-worker [--once] [--interval 15] [--takeover-after 90
                                               # pulls (P59, ADR-0077; --interval 1..=3600,
                                               # --takeover-after 1..=86400; --once exits after one pass
                                               # and never takes over abandoned claims)
+cargo run --bin sc -- forge-signer --policy <file.json> [--identity <key>] [<pull>]
+                                              # Linux + Docker: merge one open pull itself, run the
+                                              # file's check (context, image, command, seconds, optional
+                                              # profile) in the sandbox on exactly that tree, sign and
+                                              # deliver the result (ADR-0080). Without <pull>: print the
+                                              # sc_signed_checks entry. Exit 0 = a result was recorded
+                                              # (read check.state), else none was confirmed. Needs
+                                              # SC_FORGE_REPO and SC_FORGE_TOKEN
 cargo run --bin sc -- mcp [--allow-write] [--private-pulls] [--allow-checks]
                                               # JSON-RPC 2.0 MCP stdio server over SC_FORGE_REPO
                                               # (read-only by default; --allow-checks requires both
