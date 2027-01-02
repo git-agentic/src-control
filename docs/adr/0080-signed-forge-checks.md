@@ -1,6 +1,7 @@
 # ADR-0080 — Signed checks for ordinary forge pull requests
 
-Proposed. A local prototype exists; nothing runs it yet. Extends
+Proposed. The merge gate and a signer command exist as prototypes; no independent
+host runs the signer yet. Extends
 [ADR-0058](0058-sc-forge-gitea-compatible-git-forge.md).
 
 ## Problem
@@ -47,6 +48,10 @@ and `c`, `ci`, 64 times `d`, `success` and 1798672970 the digest is
 `tree` is what `git merge-tree --write-tree
 base head` gives, so a signer tests the merge, not the head alone.
 
+`GET /api/v1/repos/{owner}/{repo}/sc/checks?head=…&base=…` returns the recorded results for that
+merge, each exactly as it was posted. A signer reads the stored `issued` there, and
+anyone who can read the repository can check the signatures for themselves.
+
 The merge computes its tree, then requires for every listed check a `success`
 from that signer for this head and base, with the same tree and policy. It
 checks the signature again under the key the rule names at that moment. The
@@ -68,6 +73,7 @@ existing ref transaction then publishes only from those two tips.
 - **Use one key per forge.** The signature names the repository, not the forge, so
   a repository of the same name elsewhere that pins the same key accepts the result.
   So does one deleted and created again under the same name. Change the key then.
+- **Use one host per key.** Two hosts with different clocks can replace each other's newer failure.
 
 It does not need `block_on_outdated_branch`: a base that moves makes the result
 stale, and the new result covers the new merge.
@@ -79,15 +85,51 @@ stale, and the new result covers the new merge.
   where the agents run adds nothing.
 - A signer that signs what another machine reports vouches for the delivery, not
   for the test. It has to run the check itself.
+- The check sees the raw files. `.gitattributes` (`eol`, `ident`, `working-tree-encoding`) can make
+  a normal checkout of the same tree differ.
 - Repository administrators can change the rule, and the forge operator can change
   the database or the binary.
 
-There is no signer program yet. The tests sign directly.
+## The signer command
+
+`sc forge-signer --policy FILE NUMBER` (Linux, in `cli`) handles one pull request and exits. It
+
+1. reads the check from its own file: context, image, command, seconds and sandbox size,
+2. fetches both branches into a new repository and computes the merge itself, with none of
+   the user's Git configuration,
+3. writes the raw files of that tree, applying no attributes, filters or line endings,
+4. runs the command in the [sandbox](0062-isolated-agent-execution.md), which gets those files
+   and nothing else (the image's own `tar` unpacks them, so it is part of the policy),
+5. signs `success` for exit status 0 and `failure` for any other confirmed status, and
+   delivers the result.
+
+It prints the signed result and the sandbox receipt as one JSON line. Without a number it
+prints the entry to put in `sc_signed_checks`. The policy digest is the BLAKE3 digest of the
+compact JSON array `["sc-forge-policy-v1", image, command, seconds, profile, revision]`, where
+`revision` is the sandbox revision of ADR-0062. An upgrade that raises it needs a new entry.
+
+- **No result when unclear.** A conflict, a timeout, too much output, a launch error, a
+  submodule, or a name the sandbox would leave out or could not hold (`.git`, `.sc`, not
+  UTF-8) ends with an error and no signature.
+- **A failure is dated after the newest recorded result** and sent up to three times. If
+  the forge never takes it, the command says that an earlier pass may still count.
+- **A pass is dated from before the run, never ahead of the signer's clock,** and sent once. A
+  failure that the same host signs during the run or later therefore outlives it, also when
+  someone holds the pass back and delivers it afterwards. This needs a clock that is not set back.
+- **The forge's answer is checked.** Only results signed by the signer's own key set a time. One
+  in its name that it did not sign ends the run without a signature.
+
+The statement does not name the receipt. The receipt carries its own signature by the same
+key in another domain, for people who want to read the output.
 
 ## What a signer host must guarantee
 
-Not built. These are the conditions for calling a signed result independent of the
-people and agents who write the code.
+These are the conditions for calling a signed result independent of the people and agents
+who write the code. The command covers rows 1 to 5 and the last two. The sixth is only partly
+covered: Git and `tar` are not given the key, and only the fetch is given the token, but they run
+as the same user, who can read both. The rest are properties of a machine, and no such
+machine exists. Until one does, the command shows that the gate works and proves nothing
+about independence. That includes running it under the account the agents use.
 
 | Condition | Meaning | Test before use |
 |---|---|---|
@@ -102,7 +144,7 @@ people and agents who write the code.
 | Starting it grants nothing else | Whoever starts the machine can only start it | The same account cannot edit or read the machine |
 | Runs leave nothing behind | A fresh disk from a pinned image for every run | A file left by one run is absent in the next |
 | Unclear means no pass | A timeout, crash or lost connection signs no success | Killing it at each step of a first run leaves the merge refused |
-| A failure must arrive | An earlier pass for the same merge stands until the forge takes a later failure. A 409 or a lost connection for a failure is an alarm: sign it again with a higher `issued`. The forge does not report the stored `issued` yet, so add that first | Pass, then fail with a slower clock: the merge ends up refused |
+| A failure must arrive | An earlier pass for the same merge stands until the forge takes a later failure. A 409 or a lost connection for a failure is an alarm: sign it again with a higher `issued` | Pass, then fail with a slower clock: the merge ends up refused |
 
 Limits that remain when all of these hold:
 
@@ -120,6 +162,15 @@ Limits that remain when all of these hold:
 - **The forge and its administrators come first.** Whoever can edit the forge's
   files, replace its binary or use an administrator token can drop the rule. A
   separate signer adds nothing while agents can do that.
+
+## Next: bind the reviewed decision
+
+Issue #544 also asks for the decision and acceptance criteria a person reviewed to be bound to
+the tree. A signed check does not do that, and the signer must not claim it: a program can
+prove which text it was given, not that anyone agreed to it. The proposal is to add the
+digest of the decision record as one more signed field of the approval below. That
+would settle the order: where approval keys live, then the approval gate with that field, then the
+steps after the merge (artifact and deployment).
 
 ## Next gate: approval by a named person
 
@@ -179,6 +230,11 @@ Acceptance tests, each differing from a passing case in one thing:
   during a merge, merge conflicts, and a Git process that still holds the base.
 - `a_failure_that_arrives_after_the_gate_does_not_stop_that_merge`.
 - The unit tests in `signed_checks.rs` and `protection.rs`.
+- The signer: `check_signer` in `crates/forge/tests/agent_workflows.py` runs the real command, sandbox
+  and server. It compares every file the check saw with the signed tree, and covers a moved base, a wrong
+  policy or key, unclear runs, lost deliveries, a clock that runs ahead, a result the key did not sign and a
+  failure recorded during a run. In `gitio`, `a_written_tree_is_exact_or_refused` covers the files and
+  `a_candidate_fetch_ignores_the_user_and_follows_nothing` the fetch.
 
 Schema 9 adds one column and one table; older binaries refuse the upgraded
 directory. A directory made by an early build of this prototype has another key on

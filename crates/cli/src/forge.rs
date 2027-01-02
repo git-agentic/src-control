@@ -59,7 +59,7 @@ pub(super) fn import_bundles(paths: &[PathBuf], confirm: &[String]) -> Result<()
     Ok(())
 }
 
-fn request(path: &str, body: Option<Value>) -> Result<Value> {
+pub(super) fn request(path: &str, body: Option<Value>) -> Result<Value> {
     let repo =
         std::env::var("SC_FORGE_REPO").context("set SC_FORGE_REPO to https://host/owner/repo")?;
     let token = std::env::var("SC_FORGE_TOKEN").context("set SC_FORGE_TOKEN")?;

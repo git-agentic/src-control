@@ -1125,9 +1125,12 @@ P28 review follow-ons, the port de-flake, the clippy allow-list) are recorded in
   - Project checks as a service: a separate runner that holds the signing key,
     a scheduler, dependent tasks, output artifacts, and `--profile`/`--proofs`
     for `sc agent` and private-pull checks. Today one command runs one check.
-  - Merge evidence for ordinary forge pulls: a signer for the signed checks that
-    branch rules can require (prototype, ADR-0080), required approvals bound to a
-    person's key (designed there), short failure cards, then batching if re-checks
+  - Merge evidence for ordinary forge pulls (#544). The signed checks that branch
+    rules can require and `sc forge-signer`, which runs and signs them, are
+    prototypes (ADR-0080). Left, in order: a machine for the signer that authors
+    and agents cannot reach, required approvals bound to a person's key (its home is
+    undecided) and, as proposed there, to the digest of the reviewed decision,
+    then artifact and deployment evidence. Also short failure cards, and batching if re-checks
     prove costly (`docs/research/git-mq-evaluation.md`). `block_on_outdated_branch`
     is built (ADR-0058 addendum).
   - Online/server-side compaction for `sc+forge::` native storage (P51 ships

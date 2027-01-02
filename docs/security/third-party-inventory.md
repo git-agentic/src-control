@@ -46,9 +46,9 @@ most accepted advisories in `audit.yml`'s documented ignore list).
 |---|---|---|
 | GitHub Actions (SHA-pinned: actions/checkout, dtolnay/rust-toolchain, Swatinem/rust-cache, rustsec/audit-check, github/codeql-action, ossf/scorecard-action, actions/setup-node, actions/upload-artifact, actions/download-artifact, actions/attest) | `.github/workflows/` | CI, advisory audit, CodeQL, Scorecard, SBOMs, candidate staging & SLSA attestations |
 | Dependabot | `.github/dependabot.yml` | Version + security updates: cargo, npm, github-actions |
-| system `git` / `ssh` | runtime (P12/P18/P38/P39) | Spawned for `ssh://` transport, hosted-Git bridge, `sc-forge` CGI/Git (≥2.40), and `sc+git::` carrier (`SC_SSH`/`SC_GIT`/`SC_FORGE_GIT` override) |
-| system `curl` (≥8.3) | runtime (P50 / forge CLI) | Spawned by `objio::ForgeBucket` (`sc+forge::`) and `sc watch`/`forge`/`forge-trust`/`forge-worker`/`mcp` |
-| `docker`, GNU `tar`, `bash`, GNU `timeout`/`head`, `/bin/sh`, `ps` | runtime (Linux/Unix) | Spawned by `sc ws sandbox`, `sc agent`, `private_check`, `sc forge-worker`, `crates/forge/ci/check.sh`, `objio::GitBucket` watchdog (`/bin/sh`), and `sc-forge` orphan cleanup (`ps`) |
+| system `git` / `ssh` | runtime (P12/P18/P38/P39) | Spawned for `ssh://` transport, hosted-Git bridge, `sc forge-signer`, `sc-forge` CGI/Git (≥2.40), and `sc+git::` carrier (`SC_SSH`/`SC_GIT`/`SC_FORGE_GIT` override) |
+| system `curl` (≥8.3) | runtime (P50 / forge CLI) | Spawned by `objio::ForgeBucket` (`sc+forge::`) and `sc watch`/`forge`/`forge-trust`/`forge-worker`/`forge-signer`/`mcp` |
+| `docker`, GNU `tar`, `bash`, GNU `timeout`/`head`, `/bin/sh`, `ps` | runtime (Linux/Unix) | Spawned by `sc ws sandbox`, `sc agent`, `private_check`, `sc forge-worker`, `sc forge-signer`, `crates/forge/ci/check.sh`, `objio::GitBucket` watchdog (`/bin/sh`), and `sc-forge` orphan cleanup (`ps`) |
 | Container base & test images | `crates/forge/Dockerfile`, CI/sandbox | Digest-pinned `rust:1.96.1-bookworm`, `debian:trixie-slim` (with Debian `git`, `ca-certificates`, `tini`, `sqlite3`), and pinned `busybox` |
 | Rust toolchain 1.96.1 (plus `nightly` + `cargo-fuzz` in `fuzz.yml`), Node.js 24, `cargo-cyclonedx` | `rust-toolchain.toml`, `.github/workflows/` | Pinned build, fuzz, and CycloneDX SBOM toolchain |
 

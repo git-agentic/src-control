@@ -921,6 +921,11 @@ fn only_the_pinned_signer_can_vouch_for_a_merge() {
     );
     assert_eq!(r.status, 204, "{}", r.msg());
     assert_eq!(post(&reader, signed.clone()).0, 403);
+    let recorded = format!(
+        "/sc/checks?head={head}&base={}",
+        good["base"].as_str().unwrap()
+    );
+    assert_eq!(w.as_(&reader, "GET", &recorded, None).json(), json!([]));
     for change in [
         json!({"sc_signed_checks": []}),
         json!({"sc_signed_checks":
@@ -931,7 +936,21 @@ fn only_the_pinned_signer_can_vouch_for_a_merge() {
     }
 
     // The control: the same result, untouched and delivered by the author, lands that tree.
-    assert_eq!(post(&dev, signed).0, 201);
+    assert_eq!(post(&dev, signed.clone()).0, 201);
+    // Anyone who can read the repository gets the result back as it was signed, for this merge only.
+    assert_eq!(
+        w.as_(&reader, "GET", &recorded, None).json(),
+        json!([signed])
+    );
+    for (query, status) in [
+        (format!("?head={head}&base={head}"), 200),
+        (format!("?head={head}"), 422),
+        (format!("?head={head}&base=main"), 422),
+    ] {
+        let r = w.as_(&reader, "GET", &format!("/sc/checks{query}"), None);
+        assert_eq!(r.status, status, "{query}");
+        assert!(status != 200 || r.json() == json!([]), "{query}");
+    }
     let r = w.as_(
         &dev,
         "POST",
@@ -996,6 +1015,12 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
     assert_eq!(post(&fail), 201);
     assert_eq!(post(&pass), 409);
     assert_eq!(post(&with(&pass, json!({"issued": 103}))), 409);
+    // The signer can see which time it has to pass.
+    let query = format!("/sc/checks?head={a}&base={}", ra["base"].as_str().unwrap());
+    let rows = w.as_(&dev, "GET", &query, None).json();
+    let mine = rows.as_array().unwrap().iter();
+    let mine: Vec<_> = mine.filter(|r| r["policy"] == json!(policy)).collect();
+    assert_eq!(mine, [&signer.sign(REPO, &fail)]);
     let status = json!({"state": "success", "context": "ci"});
     let r = w.api("POST", &format!("/statuses/{a}"), Some(status));
     assert_eq!(r.status, 201);

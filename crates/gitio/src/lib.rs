@@ -103,11 +103,151 @@ pub(crate) fn import_tree(
         .context("storing imported tree")
 }
 
+/// Write the files of Git tree `tree` into the new directory `dir`, byte for byte: no attribute,
+/// filter or line-ending rule applies. What a later archive would leave out or a checkout cannot
+/// hold (submodules, `.git`, `.sc`, names that are not UTF-8) is an error, so the files are either
+/// exactly that tree or there is no result. `limit` bounds the size of a tar archive of them.
+#[cfg(unix)]
+pub fn write_tree(repo: &Path, tree: &str, dir: &Path, limit: u64) -> Result<()> {
+    let repo = gix::open_opts(repo, gix::open::Options::isolated())?;
+    let tree = gix::ObjectId::from_hex(tree.as_bytes())?;
+    write_entries(&repo, tree, dir, &mut { limit })
+}
+
+#[cfg(unix)]
+fn write_entries(
+    repo: &gix::Repository,
+    tree: gix::ObjectId,
+    dir: &Path,
+    left: &mut u64,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    // Every step below fails on an existing path, so nothing is written through a planted link.
+    std::fs::create_dir(dir)?;
+    let tree = repo.find_object(tree)?.try_into_tree()?;
+    for entry in tree.iter() {
+        let entry = entry?;
+        let name = std::str::from_utf8(entry.filename()).context("a file name is not UTF-8")?;
+        anyhow::ensure!(
+            !name.contains('/')
+                && !name.eq_ignore_ascii_case(".git")
+                && scl_core::check_tree_path(name, false).is_ok(),
+            "the tree holds the reserved or unsafe name {name:?}"
+        );
+        let (kind, id, path) = (entry.mode().kind(), entry.oid().to_owned(), dir.join(name));
+        let size = match kind {
+            GitEntryKind::Commit => anyhow::bail!("the tree holds the submodule {name:?}"),
+            GitEntryKind::Tree => 0,
+            _ => repo.find_header(id)?.size(),
+        };
+        // A tar entry is a 512-byte header and whole 512-byte blocks.
+        *left = size
+            .checked_next_multiple_of(512)
+            .and_then(|blocks| left.checked_sub(blocks)?.checked_sub(512))
+            .context("the tree is too large for the sandbox")?;
+        if kind == GitEntryKind::Tree {
+            write_entries(repo, id, &path, left)?;
+            continue;
+        }
+        let blob = repo.find_object(id)?.try_into_blob()?;
+        if kind == GitEntryKind::Link {
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&blob.data), &path)?;
+            continue;
+        }
+        let exec = kind == GitEntryKind::BlobExecutable;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(if exec { 0o755 } else { 0o644 })
+            .open(&path)?
+            .write_all(&blob.data)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use scl_core::StoreConfig;
     use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_tree_is_exact_or_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("scl-gitio-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = gix::init_bare(root.join("git")).unwrap();
+        let tree = |entries: &[(GitEntryKind, &[u8], gix::ObjectId)]| {
+            let entries = entries
+                .iter()
+                .map(|(kind, name, oid)| gix::objs::tree::Entry {
+                    mode: (*kind).into(),
+                    filename: name.to_vec().into(),
+                    oid: *oid,
+                })
+                .collect();
+            let id = repo.write_object(gix::objs::Tree { entries }).unwrap();
+            id.detach()
+        };
+        let blob = |data: &[u8]| repo.write_blob(data).unwrap().detach();
+        let write = |id: gix::ObjectId, name: &str, limit: u64| {
+            let out = root.join(name);
+            write_tree(&root.join("git"), &id.to_string(), &out, limit).map(|()| out)
+        };
+        use GitEntryKind::{Blob, BlobExecutable, Commit, Link, Tree as Dir};
+        // Rules a checkout or `git archive` would follow.
+        let rules = b"* text eol=crlf ident\nhidden export-ignore\nstamp export-subst\n";
+        let stamp = b"$Format:%H$ $Id$\n";
+        let sub = tree(&[(BlobExecutable, b"run", blob(b"#!/bin/sh\n"))]);
+        let good = tree(&[
+            (Blob, b".gitattributes", blob(rules)),
+            (Dir, b"bin", sub),
+            (Blob, b"hidden", blob(b"kept\n")),
+            (Link, b"link", blob(b"../outside")),
+            (Blob, b"stamp", blob(stamp)),
+        ]);
+        // Six headers and five contents of one block each.
+        let size = 512 * (6 + 5);
+        let out = write(good, "good", size).unwrap();
+        assert_eq!(std::fs::read(out.join(".gitattributes")).unwrap(), rules);
+        assert_eq!(std::fs::read(out.join("hidden")).unwrap(), b"kept\n");
+        assert_eq!(std::fs::read(out.join("stamp")).unwrap(), stamp);
+        assert_eq!(
+            std::fs::read_link(out.join("link")).unwrap(),
+            Path::new("../outside")
+        );
+        let exec = |p: &str| out.join(p).metadata().unwrap().permissions().mode() & 0o100 != 0;
+        assert!(exec("bin/run") && !exec("stamp"));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5);
+
+        let refused = |id, name: &str, limit, why: &str| {
+            let error = write(id, name, limit).unwrap_err().to_string();
+            assert!(error.contains(why), "{name}: {error}");
+        };
+        refused(good, "large", size - 1, "too large");
+        let x = blob(b"x");
+        let module = tree(&[(Commit, b"module", x)]);
+        refused(module, "module", 1 << 20, "submodule");
+        for (i, name) in [&b".sc"[..], b".git", b".GIT", b"a/b", b".."]
+            .iter()
+            .enumerate()
+        {
+            let bad = tree(&[(Blob, name, x)]);
+            refused(bad, &format!("name{i}"), 1 << 20, "reserved or unsafe");
+            let nested = tree(&[(Dir, b"d", bad)]);
+            refused(nested, &format!("nested{i}"), 1 << 20, "reserved or unsafe");
+        }
+        refused(tree(&[(Blob, b"\xff", x)]), "bytes", 1 << 20, "not UTF-8");
+        // A link and a directory of the same name must not write outside.
+        std::fs::create_dir(root.join("outside")).unwrap();
+        let twice = tree(&[(Link, b"d", blob(b"../outside")), (Dir, b"d", sub)]);
+        refused(twice, "twice", 1 << 20, "exists");
+        assert_eq!(std::fs::read_dir(root.join("outside")).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+    }
 
     #[test]
     fn names_that_collide_as_utf8_are_refused() {

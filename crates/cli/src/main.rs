@@ -7,6 +7,8 @@
 mod agent;
 mod forge;
 mod sandbox;
+#[cfg(unix)]
+mod signer;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,6 +125,19 @@ enum Cmd {
         /// Seconds before another worker's unchanged claim counts as abandoned.
         #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=86400))]
         takeover_after: u64,
+    },
+    /// Run the host's own check on what a pull request would merge and sign the result (Linux).
+    /// Without a number, print the entry for the branch rule's sc_signed_checks.
+    #[cfg(unix)]
+    ForgeSigner {
+        /// JSON file on this host: context, image, command, seconds and optional profile.
+        #[arg(long)]
+        policy: PathBuf,
+        /// V2 identity whose signing key the branch rule pins.
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        /// Open pull request in SC_FORGE_REPO.
+        pull: Option<std::num::NonZeroU64>,
     },
     /// Serve repository tools over MCP stdio (read-only by default).
     Mcp {
@@ -1450,6 +1465,12 @@ fn real_main() -> Result<()> {
             std::time::Duration::from_secs(interval),
             std::time::Duration::from_secs(takeover_after),
         ),
+        #[cfg(unix)]
+        Cmd::ForgeSigner {
+            policy,
+            identity,
+            pull,
+        } => signer::run(&policy, identity, pull),
         Cmd::Mcp {
             allow_write,
             private_pulls,

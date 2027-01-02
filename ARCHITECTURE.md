@@ -64,7 +64,7 @@ AEAD (XChaCha20-Poly1305), X25519 ECDH, HKDF-SHA256, Ed25519, and Argon2 with
 good ergonomics, all pure-Rust. Git import/export interop is in-process via
 **`gix`** (pure-Rust Git). System subprocesses are quarantined to explicit
 boundaries: the system `git` binary is spawned only by `gitio::bridge` (P18
-hosted-Git mirror bridge), `objio::GitBucket` (P39 `sc+git::` carrier), and
+hosted-Git mirror bridge and the merge `sc forge-signer` checks), `objio::GitBucket` (P39 `sc+git::` carrier), and
 `crates/forge` (`sc-forge` CGI/Git operations); `objio::ForgeBucket` (P50
 `sc+forge::`) and CLI forge tools spawn `curl` (≥8.3); and isolated agent/CI
 checks spawn `docker` and GNU `tar` on Linux.
@@ -1645,6 +1645,12 @@ key is unaccepted. Only keys named directly on the command line auto-accept;
   claims work via lockless signed start events (up to 10 starts per reviewed
   pair), and takes over abandoned claims after a local `--takeover-after` delay
   while reviews continue concurrently. See ADR-0077.
+
+- **Signed checks for ordinary pulls (prototype, ADR-0080):** A branch rule can
+  require a result signed by a pinned key for the exact head, base, tree and
+  policy. `sc forge-signer` computes the merge through `gitio`, runs the host's
+  own check on the raw tree in the sandbox and signs the confirmed exit status.
+  It is independent evidence only on a machine the authors cannot reach.
 
 ## Post-v0.14.0 security hardening (#500, #501, #502)
 
