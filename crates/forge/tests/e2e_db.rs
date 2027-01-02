@@ -196,24 +196,48 @@ fn a_write_that_had_to_wait_decides_on_what_it_waited_for() {
 }
 
 /// A new release can need a newer Git. Found out after the upgrade, that would leave a directory
-/// the old release refuses.
+/// the old release refuses. Neither an empty directory nor an older one may be touched.
 #[test]
 fn a_server_that_cannot_run_git_leaves_the_database_alone() {
     let d = std::env::temp_dir().join(format!("scl-forge-nogit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    let out = Command::new(env!("CARGO_BIN_EXE_sc-forge"))
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .args(["--public-url", "http://127.0.0.1", "--data-dir"])
-        .arg(&d)
-        .env("SC_FORGE_GIT", "/bin/echo") // does not print a Git version
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(
-        !out.status.success() && said.contains("git version"),
-        "{said}"
-    );
+    let serve = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sc-forge"))
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .args(["--public-url", "http://127.0.0.1", "--data-dir"])
+            .arg(&d)
+            .env("SC_FORGE_GIT", "/bin/echo") // does not print a Git version
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            !out.status.success() && said.contains("git version"),
+            "{said}"
+        );
+    };
+    serve();
     assert!(!db::db_path(&d).exists());
+
+    let pw = scl_crypto::generate_token();
+    scl_forge::admin::user_create(&d, "ada", &pw, "ada@example.invalid", true, false).unwrap();
+    // Take back what schema 9 added: this is a schema 8 directory.
+    db::connect(&d)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE signed_checks; ALTER TABLE branch_protections DROP COLUMN signed_checks;
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    let state = || -> (i64, String, i64) {
+        let sql = "SELECT user_version, (SELECT group_concat(login || password_hash) FROM users),
+             (SELECT count(*) FROM sqlite_schema) FROM pragma_user_version";
+        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        db::connect(&d).unwrap().query_row(sql, [], row).unwrap()
+    };
+    let before = state();
+    assert_eq!(before.0, 8);
+    serve();
+    assert_eq!(state(), before);
     std::fs::remove_dir_all(&d).unwrap();
     assert!(!d.exists());
 }

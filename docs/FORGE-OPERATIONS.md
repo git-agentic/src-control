@@ -772,10 +772,17 @@ behaves like any killed git process (the transfer fails, the next maintenance pa
 ## Upgrades
 
 Take the stopped backup above before upgrading and keep the old binary. Start the new binary alone and check the new
-schema and recovered state before admitting writes. Startup rewrites hooks and migrates forward only. It checks Git first
-and then upgrades the schema in one step, so a start that fails on Git, on a full disk or halfway through the upgrade
-leaves the schema as it was and the old binary still opens the directory. For rollback after that, stop
-the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
+schema and recovered state before admitting writes. Startup migrates forward only, then rewrites hooks.
+
+If the first start of the new binary fails, what failed decides the way back:
+
+- **The Git check, or the schema upgrade itself** (a full disk, a kill): the schema is as it was, because the upgrade is
+  one transaction after the Git check. The old binary still opens the directory.
+- **Anything after the upgrade** (installing hooks, reconciling, binding the port), even if the cause is also a full disk:
+  the schema is already new and the old binary refuses it. Fix the cause and start the new binary again, or roll back
+  with the backup from before the upgrade.
+
+`PRAGMA user_version` shows which case it is. For rollback with the backup, stop the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
 Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
 
 ### Schema 6 to 8 rehearsal
