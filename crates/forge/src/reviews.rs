@@ -373,6 +373,25 @@ pub fn list_comments(ctx: &mut Ctx) -> Resp {
     )
 }
 
+/// Insert a comment, unless the pull request has [`MAX_COMMENTS`] (`None`). One statement, so that
+/// concurrent posters cannot all pass the limit.
+pub fn insert_comment(
+    conn: &rusqlite::Connection,
+    repo_id: i64,
+    number: i64,
+    author: i64,
+    text: &str,
+    now: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let added = conn.execute(
+        "INSERT INTO issue_comments (repo_id, number, author_id, body, created_unix, updated_unix) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?5 WHERE \
+         (SELECT COUNT(*) FROM issue_comments WHERE repo_id = ?1 AND number = ?2) < ?6",
+        params![repo_id, number, author, text, now, MAX_COMMENTS],
+    )?;
+    Ok((added > 0).then(|| conn.last_insert_rowid()))
+}
+
 /// `POST /repos/{o}/{r}/issues/{n}/comments`.
 pub fn create_comment(ctx: &mut Ctx) -> Resp {
     let a = match acc(ctx) {
@@ -396,25 +415,18 @@ pub fn create_comment(ctx: &mut Ctx) -> Resp {
     if text.len() > MAX_TEXT {
         return error(&ctx.app.base, 422, "[Body]: too long");
     }
-    match pulls::comment_count(ctx.conn, a.repo.id, n) {
-        Ok(c) if c >= MAX_COMMENTS => {
+    let t = now();
+    let id = match insert_comment(ctx.conn, a.repo.id, n, ctx.who.user.id, &text, t) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
             return error(
                 &ctx.app.base,
                 422,
                 "this pull request has too many comments",
             )
         }
-        Ok(_) => {}
         Err(e) => return ctx.app.internal(&e),
-    }
-    let t = now();
-    if let Err(e) = ctx.conn.execute(
-        "INSERT INTO issue_comments (repo_id, number, author_id, body, created_unix, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-        params![a.repo.id, n, ctx.who.user.id, text, t],
-    ) {
-        return ctx.app.internal(&e);
-    }
-    let id = ctx.conn.last_insert_rowid();
+    };
     match comment_json(ctx, &a, n, id, ctx.who.user.id, &text, t, t) {
         Ok(v) => Resp::json(201, &v),
         Err(r) => r,

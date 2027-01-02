@@ -410,7 +410,6 @@ fn run_serve(a: ServeArgs) -> Result<()> {
     // lock is held until this function returns.
     let _data_lock =
         scl_forge::lifecycle::DirLock::acquire(&a.data_dir).map_err(anyhow::Error::msg)?;
-    db::open_for_serve(&a.data_dir)?;
     let git_bin =
         scl_forge::gitproc::find_git().context("git not found: install git or set SC_FORGE_GIT")?;
     let git = std::sync::Arc::new(scl_forge::gitproc::Git::new(
@@ -420,6 +419,8 @@ fn run_serve(a: ServeArgs) -> Result<()> {
     )?);
     let git_version = scl_forge::gitproc::check_version(&git).map_err(anyhow::Error::msg)?;
     scl_forge::log::info_line(&git_version);
+    // After the Git check: once upgraded, the previous release refuses this directory.
+    db::open_for_serve(&a.data_dir)?;
     scl_forge::hook::install(
         &std::fs::canonicalize(&a.data_dir)?,
         &std::env::current_exe().context("cannot find the sc-forge binary")?,
