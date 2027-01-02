@@ -1665,7 +1665,8 @@ SIGKILL during merges, restarted and checked), and the `bypass_matrix_*` tests i
 - **`sc forge-signer` takes nothing it signs from the pull request (ADR-0080).** It computes the merge, writes the raw tree,
   runs a check from its own file in the sandbox and signs the confirmed exit status. Hostile attributes do not change
   the files, and trees the sandbox could not hold exactly get no result (`a_written_tree_is_exact_or_refused`,
-  `check_signer` in `agent_workflows.py`). The sandbox gets neither the key nor the token. Git and `tar` handle hostile
+  `check_signer` in `agent_workflows.py`). It builds on no recorded time its key did not sign, and its fetch ignores the
+  user's Git configuration and follows no redirect. The sandbox gets neither the key nor the token. Git and `tar` handle hostile
   content outside it as the same user, so a flaw in either reaches both. The fetch
   is bounded only by the forge and the host, so a huge branch can fill the temporary directory (no result). The candidate's own build and tests decide
   the exit status, and a container escape reaches the key. Run where the authors can log in, it is not independent.

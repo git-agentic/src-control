@@ -169,7 +169,8 @@ This is a prototype. Turning it on blocks every merge until something signs resu
 
 `sc forge-signer` runs the check and signs what it saw. It needs Linux, the
 [sandbox requirements](adr/0062-isolated-agent-execution.md), curl and the Git version the forge runs. Another
-version can build another tree, which the forge then refuses. Describe the check in a file that is not in the repository:
+version can build another tree, which the forge then refuses. A forge on Git 2.43, 2.44 or 2.45.0 to 2.45.2 does so for
+paths with merge attributes even when the versions match. Describe the check in a file that is not in the repository:
 
 ```json
 {"context": "ci", "image": "example/ci@sha256:<digest>", "command": ["sh", "-ec", "make test"], "seconds": 300, "profile": "standard"}
@@ -190,7 +191,8 @@ has one. A killed run can leave `sc-signer-*` in the temporary directory. After 
 revision, print the entry again and update the rule.
 
 The printed receipt holds the check's output, which can contain repository content. Keep it as private as the repository.
-The fetch has no size or total time limit, so give the temporary directory a quota.
+The fetch has no size or total time limit, so give the temporary directory a quota. `/tmp` is often in memory, where a
+huge fetch uses up RAM. A run that a time limit kills prints no alarm, and an earlier pass keeps counting.
 
 **Where it runs decides what it proves.** The command builds the merge, runs the check and signs the outcome without
 taking any of them from the pull request. That is independent evidence only on a machine that the people and agents

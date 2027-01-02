@@ -939,6 +939,30 @@ def check_signer(root, port, env, data):
     signed(second, "success")
     merge(second)
 
+    # A host whose clock runs ahead passes a check that soon stops passing. This host's own pass would
+    # have to be dated ahead too, and could be kept back and replayed over a failure it signs later.
+    clock = root / "clock"
+    clock.with_suffix(".c").write_text("""
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+int clock_gettime(clockid_t id, struct timespec *t) {
+    int r = syscall(SYS_clock_gettime, id, t);
+    if (r == 0 && id == CLOCK_REALTIME) t->tv_sec += atoi(getenv("CLOCK_AHEAD"));
+    return r;
+}
+""")
+    run("cc", "-shared", "-fPIC", "-o", clock, clock.with_suffix(".c"))
+    until = int(time.time()) + 30
+    aging = policy("aging", f'test "$(date +%s)" -lt {until}')
+    aged = propose("aged", {"aged": "1"})
+    ahead = signed(aged, "success", aging, LD_PRELOAD=str(clock), CLOCK_AHEAD="200")["check"]["issued"]
+    assert ahead > time.time() + 100
+    nothing(aged, "dated ahead of this clock", aging)
+    assert time.time() < until, "too slow to tell a refused pass from a failure"
+
     # A commit pushed after the pass was not checked.
     third = propose("third", {"third": "3\n"})
     signed(third, "success")
@@ -982,7 +1006,7 @@ for arg do
         *'"signature"'*) if mkdir "$LOST/$$" && test "$(ls "$LOST" | wc -l)" -le "$LOSE"; then exit 7; fi ;;
     esac
 done
-if [ -n "$RENAME" ]; then "$REAL_CURL" "$@" | sed 's#"siteadmin/gated"#"siteadmin/other"#g'; exit; fi
+if [ -n "$RENAME" ]; then "$REAL_CURL" "$@" | sed "s#\"siteadmin/gated\"#\"$RENAME\"#g"; exit; fi
 exec "$REAL_CURL" "$@"
 """)
     (shim / "curl").chmod(0o700)
@@ -995,8 +1019,16 @@ exec "$REAL_CURL" "$@"
     nothing(stuck, "the check FAILED but the forge did not confirm it", **losing(9))
     assert recorded(stuck) == []
     signed(stuck, "failure", **losing(2))
-    nothing(stuck, "answered for another repository", RENAME="1", **losing(0))
+    for other in ("siteadmin/other", "gated"):
+        nothing(stuck, "answered for another repository", RENAME=other, **losing(0))
     nothing(first, "not open")
+
+    # The failure is dated after the pass from the fast clock, so that pass stops counting.
+    patch = {"sc_signed_checks": [json.loads(sign(None, aging).stdout)]}
+    fixture.api(port, base + "branch_protections/main", "PATCH", patch)
+    time.sleep(max(0, until + 1 - time.time()))
+    assert signed(aged, "failure", aging)["check"]["issued"] == ahead + 1
+    merge(aged, "did not succeed")
 
     if data:
         db = data / "forge.db"
@@ -1009,11 +1041,9 @@ exec "$REAL_CURL" "$@"
                                        (state, issued, head, pin["policy"]))
                 assert changed.rowcount == 1
 
-        # An earlier pass from a faster clock must not outlive this failure.
-        ahead = int(time.time()) + 200
-        rewrite(stuck, "success", ahead)
-        assert signed(stuck, "failure")["check"]["issued"] == ahead + 1
-        merge(stuck, "did not succeed")
+        # A recorded time this key did not sign is never built on.
+        rewrite(stuck, "success", int(time.time()) + 200)
+        nothing(stuck, "in this signer's name that it did not sign")
 
         # A pass must not replace a failure that was recorded while its check ran.
         good = propose("good", {"good": "1"})

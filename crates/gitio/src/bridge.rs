@@ -129,6 +129,17 @@ pub fn remote_default_branch(mirror: &Path) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("could not determine the remote's default branch (ls-remote --symref gave no HEAD symref)"))
 }
 
+/// The branch names `sc-forge` allows (its `refname.rs`, which this crate cannot link). Git's messages
+/// print a name as it is, so one with control characters must not get that far.
+fn valid_branch(name: &str) -> bool {
+    name.len() <= 255
+        && name != "@"
+        && !name.starts_with('-')
+        && !name.chars().any(char::is_control)
+        && gix::validate::reference::branch_name(format!("refs/heads/{name}").as_str().into())
+            .is_ok()
+}
+
 /// The merge a pull request would make: both branch tips and the tree Git builds from them.
 pub struct Candidate {
     pub base: String,
@@ -146,6 +157,12 @@ pub fn fetch_candidate(
     base: &str,
     head: &str,
 ) -> anyhow::Result<Candidate> {
+    for name in [base, head] {
+        anyhow::ensure!(
+            valid_branch(name),
+            "the forge named the invalid branch {name:?}"
+        );
+    }
     let scheme = url.split("://").next().unwrap_or_default();
     let allow = format!("protocol.{scheme}.allow");
     let header = format!("Authorization: token {token}");
@@ -189,6 +206,7 @@ pub fn fetch_candidate(
             "fetch",
             "--quiet",
             "--no-tags",
+            "--no-recurse-submodules",
             url,
             &refspecs[0],
             &refspecs[1],
@@ -200,7 +218,14 @@ pub fn fetch_candidate(
     let tips = git(&["rev-parse", "refs/sc/base", "refs/sc/head"], &[])?;
     let (base, head) = tips.trim().split_once('\n').context("expected two tips")?;
     let tree = git(
-        &["merge-tree", "--write-tree", "--no-messages", base, head],
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            "--end-of-options",
+            base,
+            head,
+        ],
         &[],
     )
     .context("the branches do not merge cleanly")?;
@@ -372,6 +397,184 @@ mod tests {
             "push must land the mirror head on the hub"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_branch_names_the_forge_allows_reach_git() {
+        for ok in ["main", "feat/x", "release-1.2", "ünï", "x_y", "lower/HEAD"] {
+            assert!(valid_branch(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "/a",
+            "a/",
+            "a//b",
+            "a..b",
+            "main~1",
+            "main^",
+            "HEAD:path",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\0b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a@{u}",
+            "@",
+            "HEAD",
+            ".hidden",
+            "a/.hidden",
+            "x.lock",
+            "a/x.lock",
+            "a.",
+            "a\x1b[31m",
+            "a\u{9b}31m",
+        ] {
+            assert!(!valid_branch(bad), "{bad:?}");
+        }
+        assert!(valid_branch(&"x".repeat(255)) && !valid_branch(&"x".repeat(256)));
+        let none = Path::new("/nonexistent");
+        for (base, head) in [("main", "a\x1b[31m"), ("a\x1b[31m", "main")] {
+            let error = fetch_candidate(none, "https://host.invalid/o/r.git", "t", base, head)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("invalid branch") && !error.contains('\x1b'),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// The signer's Git follows nothing but its arguments, and only the named server gets the token.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_fetch_ignores_the_user_and_follows_nothing() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        // The run below that has the hostile environment. Other tests must not see it.
+        if let (Ok(url), Ok(dir)) = (std::env::var("SC_TEST_URL"), std::env::var("SC_TEST_DIR")) {
+            let got = fetch_candidate(Path::new(&dir), &url, "sesame", "main", "side");
+            println!("fetched {}", got.unwrap().head);
+            return;
+        }
+        let _g = GIT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = tmp("candidate");
+        let here = Path::new(".");
+        let hub = |name: &str| {
+            let work = root.join(format!("{name}-work"));
+            run_git(here, &["init", "-q", "-b", "main", work.to_str().unwrap()]).unwrap();
+            for (branch, file) in [("main", "a"), ("side", name)] {
+                run_git(&work, &["checkout", "-q", "-B", branch]).unwrap();
+                std::fs::write(work.join(file), name).unwrap();
+                run_git(&work, &["add", "-A"]).unwrap();
+                let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+                let commit = ["commit", "-q", "-m", name];
+                run_git(&work, &[&who[..], &commit[..]].concat()).unwrap();
+            }
+            let tip = run_git_capture(&work, &["rev-parse", "side"]).unwrap();
+            (
+                format!("file://{}", work.display()),
+                tip.trim().to_string(),
+                work,
+            )
+        };
+        let (url, head, work) = hub("real");
+        let (other, _, _) = hub("other");
+        let fetch = |name: &str, url: &str, head: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            fetch_candidate(&dir, url, "sesame", "main", head)
+        };
+
+        // A user's configuration that swaps the repository and runs a program, and a Git variable.
+        let (home, hooks) = (root.join("home"), root.join("hooks"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&hooks).unwrap();
+        let (ran, trace) = (root.join("hook-ran"), root.join("trace"));
+        let hook = hooks.join("reference-transaction");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = format!(
+            "[core]\n\thooksPath = {}\n[url \"{other}\"]\n\tinsteadOf = {url}\n",
+            hooks.display()
+        );
+        std::fs::write(home.join(".gitconfig"), config).unwrap();
+        let dir = root.join("user");
+        std::fs::create_dir(&dir).unwrap();
+        let name = "bridge::tests::a_candidate_fetch_ignores_the_user_and_follows_nothing";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("HOME", &home)
+            .env("GIT_TRACE", &trace)
+            .env("SC_TEST_URL", &url)
+            .env("SC_TEST_DIR", &dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&format!("fetched {head}")), "{out:?}");
+        assert!(!ran.exists() && !trace.exists());
+
+        // Only the scheme of the URL is allowed, so a bare path is no way around it.
+        assert!(fetch("path", work.to_str().unwrap(), "side").is_err());
+
+        // An object Git's own check refuses: the time has a leading zero.
+        let tree = run_git_capture(&work, &["rev-parse", "side^{tree}"]).unwrap();
+        let broken = root.join("broken");
+        let who = "t <t@example.invalid> 0123456789 +0000";
+        let parent = run_git_capture(&work, &["rev-parse", "main"]).unwrap();
+        let text = format!("tree {tree}parent {parent}author {who}\ncommitter {who}\n\nbroken\n");
+        std::fs::write(&broken, text).unwrap();
+        let object = ["hash-object", "-t", "commit", "-w", "--literally"];
+        let id = run_git_capture(&work, &[&object[..], &[broken.to_str().unwrap()]].concat());
+        run_git(
+            &work,
+            &["update-ref", "refs/heads/broken", id.unwrap().trim()],
+        )
+        .unwrap();
+        let error = fetch("broken-fetch", &url, "broken").err().unwrap();
+        assert!(error.to_string().contains(" fetch "), "{error}");
+
+        // A server that redirects: it was given the token, the place it names must not be.
+        let (front, back) = (
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let front_url = format!("http://{}/o/r.git", front.local_addr().unwrap());
+        let target = format!("http://{}/o/r.git", back.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = front.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && c.read(&mut byte).unwrap() == 1 {
+                request.push(byte[0]);
+            }
+            let to = format!("{target}/info/refs?service=git-upload-pack");
+            write!(c, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        // Answer and close, so that a fetch that does follow ends at once.
+        back.set_nonblocking(true).unwrap();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let listener = std::thread::spawn(move || loop {
+            if back.accept().is_ok() {
+                return true;
+            }
+            let wait = std::time::Duration::from_millis(5);
+            if stop.recv_timeout(wait) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return back.accept().is_ok();
+            }
+        });
+        assert!(fetch("redirect", &front_url, "side").is_err());
+        drop(done);
+        let request = server.join().unwrap().to_lowercase();
+        assert!(request.contains("authorization: token sesame"), "{request}");
+        assert!(!listener.join().unwrap(), "the redirect was followed");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
     }
 
     // The shim is a /bin/sh script made executable with a mode bit: unix only.

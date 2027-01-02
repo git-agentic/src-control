@@ -6,7 +6,7 @@
 use super::{forge::request, sandbox};
 use anyhow::{ensure, Context, Result};
 use scl_core::ObjectId;
-use scl_crypto::signing::{sign_check, SigningKey};
+use scl_crypto::signing::{sign_check, verify_check, SigningKey};
 use serde_json::{json, Value};
 use std::num::NonZeroU64;
 use std::os::unix::fs::DirBuilderExt;
@@ -79,22 +79,48 @@ impl Statement<'_> {
         })
     }
 
-    /// The first `issued` the forge still accepts for this merge, check, key and policy.
-    fn next_issued(&self, signer: &str) -> Result<i64> {
-        let path = format!("sc/checks?head={}&base={}", self.head, self.base);
-        let rows = request(&path, None)?;
-        let rows = rows.as_array().context("expected recorded results")?;
-        let mine = rows.iter().find(|r| {
-            r["context"] == self.context && r["signer"] == signer && r["policy"] == self.policy
-        });
-        match mine {
-            None => Ok(1),
-            Some(r) => r["issued"]
-                .as_i64()
-                .and_then(|i| i.checked_add(1))
-                .context("the recorded result has no usable time"),
-        }
+    /// The results the forge reports for this merge.
+    fn recorded(&self) -> Result<Value> {
+        request(
+            &format!("sc/checks?head={}&base={}", self.head, self.base),
+            None,
+        )
     }
+
+    /// The first `issued` that replaces what `key` already signed for this merge, check and policy.
+    /// The answer is not trusted: a made-up time would date a pass ahead, to be replayed over a later
+    /// failure. So a row in this key's name that the key did not sign stops the run.
+    fn next_issued(&self, rows: &Value, key: &SigningKey) -> Result<i64> {
+        let signer = key.public().to_key_string();
+        let mut next = 1;
+        for r in rows.as_array().context("expected recorded results")? {
+            if r["context"] != self.context || r["signer"] != signer || r["policy"] != self.policy {
+                continue;
+            }
+            let text = |field: &str| r[field].as_str().unwrap_or_default();
+            let issued = r["issued"].as_i64().unwrap_or_default();
+            let signed = Statement {
+                tree: text("tree"),
+                state: text("state"),
+                ..*self
+            };
+            let mut signature = [0; 64];
+            ensure!(
+                hex::decode_to_slice(text("signature"), &mut signature).is_ok()
+                    && verify_check(&key.public(), signed.digest(issued).as_bytes(), &signature),
+                "the forge reports a result in this signer's name that it did not sign"
+            );
+            next = next.max(issued.checked_add(1).context("unusable recorded time")?);
+        }
+        Ok(next)
+    }
+}
+
+/// Is `repo` (`owner/name`) the one `url` names? The forge ignores case in both parts.
+fn names_repo(url: &str, repo: &str) -> bool {
+    url.splitn(4, '/')
+        .nth(3)
+        .is_some_and(|chosen| chosen.eq_ignore_ascii_case(repo))
 }
 
 fn now() -> Result<i64> {
@@ -146,8 +172,7 @@ pub fn run(policy: &Path, identity: Option<PathBuf>, pull: Option<NonZeroU64>) -
         .context("unexpected pull request answer")?;
     let url = std::env::var("SC_FORGE_REPO")?;
     ensure!(
-        url.to_lowercase()
-            .ends_with(&format!("/{}", repo.to_lowercase())),
+        names_repo(&url, repo),
         "the forge answered for another repository"
     );
     let started = now()?;
@@ -171,7 +196,7 @@ pub fn run(policy: &Path, identity: Option<PathBuf>, pull: Option<NonZeroU64>) -
         state: "failure",
     };
     // A pass is dated from before the check ran, so it cannot replace a failure recorded meanwhile.
-    let pass_issued = started.max(statement.next_issued(&signer)?);
+    let pass_issued = started.max(statement.next_issued(&statement.recorded()?, key)?);
     let files = scratch.0.join("tree");
     scl_gitio::write_tree(&git, &merge.tree, &files, sandbox::MAX_ARCHIVE_BYTES)?;
     let archive = sandbox::archive(&files, true)?;
@@ -190,13 +215,19 @@ pub fn run(policy: &Path, identity: Option<PathBuf>, pull: Option<NonZeroU64>) -
     )?;
     let deliver = |body: Value| request("sc/checks", Some(body.clone())).map(|_| body);
     let check = if receipt.execution().exit == 0 {
+        // Dated ahead, it could be held back and replayed over a failure this host signs later.
+        ensure!(
+            pass_issued <= now()?,
+            "an earlier result is dated ahead of this clock, so this pass was not signed"
+        );
         statement.state = "success";
         deliver(statement.sign(key, pass_issued)).context("the forge did not confirm the pass")?
     } else {
         let mut tries = 1;
         loop {
             let sent = statement
-                .next_issued(&signer)
+                .recorded()
+                .and_then(|rows| statement.next_issued(&rows, key))
                 .and_then(|next| deliver(statement.sign(key, next.max(now()?))));
             match sent {
                 Ok(body) => break body,
@@ -236,6 +267,80 @@ mod tests {
             statement.digest(1798672970).to_hex(),
             "8b9eb3fa10b67837367e192017f83c5fc27089082ff4e939d172011a41cca1ff"
         );
+    }
+
+    #[test]
+    fn only_results_this_key_signed_set_the_time() {
+        let new_key = || scl_crypto::generate_identity_v2().1.signing.unwrap();
+        let (key, other) = (new_key(), new_key());
+        let (head, base, tree) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let statement = Statement {
+            repo: "team/app",
+            head: &head,
+            base: &base,
+            tree: &tree,
+            context: "ci",
+            policy: &"d".repeat(64),
+            state: "success",
+        };
+        let next = |rows: Value| statement.next_issued(&rows, &key);
+        assert_eq!(next(json!([])).unwrap(), 1);
+        let failure = Statement {
+            tree: &head,
+            state: "failure",
+            ..statement
+        };
+        let (mine, later) = (statement.sign(&key, 100), failure.sign(&key, 200));
+        assert_eq!(next(json!([mine])).unwrap(), 101);
+        assert_eq!(next(json!([later, mine])).unwrap(), 201);
+        // Other keys and checks have their own times.
+        let foreign = statement.sign(&other, 300);
+        let lint = Statement {
+            context: "lint",
+            ..statement
+        };
+        let rows = json!([foreign, lint.sign(&key, 400), mine]);
+        assert_eq!(next(rows).unwrap(), 101);
+        let elsewhere = Statement {
+            repo: "team/other",
+            ..statement
+        };
+        let mut forged = vec![elsewhere.sign(&key, 100)];
+        for (field, value) in [
+            ("issued", json!(300)),
+            ("issued", json!("100")),
+            ("state", json!("failure")),
+            ("tree", json!(head)),
+            ("signature", other.public().to_key_string().into()),
+            ("signature", Value::Null),
+            ("signature", foreign["signature"].clone()),
+        ] {
+            let mut row = mine.clone();
+            row[field] = value;
+            forged.push(row);
+        }
+        for row in forged {
+            let error = next(json!([mine, row])).unwrap_err().to_string();
+            assert!(error.contains("did not sign"), "{row}: {error}");
+        }
+        assert!(next(json!([statement.sign(&key, i64::MAX)])).is_err());
+        assert!(next(json!({})).is_err());
+    }
+
+    #[test]
+    fn the_repository_is_compared_whole() {
+        let url = "https://git.example.com/team/app";
+        assert!(names_repo(url, "team/app") && names_repo(url, "Team/App"));
+        for other in [
+            "app",
+            "am/app",
+            "team/ap",
+            "team/app2",
+            "git.example.com/team/app",
+            "",
+        ] {
+            assert!(!names_repo(url, other), "{other}");
+        }
     }
 
     #[test]

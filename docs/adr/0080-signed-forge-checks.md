@@ -73,6 +73,7 @@ existing ref transaction then publishes only from those two tips.
 - **Use one key per forge.** The signature names the repository, not the forge, so
   a repository of the same name elsewhere that pins the same key accepts the result.
   So does one deleted and created again under the same name. Change the key then.
+- **Use one host per key.** Two hosts with different clocks can replace each other's newer failure.
 
 It does not need `block_on_outdated_branch`: a base that moves makes the result
 stale, and the new result covers the new merge.
@@ -84,6 +85,8 @@ stale, and the new result covers the new merge.
   where the agents run adds nothing.
 - A signer that signs what another machine reports vouches for the delivery, not
   for the test. It has to run the check itself.
+- The check sees the raw files. `.gitattributes` (`eol`, `ident`, `working-tree-encoding`) can make
+  a normal checkout of the same tree differ.
 - Repository administrators can change the rule, and the forge operator can change
   the database or the binary.
 
@@ -110,8 +113,11 @@ compact JSON array `["sc-forge-policy-v1", image, command, seconds, profile, rev
   UTF-8) ends with an error and no signature.
 - **A failure is dated after the newest recorded result** and sent up to three times. If
   the forge never takes it, the command says that an earlier pass may still count.
-- **A pass is dated from before the run** and sent once, so it cannot replace a failure that
-  was recorded while its check ran.
+- **A pass is dated from before the run, never ahead of the signer's clock,** and sent once. A
+  failure that the same host signs during the run or later therefore outlives it, also when
+  someone holds the pass back and delivers it afterwards. This needs a clock that is not set back.
+- **The forge's answer is checked.** Only results signed by the signer's own key set a time. One
+  in its name that it did not sign ends the run without a signature.
 
 The statement does not name the receipt. The receipt carries its own signature by the same
 key in another domain, for people who want to read the output.
@@ -226,8 +232,9 @@ Acceptance tests, each differing from a passing case in one thing:
 - The unit tests in `signed_checks.rs` and `protection.rs`.
 - The signer: `check_signer` in `crates/forge/tests/agent_workflows.py` runs the real command, sandbox
   and server. It compares every file the check saw with the signed tree, and covers a moved base, a wrong
-  policy or key, unclear runs, lost deliveries, an earlier pass dated ahead and a failure recorded during a
-  run. `a_written_tree_is_exact_or_refused` in `gitio` covers the files.
+  policy or key, unclear runs, lost deliveries, a clock that runs ahead, a result the key did not sign and a
+  failure recorded during a run. In `gitio`, `a_written_tree_is_exact_or_refused` covers the files and
+  `a_candidate_fetch_ignores_the_user_and_follows_nothing` the fetch.
 
 Schema 9 adds one column and one table; older binaries refuse the upgraded
 directory. A directory made by an early build of this prototype has another key on
