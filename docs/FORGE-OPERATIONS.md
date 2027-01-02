@@ -137,7 +137,7 @@ sc-forge admin repo set-pull-floor --data-dir /data --owner <org> --name <repo> 
 ```
 
 Schema 6 added `pull_floor` and schema 7 added repository events. Schema 8 added
-`block_on_outdated_branch`. This build upgrades to schema 9 for signed checks.
+`block_on_outdated_branch` and schema 9 added signed checks. This build upgrades to schema 10 for approvals.
 Take a stopped backup before upgrading. An older binary refuses the upgraded directory.
 
 ### Land only what was checked
@@ -202,6 +202,40 @@ taking any of them from the pull request. That is independent evidence only on a
 who write the code cannot log in to, change or read, with a forge they do not administer. Under their own account they can
 sign anything with the same key. ADR-0080 lists the conditions. The command does not meet them by itself, and it does
 not show that a person approved the change.
+
+### Require a person's approval
+
+This is a prototype, and **no real approval can be given yet**: the page on which a person signs with a security key does not
+exist. Turning the setting on blocks every merge into the branch. Use it only to rehearse.
+
+The rule needs a [signed check](#require-a-signed-check) first. An administrator then lists people with their keys:
+
+```json
+{"sc_approvals": {"required": 1, "approvers": [{"login": "ada", "key": "scl-webauthn-…", "credential": "…"}]}}
+```
+
+A merge then also needs a recorded decision and that many approvals of the exact merge and decision. Nobody can approve a pull
+request they opened or pushed to. Send `{}` to turn it off. [ADR-0081](adr/0081-signed-human-approvals.md) has the details.
+
+- **Give agents their own accounts.** Whoever shares an account with an agent cannot approve what the agent pushed.
+- **Fix the host name first.** Keys belong to the host name in `--public-url`, which has to be a DNS name with https. An IP address does not work.
+- **List a spare key.** It counts as the same person. Without it, a lost key leaves that person unable to approve.
+- **Pull requests from before schema 10** cannot be approved, because nobody recorded who pushed them. Rebase them and push again.
+- **The record of pushes grows** with one short row per commit, for as long as the repository exists.
+
+To rehearse on a disposable forge, use a key in software. It proves nothing about a person, so never list one on a rule
+that matters. The program is an example in the source tree and not part of a release:
+
+```sh
+api="$SC_FORGE_URL/api/v1/repos/team/project"
+auth="Authorization: token $SC_FORGE_TOKEN"
+run() { cargo run -q -p scl-forge --example rehearse_approval -- "$@"; }
+run new-key /tmp/ada.key ada          # prints the entry for "approvers"
+curl -fsS -H "$auth" -X PUT "$api/pulls/42/sc/decision" -d '{"decision": "…", "criteria": ["…"]}'
+curl -fsS -H "$auth" "$api/sc/approvals?pull=42" | run sign /tmp/ada.key ada approve "$SC_FORGE_URL" |
+  curl -fsS -H "$auth" "$api/sc/approvals" -d @-
+curl -fsS -H "$auth" "$api/sc/approvals?pull=42"    # "missing" is null when a merge would be allowed
+```
 
 ## Native collaboration
 
@@ -820,7 +854,7 @@ If the first start of the new binary fails, what failed decides the way back:
 aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
 Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
 
-### Schema 6 to 8 rehearsal
+### Schema 6 to 10 rehearsal
 
 Build the old forge from `b1034de701849f54eb49c054d4450e8d5a36fbde`
 and the new forge from the candidate revision in separate source exports.
@@ -828,12 +862,12 @@ Run the following against the actual binaries on a disposable Linux host
 where /dev/shm is a separate filesystem.
 
 ```sh
-python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema9 /dev/shm
+python3 -I crates/forge/tests/recovery.py /path/to/schema6 /path/to/schema10 /dev/shm
 ```
 
 The rehearsal verifies an empty initial journal, persists a new status event
 across restore and restart, checks Git reads and writes, requires the old
-binary to refuse schema 9 and restores the stopped schema 6 backup.
+binary to refuse schema 10 and restores the stopped schema 6 backup.
 
 ### Historical schema 5 to 6 rehearsal (#408, 2026-12-14)
 

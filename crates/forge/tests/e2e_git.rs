@@ -1205,12 +1205,17 @@ fn the_hook_binary_fails_closed() {
     let hook = s.dir.join("hooks").join("pre-receive");
     let z = "0".repeat(40);
     let one = "1".repeat(40);
-    let run = |id: &str, dir: &Path, stdin: &str| {
+    let git = scl_forge::gitproc::find_git().unwrap();
+    // Without one of the variables, when `missing` names it.
+    let run_without = |missing: &str, id: &str, dir: &Path, stdin: &str| {
         use std::io::Write;
         let mut child = Command::new(&hook)
             .env_clear()
             .env("FORGE_DATA_DIR", dir)
             .env("FORGE_REPO_ID", id)
+            .env("FORGE_USER_ID", "1")
+            .env("FORGE_GIT_BIN", &git)
+            .env_remove(missing)
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1228,8 +1233,17 @@ fn the_hook_binary_fails_closed() {
             String::from_utf8_lossy(&out.stderr).to_string(),
         )
     };
-    let ok_line = format!("{z} {one} refs/heads/feature\n");
-    assert_eq!(run("1", &s.dir, &ok_line).0, Some(0));
+    let run = |id: &str, dir: &Path, stdin: &str| run_without("none", id, dir, stdin);
+    let commit = s.commit_on(1, "other", None);
+    let ok_line = format!("{z} {commit} refs/heads/feature\n");
+    let (code, err) = run("1", &s.dir, &ok_line);
+    assert_eq!(code, Some(0), "{err}");
+    // A push is let through only if it can be recorded who made it.
+    for missing in ["FORGE_USER_ID", "FORGE_GIT_BIN"] {
+        let (code, err) = run_without(missing, "1", &s.dir, &ok_line);
+        assert_eq!(code, Some(1), "{missing}");
+        assert!(err.contains("cannot record who pushes"), "{err}");
+    }
     for (what, id, dir, line) in [
         (
             "replace ref",
@@ -1248,6 +1262,12 @@ fn the_hook_binary_fails_closed() {
             "1",
             &s.dir,
             format!("{one} {z} refs/heads/MAIN\n"),
+        ),
+        (
+            "unknown commit",
+            "1",
+            &s.dir,
+            format!("{z} {one} refs/heads/feature\n"),
         ),
         ("non-utf8 ref", "1", &s.dir, "x".to_string()),
         ("unknown repo", "999", &s.dir, ok_line.clone()),

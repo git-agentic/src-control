@@ -6,7 +6,7 @@ in-memory clones. This document covers the architecture as built — the two
 founding wedges, the full collaborative VCS, the self-hosted `sc-forge` server,
 isolated agent execution, and encrypted private pull requests built through
 Phase 59 (`v0.14.0`). The rationale behind each major decision is recorded as an
-ADR in [`docs/adr/`](docs/adr/) (0001–0080), and a compact per-phase appendix
+ADR in [`docs/adr/`](docs/adr/) (0001–0081), and a compact per-phase appendix
 closes this doc.
 
 ## Thesis and MVP scope
@@ -113,7 +113,7 @@ src-control/
 │   │             and MCP stdio server (`sc --help`; annotated reference in the
 │   │             `sc-cli-reference` skill)
 │   └── forge/    `sc-forge` binary (Unix only) — Gitea-compatible bare Git forge over
-│                 smart HTTP, bundled SQLite (schema 9), embedded browser dashboard,
+│                 smart HTTP, bundled SQLite (schema 10), embedded browser dashboard,
 │                 resumable `/sc/events` + `/sc/reviews`, `/sc/checks`, and `/sc/native/` WAL storage
 ├── apps/desktop/ Tauri v2 top-level adapter (`scl-desktop`) + bundled React/TypeScript
 │                 renderer; keyless read-only repository browser (`Inspection::query`)
@@ -1651,6 +1651,10 @@ key is unaccepted. Only keys named directly on the command line auto-accept;
   policy. `sc forge-signer` computes the merge through `gitio`, runs the host's
   own check on the raw tree in the sandbox and signs the confirmed exit status.
   It is independent evidence only on a machine the authors cannot reach.
+- **Approvals by people (prototype, ADR-0081):** A branch rule can also require
+  signatures by listed security keys over the exact merge and the recorded
+  decision. The forge records who pushes each commit and does not count approvals
+  by them. `crypto::webauthn` verifies the keys. The page to sign on does not exist.
 
 ## Post-v0.14.0 security hardening (#500, #501, #502)
 

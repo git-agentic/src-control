@@ -1,4 +1,5 @@
-//! A small model of merging one pull request under a signed check (ADR-0080): everything that can
+//! A small model of merging one pull request under a signed check (ADR-0080), and optionally a person's
+//! signed approval (ADR-0081): everything that can
 //! happen between two steps of `merges.rs`, tried in every order within the limits below.
 //!
 //! The model is only as good as its rules. `real_forge_agrees` in `e2e_merge.rs` runs its schedules
@@ -41,6 +42,17 @@ pub struct Signed {
     pub issued: u8,
 }
 
+/// What the approver says about merging `head` into `base`. The forge keeps only their newest word.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Verdict {
+    pub head: Head,
+    pub base: Base,
+    pub right_tree: bool,
+    pub approve: bool,
+    /// The key's own count of its signatures.
+    pub count: u8,
+}
+
 /// Where the forge is with the merge request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum At {
@@ -77,26 +89,61 @@ pub enum Bug {
     MergedBeforePublish,
     MergedPullMergesAgain,
     RestartKeepsStrayMarker,
+    ApprovalOnlyFirstRound,
+    RejectionCounts,
+    ApprovalOfAnotherTree,
+    ApprovalOfAnotherBase,
+    OldApprovalReturns,
+    PusherApproves,
 }
 
-/// Each broken rule, whether the up-to-date rule is on, and what the search must report.
-pub const BUGS: [(Bug, bool, &str); 13] = [
-    (Bug::SignedGateOnlyFirstRound, false, UNSIGNED),
-    (Bug::OutdatedGateOnlyFirstRound, true, OUTDATED),
-    (Bug::FailureCounts, false, UNSIGNED),
-    (Bug::WrongTreeCounts, false, UNSIGNED),
-    (Bug::OldResultReturns, false, UNSIGNED),
-    (Bug::SameSecondReplaces, false, UNSIGNED),
-    (Bug::BaseNotCompared, false, LOST),
-    (Bug::HeadNotCompared, false, STALE),
-    (Bug::JournalKeepsFirstMerge, false, JOURNAL),
-    (Bug::RecoveryAlwaysAborts, false, JOURNAL),
-    (Bug::MergedBeforePublish, false, JOURNAL),
-    (Bug::MergedPullMergesAgain, false, TWICE),
-    (Bug::RestartKeepsStrayMarker, false, LEFT),
+/// The rules a branch can have on top of the signed check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Rules {
+    /// `block_on_outdated_branch`.
+    pub outdated: bool,
+    /// `sc_approvals`, with one approver.
+    pub approval: bool,
+}
+
+const PLAIN: Rules = Rules {
+    outdated: false,
+    approval: false,
+};
+const CURRENT: Rules = Rules {
+    outdated: true,
+    approval: false,
+};
+const APPROVED: Rules = Rules {
+    outdated: false,
+    approval: true,
+};
+
+/// Each broken rule, the settings it shows under, and what the search must report.
+pub const BUGS: [(Bug, Rules, &str); 19] = [
+    (Bug::SignedGateOnlyFirstRound, PLAIN, UNSIGNED),
+    (Bug::OutdatedGateOnlyFirstRound, CURRENT, OUTDATED),
+    (Bug::FailureCounts, PLAIN, UNSIGNED),
+    (Bug::WrongTreeCounts, PLAIN, UNSIGNED),
+    (Bug::OldResultReturns, PLAIN, UNSIGNED),
+    (Bug::SameSecondReplaces, PLAIN, UNSIGNED),
+    (Bug::BaseNotCompared, PLAIN, LOST),
+    (Bug::HeadNotCompared, PLAIN, STALE),
+    (Bug::JournalKeepsFirstMerge, PLAIN, JOURNAL),
+    (Bug::RecoveryAlwaysAborts, PLAIN, JOURNAL),
+    (Bug::MergedBeforePublish, PLAIN, JOURNAL),
+    (Bug::MergedPullMergesAgain, PLAIN, TWICE),
+    (Bug::RestartKeepsStrayMarker, PLAIN, LEFT),
+    (Bug::ApprovalOnlyFirstRound, APPROVED, UNAPPROVED),
+    (Bug::RejectionCounts, APPROVED, UNAPPROVED),
+    (Bug::ApprovalOfAnotherTree, APPROVED, UNAPPROVED),
+    (Bug::ApprovalOfAnotherBase, APPROVED, UNAPPROVED),
+    (Bug::OldApprovalReturns, APPROVED, UNAPPROVED),
+    (Bug::PusherApproves, APPROVED, UNAPPROVED),
 ];
 
 const UNSIGNED: &str = "landed a merge its signer had not passed";
+const UNAPPROVED: &str = "landed a merge its approver had not approved";
 const OUTDATED: &str = "landed an outdated head";
 const LOST: &str = "lost another writer's commit";
 const STALE: &str = "landed a commit the head branch had left";
@@ -116,12 +163,15 @@ pub enum Answer {
 pub struct Forge {
     pub base: Base,
     pub head: Head,
-    /// `block_on_outdated_branch`.
-    outdated: bool,
+    rules: Rules,
     /// Accepted results: the newest per head and base.
     results: BTreeMap<(Head, Base), (bool, bool, u8)>,
     /// Signed and possibly never delivered. Anyone who saw one can send it again.
     sent: BTreeSet<Signed>,
+    /// The approver's newest accepted word.
+    verdict: Option<Verdict>,
+    /// Signed by the approver and possibly never delivered.
+    spoken: BTreeSet<Verdict>,
     at: At,
     journal: Option<u8>,
     marker: Option<u8>,
@@ -130,6 +180,11 @@ pub struct Forge {
     delivered: BTreeMap<(Head, Base), (bool, bool, u8)>,
     /// Whether the signer's newest word on this very merge was a pass when the gate looked.
     passed_at_gate: bool,
+    /// The newest word of the approver that arrived.
+    said: Option<Verdict>,
+    /// The approver put a commit on the head branch.
+    pushed_by_approver: bool,
+    approved_at_gate: bool,
     landed: BTreeSet<u8>,
     // How much of each has been used.
     commits: u8,
@@ -140,7 +195,7 @@ pub struct Forge {
 }
 
 impl Forge {
-    pub fn new(outdated: bool) -> Forge {
+    pub fn new(rules: Rules) -> Forge {
         let base = vec![Commit::Start];
         Forge {
             head: Head {
@@ -148,15 +203,20 @@ impl Forge {
                 contains: base.clone(),
             },
             base,
-            outdated,
+            rules,
             results: BTreeMap::new(),
             sent: BTreeSet::new(),
+            verdict: None,
+            spoken: BTreeSet::new(),
             at: At::Idle,
             journal: None,
             marker: None,
             merged: None,
             delivered: BTreeMap::new(),
             passed_at_gate: false,
+            said: None,
+            pushed_by_approver: false,
+            approved_at_gate: false,
             landed: BTreeSet::new(),
             commits: 0,
             base_moves: 0,
@@ -185,6 +245,17 @@ impl Forge {
             .is_none_or(|(.., old)| s.issued > *old)
         {
             self.delivered.insert(key, value);
+        }
+    }
+
+    /// The forge takes a verdict only if it is newer than the one it has, whatever that was about.
+    pub fn hear(&mut self, v: &Verdict, bug: Option<Bug>) {
+        let newer = |old: &Option<Verdict>| old.as_ref().is_none_or(|o| v.count > o.count);
+        if newer(&self.verdict) || bug == Some(Bug::OldApprovalReturns) {
+            self.verdict = Some(v.clone());
+        }
+        if newer(&self.said) {
+            self.said = Some(v.clone());
         }
     }
 
@@ -222,7 +293,8 @@ impl Forge {
             }
             At::Read(round, head, base) => {
                 let current = head.contains.starts_with(&base);
-                let gate = self.outdated && !(is(Bug::OutdatedGateOnlyFirstRound) && round > 0);
+                let gate =
+                    self.rules.outdated && !(is(Bug::OutdatedGateOnlyFirstRound) && round > 0);
                 if gate && !current {
                     return Ok(self.end(Answer::Refused, bug));
                 }
@@ -238,6 +310,23 @@ impl Forge {
                 }
                 let said = self.delivered.get(&(head.clone(), base.clone()));
                 self.passed_at_gate = matches!(said, Some((true, true, _)));
+                if self.rules.approval {
+                    let covers = self.verdict.as_ref().is_some_and(|v| {
+                        v.head == head
+                            && (v.base == base || is(Bug::ApprovalOfAnotherBase))
+                            && (v.right_tree || is(Bug::ApprovalOfAnotherTree))
+                            && (v.approve || is(Bug::RejectionCounts))
+                    });
+                    let ok = covers && (!self.pushed_by_approver || is(Bug::PusherApproves));
+                    let skipped = is(Bug::ApprovalOnlyFirstRound) && round > 0;
+                    if !ok && !skipped {
+                        return Ok(self.end(Answer::Refused, bug));
+                    }
+                    self.approved_at_gate = !self.pushed_by_approver
+                        && self.said.as_ref().is_some_and(|v| {
+                            v.head == head && v.base == base && v.right_tree && v.approve
+                        });
+                }
                 self.commits += 1;
                 if self.journal.is_none() || !is(Bug::JournalKeepsFirstMerge) {
                     self.journal = Some(self.commits);
@@ -257,11 +346,14 @@ impl Forge {
                     if head != self.head {
                         return Err(STALE);
                     }
-                    if self.outdated && !head.contains.starts_with(&base) {
+                    if self.rules.outdated && !head.contains.starts_with(&base) {
                         return Err(OUTDATED);
                     }
                     if !self.passed_at_gate {
                         return Err(UNSIGNED);
+                    }
+                    if self.rules.approval && !self.approved_at_gate {
+                        return Err(UNAPPROVED);
                     }
                     if self.merged.is_some() && !is(Bug::MergedBeforePublish) {
                         return Err(TWICE);
@@ -333,8 +425,11 @@ impl Forge {
     /// Everything that can happen next, by name.
     fn next(&self, bug: Option<Bug>) -> Vec<(&'static str, Result<Forge, &'static str>)> {
         let mut out = Vec::new();
+        // With an approver there is one request and no crash: recovery asks nobody for an approval, and
+        // the searches without one try it.
+        let (requests, crashes) = if self.rules.approval { (1, 0) } else { (2, 1) };
         // No request is left that anything could still disturb.
-        if self.at == At::Idle && self.requests == 2 {
+        if self.at == At::Idle && self.requests == requests {
             return out;
         }
         let mut add = |name, change: &dyn Fn(&mut Forge) -> Result<(), &'static str>| {
@@ -356,7 +451,7 @@ impl Forge {
             });
         } else {
             add("the forge goes on", &|f| f.step(bug).map(|_| ()));
-            if self.crashes < 1 {
+            if self.crashes < crashes {
                 add("crash", &|f| {
                     f.crashes += 1;
                     f.at = At::Crashed;
@@ -384,6 +479,13 @@ impl Forge {
                 f.push_head();
                 Ok(())
             });
+            if self.rules.approval {
+                add("the approver pushes to the head", &|f| {
+                    f.push_head();
+                    f.pushed_by_approver = true;
+                    Ok(())
+                });
+            }
             if !self.head.contains.starts_with(&self.base) {
                 add("the head takes in the base", &|f| {
                     f.push_head();
@@ -392,31 +494,71 @@ impl Forge {
                 });
             }
         }
-        // The signer checks what it sees now. Its clock can stand still between two results.
+        // The signer checks what it sees now. Its clock can stand still between two results. With an
+        // approver in the game it only ever passes and arrives at once, or there would be too much to try.
         if self.sent.len() < 2 {
             let last = self.sent.iter().map(|s| s.issued).max();
-            for issued in last.map_or(vec![1], |l| vec![l, l + 1]) {
-                for (name, right_tree, pass) in [
-                    ("sign a pass", true, true),
-                    ("sign a failure", true, false),
-                    ("sign another tree", false, true),
-                ] {
+            let times = match last {
+                None => vec![1],
+                Some(l) if self.rules.approval => vec![l + 1],
+                Some(l) => vec![l, l + 1],
+            };
+            let all = [
+                ("sign a pass", true, true),
+                ("sign a failure", true, false),
+                ("sign another tree", false, true),
+            ];
+            let kinds = if self.rules.approval { &all[..1] } else { &all };
+            for issued in times {
+                for &(name, right_tree, pass) in kinds {
                     add(name, &|f| {
-                        f.sent.insert(Signed {
+                        let signed = Signed {
                             head: f.head.clone(),
                             base: f.base.clone(),
                             right_tree,
                             pass,
                             issued,
+                        };
+                        if f.rules.approval {
+                            f.deliver(&signed, bug);
+                        }
+                        f.sent.insert(signed);
+                        Ok(())
+                    });
+                }
+            }
+        }
+        for s in self.sent.iter().filter(|_| !self.rules.approval) {
+            add("deliver a result", &|f| {
+                f.deliver(s, bug);
+                Ok(())
+            });
+        }
+        if self.rules.approval && self.spoken.len() < 2 {
+            let last = self.spoken.iter().map(|v| v.count).max();
+            {
+                let count = last.unwrap_or(0) + 1;
+                for (name, right_tree, approve) in [
+                    ("approve", true, true),
+                    ("reject", true, false),
+                    ("approve another tree", false, true),
+                ] {
+                    add(name, &|f| {
+                        f.spoken.insert(Verdict {
+                            head: f.head.clone(),
+                            base: f.base.clone(),
+                            right_tree,
+                            approve,
+                            count,
                         });
                         Ok(())
                     });
                 }
             }
         }
-        for s in &self.sent {
-            add("deliver a result", &|f| {
-                f.deliver(s, bug);
+        for v in &self.spoken {
+            add("deliver a verdict", &|f| {
+                f.hear(v, bug);
                 Ok(())
             });
         }
@@ -452,17 +594,14 @@ pub struct Seen {
     pub recovered: usize,
 }
 
-/// Try everything that can happen to one merge request, with or without `block_on_outdated_branch`.
-pub fn explore(
-    outdated: bool,
-    bug: Option<Bug>,
-) -> Result<Seen, (&'static str, Vec<&'static str>)> {
+/// Try everything that can happen to one merge request under `rules`.
+pub fn explore(rules: Rules, bug: Option<Bug>) -> Result<Seen, (&'static str, Vec<&'static str>)> {
     // Every state once, with the state and the event it was first reached by.
     let mut known: HashSet<Forge> = HashSet::new();
     let mut from: Vec<(usize, &'static str)> = Vec::new();
     let mut todo = VecDeque::new();
-    known.insert(Forge::new(outdated));
-    todo.push_back((0, Forge::new(outdated)));
+    known.insert(Forge::new(rules));
+    todo.push_back((0, Forge::new(rules)));
     from.push((usize::MAX, ""));
     let mut seen = Seen {
         states: 0,

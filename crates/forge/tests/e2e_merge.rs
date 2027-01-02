@@ -1294,6 +1294,8 @@ fn the_outdated_branch_rule_refuses_when_git_cannot_answer() {
     assert_eq!(r.status, 200, "{}", r.msg());
 }
 
+#[path = "common/approver.rs"]
+mod approver;
 #[path = "common/merge_model.rs"]
 mod merge_model;
 #[path = "common/merge_sequences.rs"]
@@ -1312,12 +1314,13 @@ fn sequences_that_once_failed_stay_fixed() {
 #[test]
 fn no_order_of_events_breaks_the_merge_rules() {
     std::thread::scope(|scope| {
-        for outdated in [false, true] {
+        for (outdated, approval) in [(false, false), (true, false), (false, true)] {
+            let rules = merge_model::Rules { outdated, approval };
             scope.spawn(move || {
-                let seen = merge_model::explore(outdated, None)
+                let seen = merge_model::explore(rules, None)
                     .unwrap_or_else(|(rule, path)| panic!("{rule}: {path:#?}"));
                 eprintln!("{} states, {:?}", seen.states, seen.names);
-                assert!(seen.merged > 0 && seen.recovered > 0);
+                assert!(seen.merged > 0 && (seen.recovered > 0 || approval));
             });
         }
     });
@@ -1326,8 +1329,8 @@ fn no_order_of_events_breaks_the_merge_rules() {
 #[test]
 fn the_model_notices_every_broken_rule() {
     std::thread::scope(|scope| {
-        for (bug, outdated, rule) in merge_model::BUGS {
-            scope.spawn(move || match merge_model::explore(outdated, Some(bug)) {
+        for (bug, rules, rule) in merge_model::BUGS {
+            scope.spawn(move || match merge_model::explore(rules, Some(bug)) {
                 Err((found, path)) => assert_eq!(found, rule, "{bug:?}: {path:#?}"),
                 Ok(seen) => panic!("{bug:?} went unnoticed in {} states", seen.states),
             });
@@ -1383,7 +1386,10 @@ fn real_forge_agrees() {
                     if on_new.is_some() && !moves.contains(&Forward) {
                         continue;
                     }
-                    let mut model = Forge::new(outdated);
+                    let mut model = Forge::new(merge_model::Rules {
+                        outdated,
+                        approval: false,
+                    });
                     let start = model.base.clone();
                     let mut ahead = start.clone();
                     ahead.push(Commit::Other(1));

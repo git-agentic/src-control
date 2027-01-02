@@ -163,48 +163,10 @@ Limits that remain when all of these hold:
   files, replace its binary or use an administrator token can drop the rule. A
   separate signer adds nothing while agents can do that.
 
-## Next: bind the reviewed decision
-
-Issue #544 also asks for the decision and acceptance criteria a person reviewed to be bound to
-the tree. A signed check does not do that, and the signer must not claim it: a program can
-prove which text it was given, not that anyone agreed to it. The proposal is to add the
-digest of the decision record as one more signed field of the approval below. That
-would settle the order: where approval keys live, then the approval gate with that field, then the
-steps after the merge (artifact and deployment).
-
 ## Next gate: approval by a named person
 
-This is separate, and a signed check never replaces it. Today `sc-forge` refuses
-`required_approvals`. Reviews store the reviewed commit and refuse approval of
-your own pull request, but a merge ignores them.
-
-An account is not enough evidence of a person: whoever holds its token can
-approve, agents included. The proposal therefore pins people by key as well:
-
-- Rule setting `sc_approvals`: `{"required": N, "approvers": [{"login", "key"}]}`.
-  A key may not appear both here and in `sc_signed_checks`.
-- `POST /sc/approvals` with a signature in its own domain, `sc-forge-approval-v1`,
-  over repo, pull request number, head, base, tree, verdict and `issued`.
-- The key must be out of reach of agents, for example one that needs a touch for
-  each signature. `sc` identities are plain files, so this needs a decision about
-  where the key lives before any code.
-- The forge must record who pushed each head. It does not today, so a person could
-  add a commit to a colleague's pull request and then approve it.
-
-Acceptance tests, each differing from a passing case in one thing:
-
-1. No approval, or an ordinary `APPROVED` review only: refused.
-2. Approved by the author of the pull request: refused.
-3. Approved by someone who pushed any commit of the head: refused.
-4. An unlisted key, or a listed key under another login: refused.
-5. A check signer's signature sent as an approval, and the reverse: refused.
-6. Head, base or tree changed after the approval: refused until approved again.
-7. One approver twice when two are required: refused.
-8. Approved, then the same person requests changes: refused, and the old approval
-   cannot be replayed.
-9. Approvals complete but the signed check missing or failed, and the reverse: refused.
-10. The approver is removed from the rule before the merge: refused.
-11. All present: the approved tree lands.
+A signed check never replaces a person's approval. [ADR-0081](0081-signed-human-approvals.md) adds that gate and binds the reviewed decision
+to it. It replaces the design that stood here, because a security key cannot make the signature that design asked for.
 
 ## Verification
 
@@ -217,7 +179,8 @@ Acceptance tests, each differing from a passing case in one thing:
 - A model of one merge request in `crates/forge/tests/common/merge_model.rs`. It tries every
   order of base and head moves, signed results, replays and a crash within small limits.
   `the_model_notices_every_broken_rule` breaks its rules one at a time, and
-  `real_forge_agrees` compares 22 schedules with the server. It leaves out Git errors and
+  `real_forge_agrees` compares 22 schedules with the server. With an approver (ADR-0081) it tries one request without a crash, and
+  signed passes arrive at once. It leaves out Git errors and
   timeouts, a Git process that still holds the base when recovery looks, rule changes during a
   merge and competing pull requests. Change the model together with `merges.rs`.
 - Generated sequences in `crates/forge/tests/common/merge_sequences.rs`, run against the server:

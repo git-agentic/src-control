@@ -29,7 +29,8 @@ recorded as an ADR in `docs/adr/`. Keep them in sync when the design changes.
 - **Key deps (pin latest stable; no LTS concept in Rust/crates):**
   `blake3`, `thiserror`, `hex`, `gix` (Git interop only), `clap`, `anyhow`.
   Phase 2 added RustCrypto AEAD (XChaCha20-Poly1305) + X25519 in `crates/crypto`
-  (later extended with Ed25519 signing in P22 and Argon2 password hashing for `sc-forge` in P38).
+  (later extended with Ed25519 signing in P22, Argon2 password hashing for `sc-forge` in P38 and P-256
+  verification for security keys, ADR-0081).
 - Bump deps with `cargo add`/`cargo update`; do not hand-edit version pins to
   guesses. `gix` must keep its **default features** (it needs the `sha1`
   hashing feature — disabling defaults breaks `gix-hash`).
@@ -533,6 +534,7 @@ transport-adjacent. The rest, imperatively:
 - **Forge distribution (P48)** adds a Linux amd64 Docker archive and runtime inventory to the [signed candidate](release/README.md). [Compose](docs/FORGE-OPERATIONS.md#local-compose-quickstart) binds to loopback. Keep the image tag in sync with the workspace version.
 - **Exact-tree merges** need `block_on_outdated_branch` on the forge's branch rule (off by default). Without it a merge can land a tree no check saw. See [ADR-0058](docs/adr/0058-sc-forge-gitea-compatible-git-forge.md).
 - **Signed forge checks (ADR-0080, prototype)** gate merges on a pinned key's signature over the landed tree. Never count a commit status for them, and raise the signature domain if the signed fields change. `sc forge-signer` runs and signs one: take its check, tree and state from nothing in the pull request, and sign nothing when unsure.
+- **Signed approvals (ADR-0081, prototype)** need a listed security key over the exact merge and decision. Every path that puts a commit on a branch must call `pushed::record` before the branch moves. Never count a review or a token, and keep `software-approver` out of shipped code.
 - **Forge limits (P47)** preserve live password counters at capacity. Per-user transport and owner storage admission limits are opt-in. See [operations](docs/FORGE-OPERATIONS.md#sharing-the-forge).
 - **Guided jobs (P46, ADR-0066)** keep plans outside the checkout. Retry
   prepares one authenticated failure under a new digest for approval.

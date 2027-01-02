@@ -19,7 +19,7 @@ Architectural quarantine rules (which crate may use what) are in
 | `scl-core` | blake3, hex, thiserror, zstd, windows-sys (Windows only); dev: proptest | Content addressing, object model; `windows-sys` gives secret files an owner-only DACL (`winacl.rs`, `owner_only`, #214, #281) |
 | `scl-vfs` | thiserror | In-RAM worktrees |
 | `scl-gitio` | gix, anyhow, thiserror | Git interop (gix quarantined here) |
-| `scl-crypto` | chacha20poly1305, x25519-dalek, ed25519-dalek, sha2, hkdf, argon2, rand_core, zeroize, blake3, hex, thiserror; dev: rand_chacha | All cryptography (RustCrypto quarantined here) |
+| `scl-crypto` | chacha20poly1305, x25519-dalek, ed25519-dalek, p256 (verifies security keys, ADR-0081), sha2, hkdf, argon2, rand_core, zeroize, blake3, hex, thiserror; dev: rand_chacha | All cryptography (RustCrypto quarantined here) |
 | `scl-repo` | blake3, hex, libc, regex, serde, serde_json, thiserror, toml | Persistent store, merge, transports, policy, native forge trust & private pulls |
 | `scl-tlsio` | rustls, rustls-native-certs, rcgen, ring, rustls-pki-types, hex, thiserror | TLS (quarantined leaf); `rustls-native-certs` loads the platform roots for `SC_HTTPS_CA=system` (ADR-0054) |
 | `scl-objio` | aws-config, aws-sdk-s3, tokio, blake3, hex, thiserror | Object-store buckets for `sc+wal://`, `sc+s3://`, `sc+git::` (spawns system `git`), and `sc+forge::` (spawns `curl`); quarantined leaf — S3 SDK and its async runtime live only here (ADR-0046, 0060, 0068) |

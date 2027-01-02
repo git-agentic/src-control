@@ -326,6 +326,31 @@ pub static ROUTES: &[Route] = &[
         crate::events::review,
     ),
     r(
+        "PUT",
+        "/repos/{o}/{r}/pulls/{n}/sc/decision",
+        Token,
+        n(Cat::Repository, Level::Write),
+        Repo(Perm::Write),
+        crate::approvals::put_decision,
+    ),
+    r(
+        "GET",
+        "/repos/{o}/{r}/sc/approvals",
+        Token,
+        n(Cat::Repository, Level::Read),
+        Repo(Perm::Read),
+        crate::approvals::get,
+    ),
+    // The key decides, so somebody who may only read can still deliver an approval.
+    r(
+        "POST",
+        "/repos/{o}/{r}/sc/approvals",
+        Token,
+        n(Cat::Repository, Level::Write),
+        Repo(Perm::Read),
+        crate::approvals::post,
+    ),
+    r(
         "GET",
         "/repos/{o}/{r}/sc/checks",
         Token,

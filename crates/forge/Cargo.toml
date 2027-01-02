@@ -39,6 +39,7 @@ url = "2.5.8"
 
 [target.'cfg(unix)'.dev-dependencies]
 proptest = "1.11.0"
+scl-crypto = { path = "../crypto", features = ["software-approver"] }
 
 [lints]
 workspace = true
