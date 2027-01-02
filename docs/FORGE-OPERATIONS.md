@@ -782,7 +782,8 @@ If the first start of the new binary fails, what failed decides the way back:
   the schema is already new and the old binary refuses it. Fix the cause and start the new binary again, or roll back
   with the backup from before the upgrade.
 
-`PRAGMA user_version` shows which case it is. For rollback with the backup, stop the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
+`PRAGMA user_version` shows which case it is. For rollback with the backup, stop the new version, set its volume
+aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
 Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
 
 ### Schema 6 to 8 rehearsal
