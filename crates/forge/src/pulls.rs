@@ -534,6 +534,18 @@ fn sync_one(
     }
 }
 
+/// Settle unfinished merges, with the write gate held. `false`: one is still pending, and no pull
+/// request may change until it is settled. A journal that cannot be read is an error, never "none".
+pub(crate) fn merges_settled(
+    conn: &Connection,
+    git: &Git,
+    dir: &Path,
+    repo_id: i64,
+) -> Result<bool, ComputeError> {
+    crate::merges::recover_locked(conn, git, dir, repo_id)?;
+    Ok(!crate::merges::pending_checked(conn, repo_id)?)
+}
+
 /// Bring refs and rows into agreement, with the write gate held: an open PR's retention ref
 /// follows its head branch; a PR whose head branch is gone keeps the retained head and is
 /// closed. Returns how many PRs it closed.
@@ -546,8 +558,7 @@ pub fn sync_locked(
 ) -> Result<usize, ComputeError> {
     // A merge that landed is finalized before any pull request is closed or moved on; one that
     // cannot be settled yet (a git writer still holds its base) blocks the sync.
-    crate::merges::recover_locked(conn, git, dir, repo_id)?;
-    if crate::merges::has_pending(conn, repo_id) {
+    if !merges_settled(conn, git, dir, repo_id)? {
         return Ok(0);
     }
     let open = open_pulls(conn, repo_id)?;

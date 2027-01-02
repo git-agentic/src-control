@@ -118,6 +118,9 @@ sc-forge admin user generate-access-token --data-dir /data --username <admin> --
 sc-forge admin org create --data-dir /data --name <org> --owner <admin> --visibility private
 ```
 
+Run the first command on an empty directory alone. A second one that starts at the same moment can fail with
+`database is locked`; nothing is lost, run it again.
+
 `--password <pw>` puts the password on the command line, where the process list and shell history show it. `admin user create` and
 `admin user change-password` also take `--password-stdin` (one line on standard input, the trailing newline stripped, an empty line
 refused; under `docker run` add `-i`), which cannot be combined with `--password`:
@@ -769,7 +772,9 @@ behaves like any killed git process (the transfer fails, the next maintenance pa
 ## Upgrades
 
 Take the stopped backup above before upgrading and keep the old binary. Start the new binary alone and check the new
-schema and recovered state before admitting writes. Startup rewrites hooks and migrates forward only. For rollback, stop
+schema and recovered state before admitting writes. Startup rewrites hooks and migrates forward only. It checks Git first
+and then upgrades the schema in one step, so a start that fails on Git, on a full disk or halfway through the upgrade
+leaves the schema as it was and the old binary still opens the directory. For rollback after that, stop
 the new version, set its volume aside and restore the **pre-upgrade** generation to a fresh volume with the old binary.
 Writes after the backup will be absent. Never mix generations or run two versions against one data directory.
 
