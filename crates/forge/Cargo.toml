@@ -37,5 +37,8 @@ thiserror = "2.0.18"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "signal", "time", "macros", "sync"] }
 url = "2.5.8"
 
+[target.'cfg(unix)'.dev-dependencies]
+proptest = "1.11.0"
+
 [lints]
 workspace = true

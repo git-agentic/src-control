@@ -4,9 +4,10 @@ name: fuzz
 # T-13, G-001): the framed wire protocol `sc serve` parses from untrusted
 # peers, its body decoders, canonical object decoding, pack/index decoding,
 # bucket WAL metadata, HTTP openings, and the pin and token file parsers.
-# One matrix job per target. Runs on a
-# schedule, never as a PR gate — nightly + sanitizers don't belong in the
-# merge path. A crash uploads its reproducer input as an artifact.
+# One matrix job per target, and one job with new sequences of merge events
+# for sc-forge. Runs on a schedule, never as a PR gate — nightly + sanitizers
+# don't belong in the merge path. A crash uploads its reproducer input as an
+# artifact.
 on:
   schedule:
     # Nightly, before the 06:23 audit run.
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - "fuzz/**"
+      - "crates/forge/tests/common/merge_sequences.rs"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
 
@@ -72,3 +74,24 @@ jobs:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  # New sequences of merge events against a real sc-forge. CI runs the same test with a fixed
+  # seed. A failure prints the shortest sequence: add it to COUNTEREXAMPLES with the fix.
+  merge-sequences:
+    name: merge sequences
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@2fe4ca74464c5902a4f6e302d0a619b4ea911ccc # 1.96.1
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
+        with:
+          shared-key: rust-ubuntu
+          save-if: false
+      - name: run 2000 new sequences
+        env:
+          PROPTEST_RNG_SEED: ${{ github.run_id }}
+          PROPTEST_CASES: 2000
+        run: |
+          mkdir /dev/shm/tests
+          TMPDIR=/dev/shm/tests cargo test --locked -p scl-forge --test e2e_merge -- generated_sequences

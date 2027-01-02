@@ -5287,6 +5287,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "proptest",
  "rusqlite",
  "scl-core",
  "scl-crypto",

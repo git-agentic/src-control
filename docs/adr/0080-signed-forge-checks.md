@@ -168,8 +168,15 @@ Acceptance tests, each differing from a passing case in one thing:
   `the_model_notices_every_broken_rule` breaks its rules one at a time, and
   `real_forge_agrees` compares 22 schedules with the server. It leaves out Git errors and
   timeouts, a Git process that still holds the base when recovery looks, rule changes during a
-  merge and competing pull requests. Crashes are compared with the server only by the tests
-  that crash it. Change the model together with `merges.rs`.
+  merge and competing pull requests. Change the model together with `merges.rs`.
+- Generated sequences in `crates/forge/tests/common/merge_sequences.rs`, run against the server:
+  two pull requests that compete for one base, statuses, signed results and replays, rules that
+  change between requests, head and base moves between and during merges, and Git that stops
+  answering before the base moves, right after it or after the marker. After every event the
+  branches, pull requests, journal and markers must be what a small account of the events says. A
+  failing sequence is shrunk and then added to `COUNTEREXAMPLES`, which every test run replays.
+  Pull requests run a fixed seed; the nightly `fuzz` workflow runs a new one. Left out: rule changes
+  during a merge, merge conflicts, and a Git process that still holds the base.
 - `a_failure_that_arrives_after_the_gate_does_not_stop_that_merge`.
 - The unit tests in `signed_checks.rs` and `protection.rs`.
 

@@ -76,7 +76,10 @@ Your PR must be green on all required jobs. Changes to `Cargo.toml` or
 CodeQL, Scorecard, SBOM generation, Linux candidate staging (`candidate.yml`,
 manual dispatch), and a nightly 6-target fuzz matrix (`wire_decode`,
 `pack_decode`, `pack_stream`, `walfmt_decode`, `http_opening`, `text_files`;
-also on PRs that touch `fuzz/`) live in their own workflows. The CodeQL Rust scan
+also on PRs that touch `fuzz/`) live in their own workflows. The fuzz workflow also
+runs new sequences of merge events against `sc-forge`; if one fails, add the
+sequence it prints to `COUNTEREXAMPLES` in
+`crates/forge/tests/common/merge_sequences.rs` together with the fix. The CodeQL Rust scan
 adds `fuzz/` to the main workspace on the runner only, and fails when CodeQL could
 not read the code properly. In addition:
 

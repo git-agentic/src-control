@@ -1048,7 +1048,8 @@ fn a_signed_result_lands_only_its_own_tree_policy_and_base() {
 
 /// The git a server runs, which can move a branch at the one moment that matters: the gate has
 /// passed and the merge's ref transaction is about to start. Each armed move happens once. It can
-/// also fail every question about ancestry.
+/// also fail every question about ancestry, or stop answering at all from one step of a merge on,
+/// until `racer.dead` is removed.
 struct Racer(std::path::PathBuf);
 
 impl Racer {
@@ -1064,20 +1065,41 @@ impl Racer {
         std::fs::create_dir(&dir).unwrap();
         symlink(scl_forge::gitproc::find_git().unwrap(), dir.join("git")).unwrap();
         let script = r#"#!/bin/sh
+if [ -e "$0.dead" ]; then
+    exit 128
+fi
 if [ "$2 $3" = "update-ref --stdin" ]; then
     if [ -e "$0.hold" ]; then
         mv "$0.hold" "$0.held"
         while [ -e "$0.held" ]; do sleep 0.01; done
     fi
+    moved=
     for move in "$0.1" "$0.2" "$0.3"; do
         if [ -s "$move" ]; then
             read -r branch new old < "$move"
             "${0%/*}/git" "$1" update-ref "refs/heads/$branch" "$new" "$old" < /dev/null || exit 99
             : > "$move"
+            moved=1
             break
         fi
     done
+    if [ -z "$moved" ] && [ -e "$0.before-base" ]; then
+        mv "$0.before-base" "$0.dead"
+        exit 128
+    fi
+    if [ -z "$moved" ] && [ -e "$0.after-base" ]; then
+        "${0%/*}/git" "$@"
+        mv "$0.after-base" "$0.dead"
+        exit 128
+    fi
 fi
+case "$2 $3" in "update-ref refs/forge/merge/"*)
+    if [ -e "$0.after-marker" ]; then
+        "${0%/*}/git" "$@"
+        mv "$0.after-marker" "$0.dead"
+        exit 128
+    fi ;;
+esac
 if [ "$2 $3" = "merge-base --is-ancestor" ] && [ -e "$0.no-ancestry" ]; then
     exit 128
 fi
@@ -1249,6 +1271,18 @@ fn the_outdated_branch_rule_refuses_when_git_cannot_answer() {
 
 #[path = "common/merge_model.rs"]
 mod merge_model;
+#[path = "common/merge_sequences.rs"]
+mod merge_sequences;
+
+#[test]
+fn generated_sequences_keep_the_merge_rules() {
+    merge_sequences::generated();
+}
+
+#[test]
+fn sequences_that_once_failed_stay_fixed() {
+    merge_sequences::replay_counterexamples();
+}
 
 #[test]
 fn no_order_of_events_breaks_the_merge_rules() {
