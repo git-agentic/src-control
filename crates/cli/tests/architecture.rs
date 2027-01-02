@@ -47,6 +47,7 @@ const OWNERS: &[(&str, &str)] = &[
     ("chacha20poly1305", "scl-crypto"),
     ("ed25519-dalek", "scl-crypto"),
     ("hkdf", "scl-crypto"),
+    ("p256", "scl-crypto"),
     ("sha2", "scl-crypto"),
     ("x25519-dalek", "scl-crypto"),
 ];
@@ -100,6 +101,29 @@ fn workspace_follows_the_dependency_rules() {
         })
     });
     assert_eq!(violations(deps), Vec::<String>::new());
+}
+
+/// A key in software that passes for a security key belongs in tests only.
+#[test]
+fn no_shipped_crate_can_make_approvals() {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut tests = 0;
+    for p in meta["packages"].as_array().unwrap() {
+        assert!(p["features"]["default"].is_null(), "{}", p["name"]);
+        for d in p["dependencies"].as_array().unwrap() {
+            let features = d["features"].as_array().unwrap();
+            if features.iter().any(|f| f == "software-approver") {
+                assert_eq!(d["kind"], "dev", "{} ships software-approver", p["name"]);
+                tests += 1;
+            }
+        }
+    }
+    assert_eq!(tests, 1, "only the forge's tests need it");
 }
 
 #[test]

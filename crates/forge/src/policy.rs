@@ -56,6 +56,8 @@ pub struct Rule {
     pub block_on_outdated_branch: bool,
     /// Checks that need a signed result for the exact tree a merge lands.
     pub signed_checks: Vec<crate::signed_checks::Pin>,
+    /// People whose signed approval of the exact merge it needs.
+    pub approvals: Option<crate::approvals::Required>,
 }
 
 /// The protection rules of one repository.
@@ -239,6 +241,7 @@ mod tests {
             contexts: None,
             block_on_outdated_branch: false,
             signed_checks: Vec::new(),
+            approvals: None,
         }])
     }
 

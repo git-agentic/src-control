@@ -16,6 +16,7 @@ pub mod key;
 pub mod private;
 pub mod provider;
 pub mod signing;
+pub mod webauthn;
 
 pub use credentials::{ct_eq, generate_token, hash_password, hash_token, verify_password, warm_up};
 pub use envelope::{

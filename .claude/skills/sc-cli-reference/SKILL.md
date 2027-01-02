@@ -507,6 +507,11 @@ cargo run --bin sc -- forge-signer --policy <file.json> [--identity <key>] [<pul
                                               # sc_signed_checks entry. Exit 0 = a result was recorded
                                               # (read check.state), else none was confirmed. Needs
                                               # SC_FORGE_REPO and SC_FORGE_TOKEN
+cargo run -p scl-forge --example rehearse_approval -- new-key <file> <login>
+cargo run -p scl-forge --example rehearse_approval -- sign <file> <login> approve|reject <public-url>
+                                              # rehearsal only, on a disposable forge: a software key that
+                                              # signs like a security key (ADR-0081). `sign` reads the answer
+                                              # of GET /sc/approvals?pull=N and prints the body to POST there
 cargo run --bin sc -- mcp [--allow-write] [--private-pulls] [--allow-checks]
                                               # JSON-RPC 2.0 MCP stdio server over SC_FORGE_REPO
                                               # (read-only by default; --allow-checks requires both

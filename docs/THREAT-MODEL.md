@@ -1661,7 +1661,7 @@ SIGKILL during merges, restarted and checked), and the `bypass_matrix_*` tests i
   moves after the gate passed makes the merge start over
   (`a_base_that_moves_during_a_signed_merge_cannot_land_an_unsigned_tree`). Trusted:
   repository administrators, who choose the key, the forge host, and whoever can use the key. It proves nothing if the
-  authors can reach that key. It is not a human approval; `sc-forge` cannot require one yet.
+  authors can reach that key. It is not a human approval.
 - **`sc forge-signer` takes nothing it signs from the pull request (ADR-0080).** It computes the merge, writes the raw tree,
   runs a check from its own file in the sandbox and signs the confirmed exit status. Hostile attributes do not change
   the files, and trees the sandbox could not hold exactly get no result (`a_written_tree_is_exact_or_refused`,
@@ -1670,6 +1670,13 @@ SIGKILL during merges, restarted and checked), and the `bypass_matrix_*` tests i
   content outside it as the same user, so a flaw in either reaches both. The fetch
   is bounded only by the forge and the host, so a huge branch can fill the temporary directory (no result). The candidate's own build and tests decide
   the exit status, and a container escape reaches the key. Run where the authors can log in, it is not independent.
+- **An approval is a signature by a listed security key (ADR-0081, prototype).** With `sc_approvals` on a rule, a merge also needs people's
+  signatures over the repository, pull request, target, head, base, tree and recorded decision, made on the forge's own page with a touch and a PIN.
+  A token cannot make, move, replay or list one, and an ordinary review never counts. Who opened the pull request or pushed any commit of it
+  does not count either (`crates/forge/tests/e2e_approvals.rs`). Trusted: repository administrators, who list the keys and vouch that they are
+  hardware, and the forge host, which shows the page, keeps the record of pushes and decides. Two accounts of one person look like two people.
+- **The `pre-receive` hook writes to the database** since ADR-0081, and only who pushed which commits. A push that cannot be recorded is refused. The
+  record is made before the refs move, so a push that fails afterwards leaves rows for commits that never arrived, which can only take away the right to approve.
 - **A merge cannot publish a stale decision.** Rule changes, PR changes and merges serialize on the gate and every merge round
   re-reads the PR, rules, both tips and the statuses. The head is `verify`d inside the same ref transaction that moves the base,
   so "the head I checked is the head I merged" is atomic; a head that moved answers 409 and is never substituted.

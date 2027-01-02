@@ -218,6 +218,44 @@ const MIGRATIONS: &[&str] = &[
         signature TEXT NOT NULL,
         PRIMARY KEY (repo_id, head, base, context, signer, policy)
     ) WITHOUT ROWID;",
+    // 10: approvals signed by people (ADR-0081). A rule names them (a JSON object, NULL for none), a
+    // decision is what they approve besides the code, and one approval row is the newest verdict of one key
+    // on one pull request. `pushed_commits` says who brought each commit. Its `user_id` has no foreign
+    // key on purpose: ids are never reused, and deleting an account must not erase what it pushed.
+    // The index answers "is a merge unfinished" without reading every merge there ever was.
+    "ALTER TABLE branch_protections ADD COLUMN approvals TEXT;
+    CREATE TABLE decisions (
+        repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+        pull_number INTEGER NOT NULL,
+        decision TEXT NOT NULL,
+        criteria TEXT NOT NULL,
+        PRIMARY KEY (repo_id, pull_number)
+    ) WITHOUT ROWID;
+    CREATE TABLE approvals (
+        repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+        pull_number INTEGER NOT NULL,
+        login TEXT NOT NULL,
+        key TEXT NOT NULL,
+        target TEXT NOT NULL,
+        head TEXT NOT NULL,
+        base TEXT NOT NULL,
+        tree TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK (verdict IN ('approve', 'reject')),
+        issued INTEGER NOT NULL,
+        counter INTEGER NOT NULL,
+        authenticator_data BLOB NOT NULL,
+        client_data BLOB NOT NULL,
+        signature BLOB NOT NULL,
+        PRIMARY KEY (repo_id, pull_number, key)
+    ) WITHOUT ROWID;
+    CREATE TABLE pushed_commits (
+        repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+        oid TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        PRIMARY KEY (repo_id, oid, user_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX merge_intents_by_repo ON merge_intents (repo_id, state);",
 ];
 
 /// Every table the current schema creates; `/healthz` probes each, so a missing or unreadable one
@@ -237,6 +275,9 @@ pub const TABLES: &[&str] = &[
     "merge_intents",
     "repo_events",
     "signed_checks",
+    "decisions",
+    "approvals",
+    "pushed_commits",
 ];
 
 /// Database failures a caller reports to the operator.
@@ -337,6 +378,12 @@ pub fn open_readonly(data_dir: &Path) -> Result<Connection, DbError> {
     Ok(conn)
 }
 
+/// Open for writing from the `pre-receive` hook, with [`open_readonly`]'s refusals.
+pub fn open_for_hook(data_dir: &Path) -> Result<Connection, DbError> {
+    drop(open_readonly(data_dir)?);
+    connect(data_dir)
+}
+
 /// Open for `serve`: migrate forward, refuse a newer schema.
 pub fn open_for_serve(data_dir: &Path) -> Result<(), DbError> {
     ensure_dir(data_dir)?;
@@ -428,6 +475,9 @@ mod tests {
         "INSERT INTO repo_events VALUES (1, 1, 'status', NULL, 'aa', 'success', 1, 'ci');",
         "UPDATE branch_protections SET block_on_outdated_branch = 1;",
         "INSERT INTO signed_checks VALUES (1, 'aa', 'bb', 'ci', 'k', 'dd', 'p', 'success', 11, 's');",
+        "INSERT INTO decisions VALUES (1, 1, 'd', '[\"c\"]');
+        INSERT INTO approvals VALUES (1, 1, 'ada', 'k', 'main', 'aa', 'bb', 'dd', 'd', 'approve', 12, 1, x'00', x'01', x'02');
+        INSERT INTO pushed_commits VALUES (1, 'aa', 1);",
     ];
 
     /// Every row of every table, read through the columns the tables have now. The mergeability
@@ -561,7 +611,8 @@ mod tests {
                 "4000034cf28d8211",
                 "c416830d6d77d7fb",
                 "86e25f27e6f947ec",
-                "5f198178f7c61fb0"
+                "5f198178f7c61fb0",
+                "569a7e16ba2bdccb"
             ]
         );
     }

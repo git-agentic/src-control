@@ -3,13 +3,14 @@
 //! A rule names one branch exactly (case-insensitively, like [`policy::same_branch_name`]); glob
 //! patterns, which Gitea also accepts, are refused rather than stored as a literal that protects
 //! nothing. Only `enable_push`, `enable_status_check`, `status_check_contexts`,
-//! `block_on_outdated_branch` and our own `sc_signed_checks` are enforced; a request that sets any other protection setting to a non-default value is refused, because
+//! `block_on_outdated_branch` and our own `sc_signed_checks` and `sc_approvals` are enforced; a request that sets any other protection setting to a non-default value is refused, because
 //! echoing a setting nothing enforces would read as protection that is not there. Rule changes run
 //! under the repository's write gate, so they are ordered against server-made ref writes (see
 //! `lifecycle`'s lock order); a push in flight is not coordinated (it reads the rules in the
 //! `pre-receive` hook).
 
 use crate::api::{body, str_field};
+use crate::approvals;
 use crate::http::{error, not_found, Resp};
 use crate::lifecycle::WriteRun;
 use crate::policy::{Rule, Rules};
@@ -61,14 +62,27 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Stored> {
                         )
                     })?,
             },
+            approvals: match r.get::<_, Option<String>>(6)? {
+                None => None,
+                Some(s) => serde_json::from_str(&s)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| approvals::parse(&v))
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            6,
+                            rusqlite::types::Type::Text,
+                            e.into(),
+                        )
+                    })?,
+            },
         },
-        created: r.get(6)?,
-        updated: r.get(7)?,
+        created: r.get(7)?,
+        updated: r.get(8)?,
     })
 }
 
 const COLS: &str = "branch, enable_push, enable_status_check, status_check_contexts, \
-     block_on_outdated_branch, signed_checks, created_unix, updated_unix";
+     block_on_outdated_branch, signed_checks, approvals, created_unix, updated_unix";
 
 /// Every rule of the repository, oldest first.
 pub fn list(conn: &Connection, repo_id: i64) -> rusqlite::Result<Vec<Stored>> {
@@ -105,6 +119,12 @@ fn write_pins(r: &Rule) -> Option<String> {
     (!r.signed_checks.is_empty()).then(|| signed_checks::pins_json(&r.signed_checks).to_string())
 }
 
+fn write_approvals(r: &Rule) -> Option<String> {
+    r.approvals
+        .as_ref()
+        .map(|a| approvals::to_json(a).to_string())
+}
+
 fn rule_json(s: &Stored) -> Value {
     let r = &s.rule;
     let mut v = json!({
@@ -138,6 +158,9 @@ fn rule_json(s: &Stored) -> Value {
     // Not a Gitea field: shown only where it is used, so other answers keep the recorded shape.
     if !r.signed_checks.is_empty() {
         v["sc_signed_checks"] = signed_checks::pins_json(&r.signed_checks);
+    }
+    if let Some(a) = &r.approvals {
+        v["sc_approvals"] = approvals::to_json(a);
     }
     v
 }
@@ -257,6 +280,14 @@ fn settings(b: &Value, mut base: Rule) -> Result<Rule, String> {
     if base.enable_push && !base.signed_checks.is_empty() {
         return Err("sc_signed_checks needs enable_push off".into());
     }
+    // Likewise only `{}` turns this off.
+    if let Some(v) = b.get("sc_approvals").filter(|v| !v.is_null()) {
+        base.approvals = approvals::parse(v)?;
+    }
+    // A person's approval never stands in for the machine's check.
+    if base.approvals.is_some() && base.signed_checks.is_empty() {
+        return Err("sc_approvals needs sc_signed_checks".into());
+    }
     Ok(base)
 }
 
@@ -362,6 +393,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
             contexts: None,
             block_on_outdated_branch: false,
             signed_checks: Vec::new(),
+            approvals: None,
         },
     ) {
         Ok(r) => r,
@@ -377,7 +409,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
         let inserted = ctx.conn.execute(
             "INSERT INTO branch_protections (repo_id, branch, lower_branch, enable_push, \
              enable_status_check, status_check_contexts, block_on_outdated_branch, signed_checks, \
-             created_unix, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+             approvals, created_unix, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![
                 a.repo.id,
                 rule.branch,
@@ -387,6 +419,7 @@ pub fn create_rule(ctx: &mut Ctx) -> Resp {
                 write_contexts(&rule.contexts),
                 rule.block_on_outdated_branch,
                 write_pins(&rule),
+                write_approvals(&rule),
                 t
             ],
         );
@@ -460,13 +493,14 @@ pub fn patch_rule(ctx: &mut Ctx) -> Resp {
         let done = ctx.conn.execute(
             "UPDATE branch_protections SET enable_push = ?1, enable_status_check = ?2, \
              status_check_contexts = ?3, block_on_outdated_branch = ?4, signed_checks = ?5, \
-             updated_unix = ?6 WHERE repo_id = ?7 AND lower_branch = ?8",
+             approvals = ?6, updated_unix = ?7 WHERE repo_id = ?8 AND lower_branch = ?9",
             params![
                 rule.enable_push,
                 rule.enable_status_check,
                 write_contexts(&rule.contexts),
                 rule.block_on_outdated_branch,
                 write_pins(&rule),
+                write_approvals(&rule),
                 t,
                 a.repo.id,
                 rule.branch.to_lowercase()
@@ -520,6 +554,7 @@ mod tests {
             contexts: None,
             block_on_outdated_branch: false,
             signed_checks: Vec::new(),
+            approvals: None,
         }
     }
 

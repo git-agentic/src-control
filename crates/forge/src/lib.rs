@@ -9,6 +9,7 @@
 
 pub mod admin;
 pub mod api;
+pub mod approvals;
 pub mod auth;
 pub mod b64;
 pub mod cgi;
@@ -34,6 +35,7 @@ pub mod policy;
 pub mod protection;
 pub mod pulls;
 pub mod pulls_api;
+pub mod pushed;
 mod quota;
 pub mod refname;
 pub mod registry;

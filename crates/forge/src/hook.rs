@@ -4,7 +4,10 @@
 //! `remote:` line per refusal. It fails closed: a missing environment, an unreadable database, a
 //! repository that is not `live` all refuse the push.
 //!
-//! Trust boundary: the hook runs with the server's user and read access to the database; its code
+//! An accepted push is recorded in [`crate::pushed`] before any ref moves.
+//!
+//! Trust boundary: the hook runs with the server's user. It reads the database, and writes only who
+//! pushed which commits; its code
 //! cannot be replaced by repository content (`core.hooksPath` is pinned per spawn and repositories
 //! are created without a hooks directory), and it trusts nothing from git but the three stdin fields.
 
@@ -99,6 +102,78 @@ fn under(objects: &Path, p: &Path) -> bool {
         && p.starts_with(objects)
 }
 
+/// The variables that let git see the pushed objects, which are kept apart until the push is accepted.
+fn quarantine(repo: &Path) -> Result<Vec<(&'static str, String)>, String> {
+    let objects = repo.join("objects");
+    let mut extra = Vec::new();
+    if let Ok(d) = std::env::var("GIT_OBJECT_DIRECTORY") {
+        if !under(&objects, Path::new(&d)) {
+            return Err("unexpected object directory".into());
+        }
+        extra.push(("GIT_OBJECT_DIRECTORY", d));
+    }
+    if let Ok(a) = std::env::var("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+        // A colon-separated list; every entry must be one of the repository's own.
+        if !a.split(':').all(|d| under(&objects, Path::new(d))) {
+            return Err("unexpected alternate object directory".into());
+        }
+        extra.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", a));
+    }
+    Ok(extra)
+}
+
+/// Record who makes this push: for every commit it brings, under any name a push may write, and for every
+/// commit it moves a branch to.
+fn record_pusher(
+    data_dir: &Path,
+    repo_id: i64,
+    git_bin: Option<&Path>,
+    lines: &[String],
+) -> Result<(), String> {
+    let (mut tips, mut moved) = (Vec::new(), Vec::new());
+    for l in lines {
+        let mut it = l.splitn(3, ' ');
+        let (Some(_), Some(new), Some(name)) = (it.next(), it.next(), it.next()) else {
+            return Err("malformed update line".into());
+        };
+        if policy::is_delete(new) {
+            continue;
+        }
+        if !full_id(new) {
+            return Err("malformed object id".into());
+        }
+        tips.push(new);
+        if name.starts_with("refs/heads/") {
+            moved.push(new);
+        }
+    }
+    if tips.is_empty() {
+        return Ok(());
+    }
+    let user_id = std::env::var("FORGE_USER_ID")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .ok_or("FORGE_USER_ID is not set")?;
+    let git_bin = git_bin.ok_or("FORGE_GIT_BIN is not set")?;
+    let git = Git::new(data_dir, git_bin.to_path_buf(), 1).map_err(|e| e.to_string())?;
+    let repo = git.data_dir().join("repos").join(format!("{repo_id}.git"));
+    let quarantine = quarantine(&repo)?;
+    let extra: Vec<(&str, &str)> = quarantine.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let max = crate::pushed::MAX_PUSH;
+    // Test-only: nobody wants to wait for a push that is really too large. Debug builds only.
+    #[cfg(debug_assertions)]
+    let max = std::env::var("FORGE_TEST_MAX_PUSH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(max);
+    let new = crate::pushed::introduced(&git, &repo, &tips, &extra, max)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("more than {max} new commits, push them in steps"))?;
+    let conn = db::open_for_hook(data_dir).map_err(|e| e.to_string())?;
+    let new: Vec<&str> = new.iter().map(String::as_str).collect();
+    crate::pushed::record(&conn, repo_id, user_id, &new, &moved).map_err(|e| e.to_string())
+}
+
 /// Is `new` a descendant of `old`? Runs `git merge-base --is-ancestor` with the sanitized runner
 /// environment plus the quarantine's object directories (the pushed objects are only there until
 /// the push is accepted). Anything unexpected refuses the update.
@@ -114,23 +189,8 @@ fn is_ff_in(
     }
     let git = Git::new(data_dir, git_bin.to_path_buf(), 1).map_err(|e| e.to_string())?;
     let repo: PathBuf = git.data_dir().join("repos").join(format!("{repo_id}.git"));
-    let objects = repo.join("objects");
-    let incoming = std::env::var("GIT_OBJECT_DIRECTORY").ok();
-    let alternates = std::env::var("GIT_ALTERNATE_OBJECT_DIRECTORIES").ok();
-    let mut extra: Vec<(&str, &str)> = Vec::new();
-    if let Some(d) = incoming.as_deref() {
-        if !under(&objects, Path::new(d)) {
-            return Err("unexpected object directory".into());
-        }
-        extra.push(("GIT_OBJECT_DIRECTORY", d));
-    }
-    if let Some(a) = alternates.as_deref() {
-        // A colon-separated list; every entry must be one of the repository's own.
-        if !a.split(':').all(|d| under(&objects, Path::new(d))) {
-            return Err("unexpected alternate object directory".into());
-        }
-        extra.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", a));
-    }
+    let quarantine = quarantine(&repo)?;
+    let extra: Vec<(&str, &str)> = quarantine.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let out = git
         .run(&Spec {
             repo: Some(&repo),
@@ -249,11 +309,15 @@ pub fn run() -> i32 {
     };
     let refusals = decide(&lines, &info.default_branch, info.live, &info.rules, &is_ff);
     let refusals = if refusals.is_empty() {
-        match retain_deleted_heads(Path::new(&data), id, git_bin.as_deref(), &lines) {
+        let (data, git_bin) = (Path::new(&data), git_bin.as_deref());
+        let kept = retain_deleted_heads(data, id, git_bin, &lines)
+            .map_err(|e| format!("cannot keep the head of a pull request ({e})"));
+        match kept.and_then(|()| {
+            record_pusher(data, id, git_bin, &lines)
+                .map_err(|e| format!("cannot record who pushes ({e})"))
+        }) {
             Ok(()) => refusals,
-            Err(e) => vec![format!(
-                "refusing the push: cannot keep the head of a pull request ({e})"
-            )],
+            Err(e) => vec![format!("refusing the push: {e}")],
         }
     } else {
         refusals
@@ -294,6 +358,7 @@ mod tests {
             contexts: None,
             block_on_outdated_branch: false,
             signed_checks: Vec::new(),
+            approvals: None,
         }])
     }
 
@@ -322,6 +387,7 @@ mod tests {
             contexts: None,
             block_on_outdated_branch: false,
             signed_checks: Vec::new(),
+            approvals: None,
         }]);
         let out = one(&main, l(Z, "refs/heads/main"), true);
         assert!(out[0].contains("default branch"), "{out:?}");

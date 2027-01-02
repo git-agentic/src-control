@@ -417,6 +417,19 @@ fn merge_tree(git: &Git, dir: &Path, base: &str, head: &str) -> Result<Tree, Git
     }
 }
 
+/// The tree that merging `head` into `base` gives, `None` when they conflict.
+pub(crate) fn clean_tree(
+    git: &Git,
+    dir: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Option<String>, GitError> {
+    Ok(match merge_tree(git, dir, base, head)? {
+        Tree::Clean(tree) => Some(tree),
+        Tree::Conflict(_) => None,
+    })
+}
+
 fn commit_tree(
     git: &Git,
     dir: &Path,
@@ -650,6 +663,21 @@ fn attempt_loop(
                 Err(e) => return internal(ctx, e),
             }
         }
+        if let Some(people) = rules
+            .for_branch(&p.base_ref)
+            .and_then(|r| r.approvals.as_ref())
+        {
+            let (head, base) = (&head_oid, &base_oid);
+            match crate::approvals::refusal(ctx, a, &dir, people, &p, head, base, &tree) {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    let text = format!("not allowed to merge [reason: {why}]");
+                    return error(&ctx.app.base, 405, &text);
+                }
+                Err(ComputeError::Db(e)) => return internal(ctx, e),
+                Err(ComputeError::Git(e)) => return crate::content_api::read_err(ctx, a, e),
+            }
+        }
         let when = now();
         let email = crate::content_write::commit_email(user);
         let Some(identity) = Identity::new(&user.login, &email).map(|i| i.at(when)) else {
@@ -688,6 +716,12 @@ fn attempt_loop(
             merger_id: user.id,
             merged_unix: when,
         };
+        // The base may be the head of another pull request, which its merger must not approve then.
+        if let Err(e) =
+            crate::pushed::record(ctx.conn, a.repo.id, user.id, &[merge_oid.as_str()], &[])
+        {
+            return internal(ctx, e);
+        }
         // The journal first, and again (every field) whenever the merge commit changes.
         match *intent_id {
             None => match insert(ctx.conn, &intent, when) {

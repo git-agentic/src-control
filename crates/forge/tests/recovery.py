@@ -1,4 +1,4 @@
-"""Disposable schema 6 -> 9 rehearsal. See docs/FORGE-OPERATIONS.md."""
+"""Disposable schema 6 -> 10 rehearsal. See docs/FORGE-OPERATIONS.md."""
 
 import base64
 import contextlib
@@ -123,7 +123,7 @@ def restore(label, backup, binary, version, tip, refs):
         written = time.monotonic()
     with serve(binary, data) as port:
         assert inspect(data, version) == {**actual, "refs/heads/probe": new}
-        if version == 9:
+        if version == 10:
             assert api(port, path + "/sc/events") == events
         work = verify(port, label + "-restart", tip)
         assert git(work, "rev-parse", "origin/probe") == new
@@ -135,7 +135,7 @@ def restore(label, backup, binary, version, tip, refs):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 4:
-        sys.exit("usage: python3 recovery.py SCHEMA_6_BINARY SCHEMA_9_BINARY RESTORE_PARENT (no -O)")
+        sys.exit("usage: python3 recovery.py SCHEMA_6_BINARY SCHEMA_10_BINARY RESTORE_PARENT (no -O)")
     old, current, parent = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=parent) as dest:
         root = Path(tmp).resolve()
@@ -175,7 +175,7 @@ if __name__ == "__main__":
         backup = shutil.copytree(source, root / "pre-upgrade", symlinks=True)
         with serve(current, source) as port:
             # The first restart adds a retention ref for the stored PR base.
-            migrated = inspect(source, 9)
+            migrated = inspect(source, 10)
             assert migrated == {**refs, "refs/forge/pull/1/base": base}, migrated
             assert api(port, path + "/sc/events") == []
             api(port, path + "/statuses/" + base, "POST", {"context": "probe", "state": "success"})
@@ -184,14 +184,14 @@ if __name__ == "__main__":
             work = verify(port, "upgraded", base)
             upgraded = commit(work, "upgrade")
             git(work, "push", "-q", "origin", "main")
-        upgraded_refs = inspect(source, 9)
+        upgraded_refs = inspect(source, 10)
         assert upgraded_refs == {**migrated, "refs/heads/main": upgraded}, upgraded_refs
         print(upgraded_refs)
         snapshot = shutil.copytree(source, root / "post-upgrade", symlinks=True)
         shutil.rmtree(source)
-        restored = restore("current", snapshot, current, 9, upgraded, upgraded_refs)
+        restored = restore("current", snapshot, current, 10, upgraded, upgraded_refs)
         refusal = subprocess.run(serve_args(old, restored), capture_output=True, timeout=15)
-        assert refusal.returncode != 0 and b"schema 9 is newer than this binary's 6" in refusal.stderr
+        assert refusal.returncode != 0 and b"schema 10 is newer than this binary's 6" in refusal.stderr
         restore("rollback", backup, old, 6, base, refs)
     assert not root.exists() and not destination.exists()
     print("recovery rehearsal passed, fixture removed")

@@ -18,9 +18,14 @@ hex = "0.4.3"
 thiserror = "2.0.18"
 ed25519-dalek = "3.0.0"
 argon2 = "0.6"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 
 [dev-dependencies]
 rand_chacha = "0.3"
+
+[features]
+# A key in software that signs like a security key. Only tests may turn it on.
+software-approver = []
 
 [lints]
 workspace = true

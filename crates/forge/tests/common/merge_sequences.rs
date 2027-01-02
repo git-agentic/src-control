@@ -9,10 +9,12 @@
 //! Left out: rule changes during a merge, merge conflicts, and a Git process that still holds the
 //! base when recovery looks.
 
+use super::approver;
 use super::merge_model::Move;
 use super::*;
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestCaseError, TestError, TestRunner};
+use scl_crypto::webauthn::{sha256, SoftKey};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,10 +70,33 @@ pub enum Op {
     Replay {
         which: usize,
     },
+    /// The approver's verdict on the merge as it is, or as it will be after the next
+    /// [`Op::BaseForward`]. Fields as in [`Op::Sign`].
+    Approve {
+        pull: usize,
+        next_base: bool,
+        right_tree: bool,
+        approve: bool,
+        later: bool,
+    },
+    /// Someone delivers an earlier verdict again.
+    Repeat {
+        which: usize,
+    },
+    /// Another decision is recorded. The approvals so far were about the old one.
+    Decide {
+        pull: usize,
+    },
+    /// The approver pushes a commit to the head branch.
+    Meddle {
+        pull: usize,
+    },
+    /// `approved` also needs `signed`.
     Rules {
         status: bool,
         outdated: bool,
         signed: bool,
+        approved: bool,
     },
     Close {
         pull: usize,
@@ -115,7 +140,7 @@ pub const COUNTEREXAMPLES: &[(&str, &[Op])] = {
             Merge { pull: 0, moves: [None, None, None], dies: Some(AfterBase) },
         ]),
         ("the last attempt landed, and a forge that could not know said it had not", &[
-            Rules { status: false, outdated: false, signed: false },
+            Rules { status: false, outdated: false, signed: false, approved: false },
             Merge { pull: 0, moves: [Some(Forward), Some(Forward), None], dies: Some(AfterBase) },
         ]),
         ("a crash after a retry recovered the merge commit of the first attempt", &[
@@ -136,9 +161,21 @@ pub const COUNTEREXAMPLES: &[(&str, &[Op])] = {
             Merge { pull: 0, moves: [None, None, None], dies: None },
         ]),
         ("a passing status stood in for the signed check", &[
-            Rules { status: true, outdated: false, signed: true },
+            Rules { status: true, outdated: false, signed: true, approved: false },
             Status { pull: 0, pass: true },
             Merge { pull: 0, moves: [None, None, None], dies: None },
+        ]),
+        ("the second attempt did not need an approval", &[
+            Rules { status: false, outdated: false, signed: true, approved: true },
+            Sign { pull: 0, next_base: false, right_tree: true, pass: true, later: true },
+            Sign { pull: 0, next_base: true, right_tree: true, pass: true, later: true },
+            Approve { pull: 0, next_base: false, right_tree: true, approve: true, later: true },
+            Merge { pull: 0, moves: [Some(Forward), None, None], dies: None },
+        ]),
+        ("an approval in the same second as the rejection before it was refused", &[
+            Rules { status: false, outdated: false, signed: true, approved: true },
+            Approve { pull: 0, next_base: false, right_tree: true, approve: false, later: true },
+            Approve { pull: 0, next_base: false, right_tree: true, approve: true, later: false },
         ]),
         ("the third attempt did not need a signature", &[
             Sign { pull: 0, next_base: false, right_tree: true, pass: true, later: true },
@@ -168,11 +205,13 @@ fn merge_of(pull: usize) -> impl Strategy<Value = Op> {
 }
 
 fn rules() -> impl Strategy<Value = Op> {
-    (any::<bool>(), any::<bool>(), prop::bool::weighted(0.8)).prop_map(
-        |(status, outdated, signed)| Op::Rules {
+    let likely = || prop::bool::weighted(0.8);
+    (any::<bool>(), any::<bool>(), likely(), likely()).prop_map(
+        |(status, outdated, signed, approved)| Op::Rules {
             status,
             outdated,
             signed,
+            approved: signed && approved,
         },
     )
 }
@@ -192,6 +231,15 @@ fn prepared_merge() -> impl Strategy<Value = Vec<Op>> {
                 later: true,
             })
         };
+        let approve = move |next_base| {
+            (good(), good()).prop_map(move |(right_tree, approve)| Op::Approve {
+                pull,
+                next_base,
+                right_tree,
+                approve,
+                later: true,
+            })
+        };
         let take_in = Op::Update {
             pull,
             rebase: false,
@@ -205,12 +253,14 @@ fn prepared_merge() -> impl Strategy<Value = Vec<Op>> {
             prop::option::weighted(0.8, status),
             prop::option::weighted(0.9, sign(false)),
             prop::option::weighted(0.7, sign(true)),
+            // One verdict per pull request counts, so the next base's has to come last or not at all.
+            prop::option::weighted(0.85, prop_oneof![4 => approve(false), 1 => approve(true)]),
         );
         // Before anyone looks at what the merge left.
         let after = prop_oneof![3 => Just(Op::BaseBack), 2 => Just(Op::BaseForward)];
         (before, merge_of(pull), prop::option::weighted(0.4, after)).prop_map(
-            |((a, b, c, d, e, f, g), merge, after)| {
-                let all = [a, b, c, d, e, f, g, Some(merge), after];
+            |((a, b, c, d, e, f, g, h), merge, after)| {
+                let all = [a, b, c, d, e, f, g, h, Some(merge), after];
                 all.into_iter().flatten().collect()
             },
         )
@@ -232,7 +282,15 @@ fn op() -> impl Strategy<Value = Op> {
             }
         ),
         2 => (0..8usize).prop_map(|which| Op::Replay { which }),
-        1 => rules(),
+        4 => (pull.clone(), prop::bool::weighted(0.2), mostly(), mostly(), mostly()).prop_map(
+            |(pull, next_base, right_tree, approve, later)| Op::Approve {
+                pull, next_base, right_tree, approve, later,
+            }
+        ),
+        2 => (0..8usize).prop_map(|which| Op::Repeat { which }),
+        1 => pull.clone().prop_map(|pull| Op::Decide { pull }),
+        1 => pull.clone().prop_map(|pull| Op::Meddle { pull }),
+        2 => rules(),
         2 => pull.clone().prop_map(|pull| Op::Close { pull }),
         1 => pull.clone().prop_map(|pull| Op::Reopen { pull }),
         2 => pull.clone().prop_map(|pull| Op::Open { pull }),
@@ -262,6 +320,20 @@ struct Pull {
     branch: String,
     head: Oid,
     state: State,
+    /// The text of the recorded decision.
+    decision: usize,
+}
+
+/// What a verdict was about: head, base, the right tree, the decision.
+type About = (Oid, Oid, bool, usize);
+
+struct Spoken {
+    body: Value,
+    number: i64,
+    about: About,
+    approve: bool,
+    /// The key's own count of its signatures. It decides which verdict is newer.
+    count: u32,
 }
 
 /// The forge was cut off during a merge and has not looked at it since.
@@ -295,6 +367,10 @@ struct World {
     w: W,
     racer: Racer,
     signer: Signer,
+    approver: SoftKey,
+    approver_id: i64,
+    /// Whoever pushes and opens everything else.
+    writer_id: i64,
     dev: String,
     policy: String,
     start: Oid,
@@ -309,7 +385,18 @@ impl World {
         let racer = Racer::new();
         let (w, signer, dev) = signed_world(with_server(racer.server()), &policy);
         let start = w.tip("main");
+        w.s.mk_user("boss");
+        let conn = scl_forge::db::connect(&w.s.dir).unwrap();
+        let id = |login| {
+            scl_forge::store::find_by_login(&conn, login)
+                .unwrap()
+                .unwrap()
+                .id
+        };
         World {
+            approver: SoftKey::generate(),
+            approver_id: id("boss"),
+            writer_id: id("siteadmin"),
             w,
             racer,
             signer,
@@ -371,6 +458,12 @@ struct Case<'a> {
     status_rule: bool,
     outdated_rule: bool,
     signed_rule: bool,
+    approved_rule: bool,
+    /// The approver's newest accepted verdict per pull request number.
+    verdicts: BTreeMap<i64, (About, bool, u32)>,
+    spoken: Vec<Spoken>,
+    /// Commits the approver pushed.
+    meddled: BTreeSet<Oid>,
     statuses: BTreeMap<Oid, bool>,
     /// The newest accepted result per head and base: right tree, pass, issued.
     results: BTreeMap<(Oid, Oid), (bool, bool, i64)>,
@@ -395,6 +488,10 @@ impl<'a> Case<'a> {
             status_rule: false,
             outdated_rule: false,
             signed_rule: true,
+            approved_rule: false,
+            verdicts: BTreeMap::new(),
+            spoken: Vec::new(),
+            meddled: BTreeSet::new(),
             statuses: BTreeMap::new(),
             results: BTreeMap::new(),
             sent: Vec::new(),
@@ -402,7 +499,7 @@ impl<'a> Case<'a> {
             unsettled: None,
             stray_markers: 0,
         };
-        c.rules(false, false, true)?;
+        c.rules(false, false, true, false)?;
         for pull in 0..2 {
             let branch = format!("c{}-{pull}", world.cases.get());
             let head = c.commit_on(&start);
@@ -413,7 +510,9 @@ impl<'a> Case<'a> {
                 branch,
                 head,
                 state: State::Open,
+                decision: 0,
             });
+            c.decide(pull)?;
         }
         c.check()?;
         Ok(c)
@@ -440,7 +539,56 @@ impl<'a> Case<'a> {
         format!("c{}-{}", self.world.cases.get(), self.commits)
     }
 
+    /// These commits never went through the push hook, so the sequences keep its record for it.
+    /// `e2e_approvals.rs` tests the hook.
+    fn pushed(&self, user: i64, commit: &Oid) {
+        let conn = scl_forge::db::connect(&self.w().s.dir).unwrap();
+        scl_forge::pushed::record(&conn, self.w().id, user, &[commit.as_str()], &[]).unwrap();
+    }
+
+    fn decide(&mut self, pull: usize) -> Checked {
+        self.pulls[pull].decision += 1;
+        let text = format!("decision {}", self.pulls[pull].decision);
+        let path = format!("/pulls/{}/sc/decision", self.pulls[pull].number);
+        let body = json!({"decision": text, "criteria": ["it holds"]});
+        let r = self.w().api("PUT", &path, Some(body));
+        let open = self.pulls[pull].state == State::Open;
+        prop_assert_eq!(r.status, if open { 200 } else { 422 }, "{}", r.msg());
+        if !open {
+            self.pulls[pull].decision -= 1;
+        }
+        Ok(())
+    }
+
+    fn speak(&mut self, which: usize) -> Checked {
+        let Some(s) = self.spoken.get(which) else {
+            return Ok(());
+        };
+        let r = self.w().as_(
+            &self.world.dev,
+            "POST",
+            "/sc/approvals",
+            Some(s.body.clone()),
+        );
+        let old = self.verdicts.get(&s.number);
+        let newer = old.is_none_or(|(.., count)| s.count > *count);
+        let want = match (self.approved_rule, newer) {
+            (false, _) => 422,
+            (true, false) => 409,
+            (true, true) => 201,
+        };
+        prop_assert_eq!(r.status, want, "{}", r.msg());
+        if want == 201 {
+            let verdict = (s.about.clone(), s.approve, s.count);
+            self.verdicts.insert(s.number, verdict);
+        } else if want == 409 {
+            self.saw("an old verdict was refused");
+        }
+        Ok(())
+    }
+
     fn know(&mut self, commit: &Oid, parents: &[&Oid]) {
+        self.pushed(self.world.writer_id, commit);
         let mut all: BTreeSet<Oid> = parents
             .iter()
             .flat_map(|p| self.contains[*p].iter().cloned())
@@ -482,7 +630,7 @@ impl<'a> Case<'a> {
         self.w().git(&["merge-tree", "--write-tree", base, head])
     }
 
-    fn rules(&mut self, status: bool, outdated: bool, signed: bool) -> Checked {
+    fn rules(&mut self, status: bool, outdated: bool, signed: bool, approved: bool) -> Checked {
         let pin = json!({"context": "ci", "signer": self.world.signer.key(),
             "policy": self.world.policy});
         let body = json!({
@@ -490,12 +638,19 @@ impl<'a> Case<'a> {
             "status_check_contexts": ["build"],
             "block_on_outdated_branch": outdated,
             "sc_signed_checks": if signed { json!([pin]) } else { json!([]) },
+            "sc_approvals": if approved {
+                json!({"required": 1, "approvers": [{"login": "boss", "credential": "00",
+                    "key": self.world.approver.public().to_key_string()}]})
+            } else {
+                json!({})
+            },
         });
         let r = self
             .w()
             .api("PATCH", "/branch_protections/main", Some(body));
         prop_assert_eq!(r.status, 200, "{}", r.msg());
         (self.status_rule, self.outdated_rule, self.signed_rule) = (status, outdated, signed);
+        self.approved_rule = approved;
         Ok(())
     }
 
@@ -612,11 +767,71 @@ impl<'a> Case<'a> {
                 self.send(self.sent.len() - 1)?;
             }
             Op::Replay { which } => self.send(which)?,
+            Op::Approve {
+                pull,
+                next_base,
+                right_tree,
+                approve,
+                later,
+            } => {
+                let mut base = self.tip();
+                if next_base {
+                    base = self.next_base(&base);
+                }
+                let (number, decision) = (self.pulls[pull].number, self.pulls[pull].decision);
+                let head = self.pulls[pull].head.clone();
+                let tree = if right_tree {
+                    self.merge_tree(&base, &head)
+                } else {
+                    "0".repeat(40)
+                };
+                self.clock += i64::from(later);
+                let text = json!([
+                    "sc-forge-decision-v1",
+                    format!("decision {decision}"),
+                    ["it holds"]
+                ]);
+                let digest = hex::encode(sha256(text.to_string().as_bytes()));
+                let candidate = json!({"repo_id": self.w().id, "repo": REPO, "pull": number, "target": "main", "head": head,
+                    "base": base, "tree": tree, "decision": {"digest": digest}});
+                let count = self.spoken.len() as u32 + 1;
+                let act = approver::Act {
+                    login: "boss",
+                    verdict: if approve { "approve" } else { "reject" },
+                    issued: self.clock,
+                    counter: count,
+                    flags: approver::TOUCH_AND_PIN,
+                };
+                let url = &self.w().s.base;
+                let key = &self.world.approver;
+                self.spoken.push(Spoken {
+                    body: approver::approval(key, &candidate, url, "127.0.0.1", &act),
+                    number,
+                    about: (head, base, right_tree, decision),
+                    approve,
+                    count,
+                });
+                self.speak(self.spoken.len() - 1)?;
+            }
+            Op::Repeat { which } => self.speak(which)?,
+            Op::Decide { pull } => {
+                self.settle();
+                self.decide(pull)?;
+            }
+            Op::Meddle { pull } => {
+                let head = self.pulls[pull].head.clone();
+                let new = self.commit_on(&head);
+                self.pushed(self.world.approver_id, &new);
+                self.meddled.insert(new.clone());
+                self.set_branch(&self.pulls[pull].branch, &new);
+                self.pulls[pull].head = new;
+            }
             Op::Rules {
                 status,
                 outdated,
                 signed,
-            } => self.rules(status, outdated, signed)?,
+                approved,
+            } => self.rules(status, outdated, signed, approved)?,
             Op::Close { pull } | Op::Reopen { pull } => {
                 let close = matches!(op, Op::Close { .. });
                 self.settle();
@@ -637,6 +852,7 @@ impl<'a> Case<'a> {
                     let old = std::mem::replace(&mut p.state, State::Open);
                     self.done.push((p.number, old));
                     p.number = number;
+                    self.decide(pull)?;
                 }
             }
             Op::Merge { pull, moves, dies } => self.merge(pull, moves, dies)?,
@@ -658,7 +874,7 @@ impl<'a> Case<'a> {
     }
 
     /// The rules for one round of a merge request, in the order the forge names them.
-    fn refusal(&self, head: &Oid, base: &Oid) -> Option<(u16, &'static str)> {
+    fn refusal(&self, pull: usize, head: &Oid, base: &Oid) -> Option<(u16, &'static str)> {
         if self.has(base, head) {
             return Some((405, "Please try again later"));
         }
@@ -669,11 +885,30 @@ impl<'a> Case<'a> {
             return Some((405, "The head branch is behind the base branch"));
         }
         if self.signed_rule {
-            return match self.results.get(&(head.clone(), base.clone())) {
-                None => Some((405, "has no result from its signer")),
-                Some((false, ..)) => Some((405, "was signed for another tree")),
-                Some((true, false, _)) => Some((405, "did not succeed")),
+            let why = match self.results.get(&(head.clone(), base.clone())) {
+                None => Some("has no result from its signer"),
+                Some((false, ..)) => Some("was signed for another tree"),
+                Some((true, false, _)) => Some("did not succeed"),
                 Some((true, true, _)) => None,
+            };
+            if let Some(why) = why {
+                return Some((405, why));
+            }
+        }
+        if self.approved_rule {
+            let p = &self.pulls[pull];
+            let wanted = (head.clone(), base.clone(), true, p.decision);
+            let brought = || self.contains[head].difference(&self.contains[base]);
+            return match self.verdicts.get(&p.number) {
+                None => Some((405, "Needs the approval of 1")),
+                Some((about, ..)) if *about != wanted => {
+                    Some((405, "boss decided on another version"))
+                }
+                Some((_, false, _)) => Some((405, "boss rejected this change")),
+                Some(_) if brought().any(|c| self.meddled.contains(c)) => {
+                    Some((405, "boss opened the pull request or pushed to it"))
+                }
+                Some(_) => None,
             };
         }
         None
@@ -697,7 +932,7 @@ impl<'a> Case<'a> {
         }
         for _ in 0..3 {
             let (base, head) = (self.tip(), self.pulls[pull].head.clone());
-            if let Some((status, why)) = self.refusal(&head, &base) {
+            if let Some((status, why)) = self.refusal(pull, &head, &base) {
                 return Expect::Refuse(status, why);
             }
             match moves.pop_front() {
@@ -819,6 +1054,9 @@ impl<'a> Case<'a> {
                     prop_assert_eq!(r.status, 200, "{}", r.msg());
                     self.pulls[pull].state = State::Merged(merge);
                     self.stray_markers += usize::from(dies.is_some());
+                    if self.approved_rule {
+                        self.saw("merged with an approval");
+                    }
                     self.saw(if happened > 0 {
                         "merged on a retry"
                     } else {
@@ -881,7 +1119,7 @@ impl<'a> Case<'a> {
 }
 
 /// Everything the generated sequences must reach. Without this they could pass by doing nothing.
-const REACHED: [&str; 15] = [
+const REACHED: [&str; 21] = [
     "merged",
     "merged on a retry",
     "recovered a merge that had landed",
@@ -897,6 +1135,12 @@ const REACHED: [&str; 15] = [
     "was signed for another tree",
     "did not succeed",
     "head out of date",
+    "Needs the approval of 1",
+    "boss decided on another version",
+    "boss rejected this change",
+    "boss opened the pull request or pushed to it",
+    "an old verdict was refused",
+    "merged with an approval",
 ];
 
 /// The same sequences in every run, so that a pull request fails only for what it changed. The

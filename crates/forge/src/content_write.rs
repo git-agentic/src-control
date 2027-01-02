@@ -404,6 +404,10 @@ fn run(ctx: &Ctx, a: &Access, row: &Repo, w: &Write) -> Resp {
         if policy::check_contents_write(&rules, &target_name, creating).is_err() {
             return denied(ctx);
         }
+        let user = ctx.who.user.id;
+        if let Err(e) = crate::pushed::record(ctx.conn, a.repo.id, user, &[commit.as_str()], &[]) {
+            return ctx.app.internal(&e);
+        }
         let failure = match gw::update_ref(git, &d, &full, &commit, &expected) {
             Ok(None) => return published(ctx, a, resp),
             Ok(Some(stderr)) => stderr,
